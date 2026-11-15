@@ -15,5 +15,64 @@
   ],
   "homography": null,
   "sensitivity": null,
-  "offset_ms": 0
+  "offset_ms": 0,
+  "camera": {
+    "index": 0,
+    "width": 640,
+    "height": 480,
+    "target_fps": 60,
+    "fallback_width": 480,
+    "fallback_height": 360
+  },
+  "keyboard_paper": {
+    "page_mm": [
+      420,
+      297
+    ],
+    "marker_dictionary": "DICT_4X4_50",
+    "marker_size_mm": 27,
+    "marker_centers_mm": {
+      "0": [
+        27,
+        27
+      ],
+      "1": [
+        393,
+        27
+      ],
+      "2": [
+        393,
+        270
+      ],
+      "3": [
+        27,
+        270
+      ]
+    },
+    "keybed_mm": [
+      52,
+      75,
+      368,
+      222
+    ],
+    "white_key_ids": [
+      0,
+      2,
+      4,
+      5,
+      7,
+      9,
+      11
+    ],
+    "black_key_ids_by_gap": [
+      1,
+      3,
+      null,
+      6,
+      8,
+      10
+    ],
+    "black_key_width_ratio": 0.6,
+    "black_key_height_ratio": 0.59
+  }
 }

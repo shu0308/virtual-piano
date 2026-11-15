@@ -1,0 +1,4 @@
+# Install in a clean virtual environment to avoid conflicting cv2 packages.
+mediapipe==1.1.0
+opencv-contrib-python==5.0.0.93
+Pillow==12.3.0
