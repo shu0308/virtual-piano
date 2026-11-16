@@ -11,7 +11,7 @@ from src.app.render import PianoRenderer
 from src.app.replay import load_events
 from src.core.types import TapEvent
 
-HIGHLIGHT_SECONDS = 0.18
+HIGHLIGHT_SECONDS = 0.26
 WINDOW = "Virtual Piano"
 
 
@@ -20,12 +20,14 @@ class ReplaySession:
         self.events = sorted(events, key=lambda event: event.ts)
         self.started_at: float | None = None
         self.played = 0
+        self.tap_level = 0.0
 
     def start(self, now: float) -> None:
         self.started_at = now
         self.played = 0
 
     def update(self, now: float) -> tuple[str, int | None]:
+        self.tap_level = 0.0
         if self.started_at is None:
             return "Ready", None
 
@@ -35,7 +37,9 @@ class ReplaySession:
 
         if self.played:
             last = self.events[self.played - 1]
-            if elapsed < last.ts + HIGHLIGHT_SECONDS:
+            age = elapsed - last.ts
+            if age < HIGHLIGHT_SECONDS:
+                self.tap_level = (1 - age / HIGHLIGHT_SECONDS) ** 1.4
                 return "Playing", last.key_id
 
         return ("Complete" if self.played == len(self.events) else "Playing"), None
@@ -50,12 +54,23 @@ def main() -> None:
     config = json.loads(args.config.read_text(encoding="utf-8"))
     session = ReplaySession(load_events(args.input))
     renderer = PianoRenderer(config)
+    hovered_key = None
+
+    def on_mouse(event, x, y, _flags, _param):
+        nonlocal hovered_key
+        if event == cv2.EVENT_MOUSEMOVE:
+            hovered_key = renderer.key_at_pixel(x, y)
 
     cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
     try:
+        cv2.setMouseCallback(WINDOW, on_mouse)
         while True:
             status, active_key = session.update(perf_counter())
-            cv2.imshow(WINDOW, renderer.frame(status, session.played, len(session.events), active_key))
+            frame = renderer.frame(
+                status, session.played, len(session.events), active_key,
+                hovered_key, session.tap_level,
+            )
+            cv2.imshow(WINDOW, frame)
             key = cv2.waitKey(16) & 0xFF
             if key in (27, ord("q"), ord("Q")) or cv2.getWindowProperty(
                 WINDOW, cv2.WND_PROP_VISIBLE

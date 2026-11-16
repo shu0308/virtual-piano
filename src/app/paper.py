@@ -7,6 +7,8 @@ from pathlib import Path
 import cv2
 from PIL import Image, ImageDraw, ImageFont
 
+from src.app.keyboard import KeyboardLayout
+
 DPI = 300
 
 
@@ -31,36 +33,28 @@ def generate(config: dict, output: Path) -> None:
         left, top = pixels(x) - marker_size // 2, pixels(y) - marker_size // 2
         image.paste(Image.fromarray(marker).convert("RGB"), (left, top))
 
-    left, top, right, bottom = paper["keybed_mm"]
+    layout = KeyboardLayout(paper)
+    left, top, right, bottom = layout.left, layout.top, layout.right, layout.bottom
     center = (left + right) / 2
     draw.text((pixels(center), pixels(33)), "VIRTUAL PIANO", font=title, fill="black", anchor="mm")
     draw.text((pixels(center), pixels(47)), "A3 landscape | Print at 100%", font=label, fill="black", anchor="mm")
 
-    white_keys = paper["white_key_ids"]
-    white_width = (right - left) / len(white_keys)
-    for index, key_id in enumerate(white_keys):
-        x = left + index * white_width
+    for key in layout.white_keys:
         draw.rectangle(
-            (pixels(x), pixels(top), pixels(x + white_width), pixels(bottom)),
+            (pixels(key.left), pixels(top), pixels(key.right), pixels(bottom)),
             outline="black",
             width=pixels(0.5),
         )
-        draw.text((pixels(x + white_width / 2), pixels(bottom - 10)),
-                  key_names[key_id], fill="black", font=label, anchor="mm")
+        draw.text((pixels((key.left + key.right) / 2), pixels(bottom - 10)),
+                  key_names[key.key_id], fill="black", font=label, anchor="mm")
 
-    black_half_width = white_width * paper["black_key_width_ratio"] / 2
-    black_bottom = top + (bottom - top) * paper["black_key_height_ratio"]
-    for gap, key_id in enumerate(paper["black_key_ids_by_gap"], start=1):
-        if key_id is None:
-            continue
-        x = left + gap * white_width
+    for key in layout.black_keys:
         draw.rectangle(
-            (pixels(x - black_half_width), pixels(top),
-             pixels(x + black_half_width), pixels(black_bottom)),
+            (pixels(key.left), pixels(top), pixels(key.right), pixels(key.bottom)),
             fill="black",
         )
-        draw.text((pixels(x), pixels(black_bottom - 10)),
-                  key_names[key_id], fill="white", font=label, anchor="mm")
+        draw.text((pixels((key.left + key.right) / 2), pixels(key.bottom - 10)),
+                  key_names[key.key_id], fill="white", font=label, anchor="mm")
 
     draw.text((pixels(center), pixels(263)), "Keep all four markers in view.",
               fill="black", font=label, anchor="mm")
