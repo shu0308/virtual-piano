@@ -33,7 +33,10 @@ def chinese_font(size: int, bold: bool, serif: bool = False):
     for filename in choices:
         path = fonts / filename
         if path.is_file():
-            return ImageFont.truetype(str(path), size)
+            font = ImageFont.truetype(str(path), size)
+            if filename == "NotoSerifSC-VF.ttf":
+                font.set_variation_by_name("Medium")
+            return font
     raise RuntimeError("找不到中文字体。请在 Windows 中安装微软雅黑或 Noto Sans SC。")
 
 
@@ -161,7 +164,7 @@ class PianoRenderer:
         canvas = self.background.copy()
         put_text(canvas, mode, self.left, 74, 1.32, WHITE, serif=True)
         note = self.names[active_key] if active_key is not None else ""
-        progress = f"{note}   {played}/{total}".strip() if total else note
+        progress = "" if total else note
         (width, _), _ = cv2.getTextSize(progress, FONT, 0.7, 2)
         put_text(canvas, progress, self.right - width, 96, 0.7, TAP, 2)
 

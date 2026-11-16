@@ -1,18 +1,26 @@
 """Self-paced score reading and rhythm feedback."""
 
 from dataclasses import dataclass
+from math import cos, exp, pi, sin, sqrt
 from statistics import median
 
 import cv2
 import numpy as np
 
-from src.app.render import APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, WHITE, put_text
+from src.app.render import (
+    APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, WHITE, blend, put_text,
+)
 from src.core.types import TapEvent
 
 SCORE_TOP = 119
 SCORE_HEIGHT = 156
 GREEN = (150, 218, 137)
 RED = (117, 131, 246)
+SCORE_EFFECT_SECONDS = .62
+SCORE_ROLL_SECONDS = .25
+SCORE_SPRING_STIFFNESS = 300
+SCORE_SPRING_DAMPING = 10
+SCORE_PARTICLES = 8
 
 
 @dataclass(frozen=True)
@@ -124,8 +132,47 @@ def analyze_rhythm(song: Song, attempts: list[Attempt]) -> Rhythm:
     return Rhythm(beat_duration, directions, True)
 
 
-def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcuts):
-    if trial.finished:
+def score_icon_scale(elapsed: float) -> float:
+    decay = SCORE_SPRING_DAMPING / 2
+    frequency = sqrt(SCORE_SPRING_STIFFNESS - decay * decay)
+    phase = frequency * elapsed
+    return 1 + .3 * exp(-decay * elapsed) * (cos(phase) + decay / frequency * sin(phase))
+
+
+def draw_score_counter(frame, right, score, total, age):
+    x, y = right - 166, 64
+    cv2.rectangle(frame, (x, y - 25), (right, y + 25), SURFACE, cv2.FILLED)
+    cv2.rectangle(frame, (x, y - 25), (right, y + 25), DIVIDER, 1)
+    icon_x = x + 26
+    scale, roll = 1.0, 1.0
+    if age is not None and age < SCORE_EFFECT_SECONDS:
+        scale = score_icon_scale(age)
+        roll = 1 - (1 - min(age / SCORE_ROLL_SECONDS, 1)) ** 3
+        spread = 1 - (1 - age / SCORE_EFFECT_SECONDS) ** 2
+        color = blend(APP_BACKGROUND, TAP, 1 - age / SCORE_EFFECT_SECONDS)
+        radius = 21 + 36 * spread
+        for index in range(SCORE_PARTICLES):
+            angle = index * 2 * pi / SCORE_PARTICLES
+            point = (round(icon_x + radius * cos(angle)), round(y + radius * sin(angle)))
+            cv2.circle(frame, point, max(1, round(3 - 2 * spread)), color, cv2.FILLED, cv2.LINE_AA)
+        put_text(frame, "+1", right - 40, round(y - 33 - 19 * spread), .57, color, 2)
+
+    cv2.circle(frame, (icon_x, y), round(12 * scale), TAP, cv2.FILLED, cv2.LINE_AA)
+    sparkle = np.array([(0, -7), (2, -2), (7, 0), (2, 2),
+                        (0, 7), (-2, 2), (-7, 0), (-2, -2)])
+    star = np.rint(sparkle * scale + (icon_x, y)).astype(np.int32)
+    cv2.fillConvexPoly(frame, star, APP_BACKGROUND, cv2.LINE_AA)
+    put_text(frame, "得分", x + 49, y + 6, .55, MUTED)
+    put_text(frame, f"/{total}", x + 127, y + 7, .50, MUTED)
+    digits = frame[y - 15:y + 16, x + 92:x + 127]
+    shift = round(29 * roll)
+    if roll < 1:
+        put_text(digits, str(score - 1), 0, 24 - shift, .68, WHITE, 2)
+    put_text(digits, str(score), 0, 53 - shift, .68, WHITE, 2)
+
+
+def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcuts, score_age=None):
+    if trial.finished and (score_age is None or score_age >= SCORE_EFFECT_SECONDS):
         return result_frame(renderer, trial)
 
     score = len(trial.song.pitches)
@@ -133,11 +180,12 @@ def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcut
         trial.score, score, active_key, hovered_key, tap_level,
         mode="看谱练习", shortcuts=shortcuts,
     )
+    draw_score_counter(frame, renderer.right, trial.score, score, score_age)
     band = np.full((SCORE_HEIGHT, frame.shape[1], 3), APP_BACKGROUND, dtype=np.uint8)
     canvas = np.concatenate((frame[:SCORE_TOP], band, frame[SCORE_TOP:]), axis=0)
     put_text(canvas, trial.song.title, 28, SCORE_TOP + 28, .68, WHITE, 2)
     put_text(canvas, "依次弹奏，按标注拍数留出间隔", 28, SCORE_TOP + 51, .52, MUTED)
-    if trial.feedback:
+    if trial.feedback and trial.feedback != "正确  +1":
         color = RED if "重试" in trial.feedback else TAP
         put_text(canvas, trial.feedback, 520, SCORE_TOP + 30, .56, color)
     draw_score(canvas, renderer, trial)

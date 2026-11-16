@@ -1,6 +1,8 @@
 """Desktop game shell with a shared aspect-preserving viewport."""
 
 from dataclasses import dataclass
+from math import cos, exp, sin, sqrt
+import sys
 from time import perf_counter
 import tkinter as tk
 
@@ -8,6 +10,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
+from src.app.backdrop import PianoBackdrop
 from src.app.practice import SCORE_HEIGHT, SONGS, PracticeRound, practice_frame
 from src.app.render import (
     APP_BACKGROUND, DIVIDER, HEIGHT, HOVER, MUTED, SURFACE, TAP, WHITE, WIDTH, put_text,
@@ -21,13 +24,38 @@ PANEL_X = (STAGE_WIDTH - WIDTH) // 2
 TEACH_BUTTON = (72, 294, 464, 376)
 PLAY_BUTTON = (72, 388, 464, 470)
 FREE_BUTTON = (72, 482, 464, 564)
-FULLSCREEN_BUTTON = (859, 44, 1048, 90)
 HOME_BUTTON = (20, 35, 148, 82)
 ROUND_BUTTON = (965, 35, 1093, 82)
 SKIP_BUTTON = (20, 94, 148, 141)
 SONG_BUTTONS = tuple((72 + (i % 2) * 500, 260 + (i // 2) * 112,
                       548 + (i % 2) * 500, 357 + (i // 2) * 112) for i in range(len(SONGS)))
 FLASH_SECONDS = .26
+PRESSED_SCALE = .94
+SPRING_STIFFNESS = 260
+SPRING_DAMPING = 12
+SPRING_SETTLE_SECONDS = .80
+BUTTON_ACTIVATE_MS = 210
+MENU_SURFACE = (30, 30, 31)
+
+
+@dataclass
+class ButtonMotion:
+    bounds: tuple[int, int, int, int]
+    trigger: str
+    released_at: float | None = None
+
+    def scale_at(self, now: float) -> float:
+        if self.released_at is None:
+            return PRESSED_SCALE
+        elapsed = max(0, now - self.released_at)
+        if elapsed >= SPRING_SETTLE_SECONDS:
+            return 1.0
+        decay = SPRING_DAMPING / 2
+        frequency = sqrt(SPRING_STIFFNESS - decay * decay)
+        angle = frequency * elapsed
+        return 1 + (PRESSED_SCALE - 1) * exp(-decay * elapsed) * (
+            cos(angle) + decay / frequency * sin(angle)
+        )
 
 
 @dataclass(frozen=True)
@@ -56,16 +84,28 @@ def contains(bounds: tuple[int, int, int, int], point: tuple[int, int] | None) -
     return point is not None and bounds[0] <= point[0] <= bounds[2] and bounds[1] <= point[1] <= bounds[3]
 
 
-def draw_button(frame, bounds, title, detail, pointer, primary=False):
+def rounded_fill(frame, bounds, radius, color):
+    x, y, right, bottom = bounds
+    cv2.rectangle(frame, (x + radius, y), (right - radius, bottom), color, cv2.FILLED)
+    cv2.rectangle(frame, (x, y + radius), (right, bottom - radius), color, cv2.FILLED)
+    for cx in (x + radius, right - radius):
+        for cy in (y + radius, bottom - radius):
+            cv2.circle(frame, (cx, cy), radius, color, cv2.FILLED, cv2.LINE_AA)
+
+
+def draw_button(frame, bounds, title, detail, pointer, primary=False, scale=1.0):
     x, y, right, bottom = bounds
     hovered = contains(bounds, pointer)
     title_color = TAP if primary or hovered else WHITE
-    if hovered or (primary and not detail):
-        cv2.rectangle(frame, (x, y), (right, bottom), SURFACE, cv2.FILLED)
+    depth = 1 if scale < .97 else 2
+    shadow = (21, 21, 22) if depth == 1 else (15, 15, 16)
+    fill = (48, 47, 47) if hovered else (41, 40, 39) if primary else SURFACE
+    rounded_fill(frame, (x, y + depth, right, bottom + depth), 8, shadow)
+    rounded_fill(frame, bounds, 8, DIVIDER)
+    rounded_fill(frame, (x + 1, y + 1, right - 1, bottom - 1), 7, fill)
     if detail:
-        cv2.line(frame, (x, bottom), (right, bottom), DIVIDER, 1)
-        put_text(frame, title, x + 12, y + 33, .83, title_color, 1)
-        put_text(frame, detail, x + 12, y + 63, .56, MUTED)
+        put_text(frame, title, x + 12, y + 33, .84, title_color, 2)
+        put_text(frame, detail, x + 12, y + 63, .58, MUTED)
         arrow_x, arrow_y = right - 27, (y + bottom) // 2
         cv2.polylines(frame, [np.array([(arrow_x - 4, arrow_y - 5),
                                       (arrow_x + 1, arrow_y),
@@ -73,6 +113,14 @@ def draw_button(frame, bounds, title, detail, pointer, primary=False):
                       False, title_color, 1, cv2.LINE_AA)
     else:
         put_text(frame, title, x + 14, y + 29, .56, title_color)
+    if scale != 1:
+        # Keep hit targets fixed while the visible button moves around its center.
+        padding = 6
+        region = frame[y - padding:bottom + padding + 1, x - padding:right + padding + 1]
+        center = ((region.shape[1] - 1) / 2, (region.shape[0] - 1) / 2)
+        transform = cv2.getRotationMatrix2D(center, 0, scale)
+        region[:] = cv2.warpAffine(region, transform, (region.shape[1], region.shape[0]),
+                                   borderValue=APP_BACKGROUND)
 
 
 class GameView:
@@ -85,38 +133,63 @@ class GameView:
         self.page = initial_page
         self.pointer = None
         self.focus_index = None
+        self.button_motion: ButtonMotion | None = None
+        self.frame_time = 0.0
         self.last_tap: TapEvent | None = None
+        self.score_at: float | None = None
         self.fullscreen = False
         self.background = np.full((STAGE_HEIGHT, STAGE_WIDTH, 3), APP_BACKGROUND, dtype=np.uint8)
-        preview = self.renderer.frame(0, 0, None)
-        instrument = preview[130:renderer.bottom + 20, renderer.left - 15:renderer.right + 16]
-        h, w = instrument.shape[:2]
-        scale = min(553 / w, 345 / h)
-        self.instrument = cv2.resize(
-            instrument, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA
-        )
 
-    def home(self):
-        frame = self.background.copy()
-        put_text(frame, "虚拟钢琴", 72, 230, 2.95, WHITE, serif=True)
-        draw_button(frame, TEACH_BUTTON, "跟灯教学", "按亮起的琴键练习旋律",
-                    self.pointer)
-        draw_button(frame, PLAY_BUTTON, "看谱练习", "按谱弹奏，查看得分和节拍",
-                    self.pointer)
-        draw_button(frame, FREE_BUTTON, "自由练习", "随意弹奏", self.pointer)
-        mode_name = "退出全屏 [F11]" if self.fullscreen else "全屏 [F11]"
-        draw_button(frame, FULLSCREEN_BUTTON, mode_name, "", self.pointer)
-        h, w = self.instrument.shape[:2]
-        x, y = (505 + 1065 - w) // 2, (278 + 578 - h) // 2
-        frame[y:y + h, x:x + w] = self.instrument
+    def button_scale(self, bounds):
+        motion = self.button_motion
+        return motion.scale_at(self.frame_time) if motion and motion.bounds == bounds else 1.0
+
+    def draw_button(self, frame, bounds, title, detail="", *, primary=False):
+        draw_button(frame, bounds, title, detail, self.pointer, primary, self.button_scale(bounds))
+
+    def home(self, width=STAGE_WIDTH, height=STAGE_HEIGHT):
+        frame = np.full((height, width, 3), APP_BACKGROUND, dtype=np.uint8)
+        sx, sy = width / STAGE_WIDTH, height / STAGE_HEIGHT
+        put_text(frame, "虚拟钢琴", round(72 * sx), round(230 * sy), 2.95 * sy, WHITE, serif=True)
+        rounded_fill(frame, (round(60 * sx), round(282 * sy), round(476 * sx), round(576 * sy)),
+                     max(1, round(18 * sy)), MENU_SURFACE)
+        for index, (bounds, title, detail) in enumerate((
+            (TEACH_BUTTON, "跟灯教学", "按亮起的琴键练习旋律"),
+            (PLAY_BUTTON, "看谱练习", "按谱弹奏，查看得分和节拍"),
+            (FREE_BUTTON, "自由练习", "随意弹奏"),
+        )):
+            left, top, right, bottom = bounds
+            cx, cy = (left + right) / 2, (top + bottom) / 2
+            scale = self.button_scale(bounds)
+            x = round((cx + (left - cx) * scale) * sx)
+            y = round((cy + (top - cy) * scale) * sy)
+            end_x = round((cx + (right - cx) * scale) * sx)
+            end_y = round((cy + (bottom - cy) * scale) * sy)
+            unit = sy * scale
+            hovered = contains(bounds, self.pointer)
+            focused = index == self.focus_index
+            radius = max(1, round(12 * unit))
+            color = TAP if hovered else WHITE
+            rounded_fill(frame, (x, y, end_x, end_y), radius, HOVER if focused else DIVIDER)
+            rounded_fill(frame, (x + 1, y + 1, end_x - 1, end_y - 1), radius - 1,
+                         (48, 47, 47) if hovered else SURFACE)
+            put_text(frame, title, x + round(12 * unit), y + round(33 * unit), .84 * unit, color, 2)
+            put_text(frame, detail, x + round(12 * unit), y + round(63 * unit), .58 * unit, MUTED)
+            arrow_x, arrow_y = end_x - round(27 * unit), (y + end_y) // 2
+            dx, dy = max(1, round(4 * unit)), max(1, round(5 * unit))
+            cv2.polylines(frame, [np.array([(arrow_x - dx, arrow_y - dy), (arrow_x + 1, arrow_y),
+                                          (arrow_x - dx, arrow_y + dy)])],
+                          False, color, 1, cv2.LINE_AA)
         if self.sound.error:
-            put_text(frame, "音频输出不可用，请检查扬声器。", 72, 746, .58, TAP)
+            put_text(frame, "音频输出不可用，请检查扬声器。", round(72 * sx), round(746 * sy), .58 * sy, TAP)
         return frame
 
     def enter(self, page):
         self.page = page
         self.focus_index = None
+        self.button_motion = None
         self.last_tap = None
+        self.score_at = None
         self.practice = None
 
     def choose_song(self, index):
@@ -130,22 +203,23 @@ class GameView:
 
     def restart_practice(self):
         self.last_tap = None
+        self.score_at = None
         self.practice.restart()
 
     def library(self):
         frame = self.background.copy()
-        draw_button(frame, HOME_BUTTON, "返回主页", "", self.pointer)
+        self.draw_button(frame, HOME_BUTTON, "返回主页")
         label = "跟灯教学" if self.lesson_mode == "teaching" else "看谱练习"
         put_text(frame, "选择曲目", 72, 185, 1.95, WHITE, serif=True)
         put_text(frame, label, 74, 223, .62, MUTED)
         for bounds, song in zip(SONG_BUTTONS, self.songs):
-            draw_button(frame, bounds, song.title, f"{len(song.pitches)} 音", self.pointer)
+            self.draw_button(frame, bounds, song.title, f"{len(song.pitches)} 音")
         put_text(frame, "方向键选曲   回车开始   Esc 返回", 72, 756, .53, MUTED)
         return frame
 
     def controls(self):
         if self.page == "home":
-            return (TEACH_BUTTON, PLAY_BUTTON, FREE_BUTTON, FULLSCREEN_BUTTON)
+            return (TEACH_BUTTON, PLAY_BUTTON, FREE_BUTTON)
         if self.page == "library":
             return (HOME_BUTTON, *SONG_BUTTONS[:len(self.songs)])
         if self.page == "practice" and not self.practice.finished:
@@ -189,13 +263,17 @@ class GameView:
         if self.practice is not None:
             if self.practice.finished:
                 return
+            score_before = self.practice.score if isinstance(self.practice, PracticeRound) else None
             self.practice.tap(event)
+            if score_before is not None and self.practice.score > score_before:
+                self.score_at = event.ts
         self.last_tap = event
         self.sound.play(event.key_id)
 
-    def frame(self, now):
+    def frame(self, now, viewport=None):
+        self.frame_time = now
         if self.page == "home":
-            return self.home()
+            return self.home(viewport.width, viewport.height) if viewport else self.home()
         if self.page == "library":
             return self.library()
 
@@ -209,8 +287,9 @@ class GameView:
                 level = (1 - age / FLASH_SECONDS) ** 1.4
 
         if self.page == "practice":
+            score_age = None if self.score_at is None else max(0, now - self.score_at)
             panel = practice_frame(self.renderer, self.practice, hover, active, level,
-                                   self.renderer.shortcuts)
+                                   self.renderer.shortcuts, score_age)
         elif self.page == "teaching":
             panel = teaching_frame(self.renderer, self.practice, hover, active, level)
         else:
@@ -221,29 +300,38 @@ class GameView:
         height = panel.shape[0]
         stage[panel_y:panel_y + height, PANEL_X:PANEL_X + WIDTH] = panel
         back_label = "返回选曲" if self.practice is not None else "返回主页"
-        draw_button(stage, HOME_BUTTON, back_label, "", self.pointer)
+        self.draw_button(stage, HOME_BUTTON, back_label)
         if self.page == "practice":
             title = "再弹一次" if self.practice.finished else "结束练习"
-            draw_button(stage, ROUND_BUTTON, title, "", self.pointer, primary=True)
+            self.draw_button(stage, ROUND_BUTTON, title, primary=True)
             if not self.practice.finished:
-                draw_button(stage, SKIP_BUTTON, "跳过此音", "", self.pointer)
+                self.draw_button(stage, SKIP_BUTTON, "跳过此音")
         elif self.page == "teaching":
             title = "再学一次" if self.practice.finished else "从头练习"
-            draw_button(stage, ROUND_BUTTON, title, "", self.pointer, primary=True)
+            self.draw_button(stage, ROUND_BUTTON, title, primary=True)
         if self.sound.error:
             put_text(stage, "音频输出不可用", 20, 777, .52, TAP)
         return stage
 
 
 def run_game(renderer, initial_page="home", fullscreen=False):
+    if sys.platform == "win32":
+        from ctypes import c_void_p, windll
+
+        # Ask Windows to present our canvas in device pixels on scaled displays.
+        set_dpi_context = getattr(windll.user32, "SetProcessDpiAwarenessContext", None)
+        if set_dpi_context is not None:
+            set_dpi_context(c_void_p(-4))
     root = tk.Tk()
     root.title("虚拟钢琴")
-    width = min(1060, root.winfo_screenwidth() - 80)
-    height = min(776, root.winfo_screenheight() - 100)
-    root.geometry(f"{width}x{height}")
+    initial = Viewport.fit(min(STAGE_WIDTH, root.winfo_screenwidth() - 80),
+                           min(STAGE_HEIGHT, root.winfo_screenheight() - 100))
+    root.geometry(f"{initial.width}x{initial.height}")
     root.minsize(560, 410)
     canvas = tk.Canvas(root, background="#191818", highlightthickness=0)
     canvas.pack(fill=tk.BOTH, expand=True)
+    backdrop = PianoBackdrop()
+    backdrop_id = canvas.create_image(0, 0, anchor="nw", state="disabled")
     image_id = canvas.create_image(0, 0, anchor="nw")
     sound = PianoSound(renderer.names)
     view = GameView(renderer, sound, initial_page)
@@ -251,6 +339,8 @@ def run_game(renderer, initial_page="home", fullscreen=False):
     root.attributes("-fullscreen", fullscreen)
     viewport = Viewport.fit(1, 1)
     image = None
+    backdrop_image = None
+    backdrop_size = None
     next_frame = None
     pressed_keys = set()
     key_ids = {letter.lower(): index for index, letter in enumerate(renderer.shortcuts)}
@@ -269,10 +359,43 @@ def run_game(renderer, initial_page="home", fullscreen=False):
     def leave(_event):
         view.pointer = None
 
-    def click(event):
+    def press_button(event):
         motion(event)
         view.focus_index = None
+        bounds = next((bounds for bounds in view.controls() if contains(bounds, view.pointer)), None)
+        if bounds is not None:
+            view.button_motion = ButtonMotion(bounds, "mouse")
+            return
+        view.button_motion = None
         activate_at_pointer()
+
+    def release_button(event):
+        motion(event)
+        motion_state = view.button_motion
+        if motion_state is not None and motion_state.trigger == "mouse":
+            release_motion(motion_state, contains(motion_state.bounds, view.pointer))
+
+    def release_motion(motion_state, activate):
+        if motion_state.released_at is not None:
+            return
+        motion_state.released_at = perf_counter()
+        if not activate:
+            return
+        controls = view.controls()
+
+        def activate_after_rebound():
+            if view.button_motion is not motion_state or view.controls() != controls:
+                return
+            left, top, right, bottom = motion_state.bounds
+            pointer, page, was_fullscreen = view.pointer, view.page, view.fullscreen
+            view.pointer = ((left + right) // 2, (top + bottom) // 2)
+            activate_at_pointer()
+            if view.page == page and view.fullscreen == was_fullscreen:
+                view.pointer = pointer
+            else:
+                view.pointer = None
+
+        root.after(BUTTON_ACTIVATE_MS, activate_after_rebound)
 
     def activate_at_pointer():
         now = perf_counter()
@@ -307,8 +430,6 @@ def run_game(renderer, initial_page="home", fullscreen=False):
             view.open_library("practice")
         elif contains(FREE_BUTTON, view.pointer):
             view.enter("free")
-        elif contains(FULLSCREEN_BUTTON, view.pointer):
-            toggle_fullscreen()
 
     def key_press(event):
         now = perf_counter()
@@ -328,11 +449,12 @@ def run_game(renderer, initial_page="home", fullscreen=False):
         if key in ("return", "space") and view.focus_index is not None:
             controls = view.controls()
             bounds = controls[view.focus_index % len(controls)]
-            view.pointer = ((bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2)
-            activate_at_pointer()
-            view.pointer = None
+            if key not in pressed_keys:
+                pressed_keys.add(key)
+                view.button_motion = ButtonMotion(bounds, key)
             return "break"
         if key == "escape":
+            view.button_motion = None
             if view.fullscreen:
                 toggle_fullscreen()
             elif view.page != "home":
@@ -348,23 +470,47 @@ def run_game(renderer, initial_page="home", fullscreen=False):
             view.accept_tap(TapEvent(now, 1, key_ids[key], .65, 1.0))
 
     def key_release(event):
-        pressed_keys.discard(event.keysym.lower())
+        key = event.keysym.lower()
+        pressed_keys.discard(key)
+        motion_state = view.button_motion
+        if motion_state is not None and motion_state.trigger == key:
+            release_motion(motion_state, True)
 
     def clear_pressed(_event):
         pressed_keys.clear()
+        view.button_motion = None
 
     def tick():
-        nonlocal viewport, image, next_frame
-        viewport = Viewport.fit(canvas.winfo_width(), canvas.winfo_height())
-        frame = view.frame(perf_counter())
-        if view.focus_index is not None:
+        nonlocal viewport, image, next_frame, backdrop_image, backdrop_size
+        size = canvas.winfo_width(), canvas.winfo_height()
+        if min(size) < 32:
+            next_frame = root.after(24, tick)
+            return
+        viewport = Viewport.fit(*size)
+        if size != backdrop_size:
+            backdrop_size = size
+            background = backdrop.for_size(*size)
+            if background is not None:
+                backdrop_image = ImageTk.PhotoImage(background)
+                canvas.itemconfigure(backdrop_id, image=backdrop_image)
+        frame = view.frame(perf_counter(), viewport)
+        if view.focus_index is not None and view.page != "home":
             controls = view.controls()
             view.focus_index %= len(controls)
             left, top, right, bottom = controls[view.focus_index]
             cv2.rectangle(frame, (left - 4, top - 4), (right + 4, bottom + 4),
                           HOVER, 2, cv2.LINE_AA)
-        scaled = cv2.resize(frame, (viewport.width, viewport.height), interpolation=cv2.INTER_LINEAR)
-        image = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB)))
+        if frame.shape[:2] == (viewport.height, viewport.width):
+            scaled = frame
+        else:
+            interpolation = cv2.INTER_AREA if viewport.width < STAGE_WIDTH else cv2.INTER_CUBIC
+            scaled = cv2.resize(frame, (viewport.width, viewport.height), interpolation=interpolation)
+        if backdrop_image is None:
+            pixels = cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB)
+        else:
+            pixels = cv2.cvtColor(scaled, cv2.COLOR_BGR2RGBA)
+            pixels[:, :, 3] = cv2.bitwise_not(cv2.inRange(scaled, APP_BACKGROUND, APP_BACKGROUND))
+        image = ImageTk.PhotoImage(Image.fromarray(pixels))
         canvas.coords(image_id, viewport.x, viewport.y)
         canvas.itemconfigure(image_id, image=image)
         next_frame = root.after(24, tick)
@@ -375,7 +521,8 @@ def run_game(renderer, initial_page="home", fullscreen=False):
 
     canvas.bind("<Motion>", motion)
     canvas.bind("<Leave>", leave)
-    canvas.bind("<Button-1>", click)
+    canvas.bind("<ButtonPress-1>", press_button)
+    canvas.bind("<ButtonRelease-1>", release_button)
     root.bind("<F11>", toggle_fullscreen)
     root.bind("<KeyPress>", key_press)
     root.bind("<KeyRelease>", key_release)
