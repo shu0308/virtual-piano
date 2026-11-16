@@ -46,6 +46,14 @@ py -3.13 -m venv .venv
 
 生成脚本默认更新 `docs/keyboard-a3.pdf`。回放默认读取 `fixtures/tap-events.json`，按相对时间依次产生 C4、C4、G4、G4、E4 五个 `TapEvent`。界面可消费 `src.app.replay.replay(path)` 返回的事件。若用 GUI 主线程渲染，请在后台消费，或使用界面定时器按事件时间调度。
 
+### D · 电脑端琴键演示
+
+```powershell
+.\.venv\Scripts\python.exe -m src.app.main
+```
+
+在窗口里按空格开始，按 R 重新播放，按 Esc 退出。默认回放五次模拟敲击，琴键依次闪亮 C4、C4、G4、G4、E4。每次闪亮后会恢复原色，最后显示 `Complete` 和 `5/5`。
+
 ### 模块接口
 
 - A 负责直接读取摄像头。其他模块使用 `HandFrame` 或 `TapEvent`。手部关键点为归一化图像坐标，桌面毫米坐标由标定映射得到。

@@ -9,8 +9,12 @@ from time import perf_counter, sleep
 from src.core.types import TapEvent
 
 
+def load_events(path: Path) -> list[TapEvent]:
+    return [TapEvent(**item) for item in json.loads(path.read_text(encoding="utf-8"))]
+
+
 def replay(path: Path) -> Iterator[TapEvent]:
-    events = [TapEvent(**item) for item in json.loads(path.read_text(encoding="utf-8"))]
+    events = load_events(path)
     start = perf_counter()
     for event in events:
         remaining = start + event.ts - perf_counter()
