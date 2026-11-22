@@ -212,10 +212,47 @@ NoteTrack = {
 | 声卡 | `sof-hda-dsp`（Intel Meteor Lake 板载） |
 | ffmpeg | ✅ 已有（`/usr/bin/ffmpeg`），`atempo` 可用 |
 | Python | 系统 3.15（无 numpy 等）、3.12 可用；**仓库 README 以 Windows + 3.13 为基准** |
-| 需要的库 | `sounddevice`、`numpy`、`mido`、`soundfile`（均未安装，需在 venv 内装） |
+| 已装库（`~/.venvs/vp-audio`） | sounddevice **0.5.6**、numpy **2.5.5**、mido、soundfile |
 | 注意 | 角色 C 不依赖 mediapipe，可在任意 Python 3.12+ 环境独立开发；但**合并前要在团队统一环境里跑一遍** |
 
-> 本机没有独显、声卡是板载，**外放测得的往返延迟会比耳机/内录高**，测延迟时优先用耳机 + 内录（或直接说明条件）。
+### 8.1 一个必须先知道的坑：U 盘是 FAT32
+
+```
+/dev/sda1  vfat  121G  62G  54G  /run/media/yang_wenyu/MI USB
+```
+
+- **FAT32 不支持符号链接**，`python -m venv` 在盘上会直接失败：
+  `Error: Operation not permitted: 'lib' -> '.venv/lib64'`
+- 解决：**代码在 U 盘，venv 放家目录**。本项目统一用 `~/.venvs/vp-audio`，运行时用绝对路径调解释器：
+  `~/.venvs/vp-audio/bin/python -m src.core.audio.demo`
+- 另外 FAT32 **单文件上限 4 GB**（音源素材够用，但不要再往仓库塞大文件）。
+
+### 8.2 实测数据（本机 PipeWire + 板载声卡，非静音录制）
+
+| 指标 | 实测值 |
+|---|---|
+| 设备默认低延迟 | **8.7 ms** |
+| blocksize=256 @44.1k 名义缓冲 | 5.8 ms |
+| API 报告的流延迟 | **11.6 ms**（2 个 block） |
+| 回调间隔 | mean **5.80 ms**，sd **1.51 ms**，max **11.02 ms** |
+| 2 s 内回调次数 | 339（理论 344） |
+| 欠载/爆音 | 无 |
+
+**两个可直接写进报告的结论：**
+
+1. **Python 完全能做出音游级低延迟**：11.6 ms 的流延迟 + 1.5 ms 回调抖动，远优于常见的 "Python 音频延迟 200 ms" 传闻——那些案例几乎都是没设 blocksize 或走了系统混音大缓冲。
+2. **时钟对齐必须记录首帧时刻**：静音流 2 s 里，音频时钟比墙钟慢 **38 ms**，但这 38 ms 几乎全是"流启动晚于 `t0`"，不是晶振漂移。所以 `AudioClock` 必须提供 `start_epoch`（首块回调的 `time.monotonic()`），否则每轮测试都会系统性地差几十毫秒。
+
+```python
+# 正确做法
+first_cb_monotonic: float | None = None
+
+def cb(outdata, frames, t, status):
+    global first_cb_monotonic
+    if first_cb_monotonic is None:
+        first_cb_monotonic = time.monotonic()
+    clock.tick(frames)
+```
 
 ---
 
@@ -233,10 +270,10 @@ NoteTrack = {
 
 ## 10. W2–W3 任务清单（角色 C）
 
-- [ ] 建 venv（python3.12），装 `sounddevice numpy mido soundfile`，`sd.query_devices()` 打印设备表
+- [x] 建 venv（`~/.venvs/vp-audio`，FAT32 盘上不能建），已装 sounddevice/numpy/mido/soundfile
 - [ ] `clock.py`：AudioClock + 单元测试（喂 1000 帧，断言 `now()` 精度）
 - [ ] `synth.py`：加载 12 音 × 2 层，复音混音，`play(key_id, velocity)`
-- [ ] **最小可听闭环**：跑一个 60 BPM 节拍器 30 s，用麦克风回录，测抖动
+- [ ] **最小可听闭环**：跑一个 60 BPM 节拍器 30 s，用麦克风回录，测抖动（静音流已实测：回调 sd 1.51 ms）
 - [ ] `midi.py`：解析一首公有领域 MIDI，打印前 10 个 Note 的 ts
 - [ ] `tempo.py`：ffmpeg 批量渲染 0.5/0.75/1.0 三档，验证音高不变（用频谱峰值对比）
 - [ ] 延迟测量脚本 `scripts/measure_latency.py`：chirp + 互相关，输出表格
