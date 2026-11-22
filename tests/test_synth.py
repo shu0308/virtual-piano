@@ -191,3 +191,54 @@ def test_release_state_is_a_single_snapshot(synth):
     for _ in range(8):
         synth.render_block(256)
     assert synth._release is None
+
+
+# -- batch: sample bank and config robustness ------------------------------
+
+def _write_fake_samples(directory, keys=12, layers=2, seconds=0.3):
+    import soundfile
+
+    rate = 44100
+    time_axis = np.arange(int(rate * seconds)) / rate
+    directory.mkdir(parents=True, exist_ok=True)
+    for key_id in range(keys):
+        for layer in range(layers):
+            tone = 0.4 * np.sin(2 * np.pi * (261.6 * 2 ** (key_id / 12)) * time_axis)
+            soundfile.write(directory / f"{key_id}_{layer}.wav",
+                            tone.astype(np.float32), rate, subtype="PCM_16")
+
+
+def test_wav_bank_is_used_when_complete(tmp_path, config):
+    _write_fake_samples(tmp_path / "samples")
+    local = json.loads(json.dumps(config))
+    local.setdefault("audio", {})["sample_dir"] = str(tmp_path / "samples")
+    synth = Synth(backend="null", config=local)
+    assert synth.bank_source == str(tmp_path / "samples")
+    assert len(synth.bank.layers[0]) == 2
+    synth.play(0, 0.8)
+    assert float(np.max(np.abs(synth.render_block(256)))) > 0.01
+
+
+def test_wav_bank_is_ignored_when_incomplete(tmp_path, config):
+    _write_fake_samples(tmp_path / "partial", keys=3)
+    local = json.loads(json.dumps(config))
+    local.setdefault("audio", {})["sample_dir"] = str(tmp_path / "partial")
+    synth = Synth(backend="null", config=local)
+    assert synth.bank_source == "synthesised"
+
+
+def test_config_fallback_defaults(config):
+    bare = {"key_names": config["key_names"]}
+    synth = Synth(backend="null", config=bare)
+    assert (synth.samplerate, synth.block, synth.voice_cap) == (44100, 256, 64)
+    assert synth.master_gain == 0.8
+
+
+def test_start_stop_are_idempotent_on_null_backend(config):
+    synth = Synth(backend="null", config=config)
+    synth.start()
+    synth.start()
+    synth.stop()
+    synth.stop()
+    synth.play(0, 0.5)
+    assert float(np.max(np.abs(synth.render_block(256)))) >= 0.0
