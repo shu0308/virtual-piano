@@ -15,3 +15,6 @@ assets/tempo/
 
 # 运行产物
 runs/
+
+# MediaPipe 模型（用 scripts/fetch_models.py 下载）
+models/*.task
