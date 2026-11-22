@@ -75,3 +75,88 @@ def test_accompaniment_is_mixed_and_advances(synth):
     assert synth.accompaniment_position == 256
     synth.clear_accompaniment()
     assert synth._accompaniment is None
+
+
+# -- batch 1: callback robustness -------------------------------------------
+
+def test_out_of_range_keys_are_rejected(synth):
+    synth.stop_all()
+    synth.render_block(256)          # flush the pending release
+    before = synth.rejected
+    synth.play(12, 1.0)
+    synth.play(-1, 1.0)
+    assert synth.rejected == before + 2
+    assert len(synth.pending) == 0
+
+
+def test_stop_all_fades_instead_of_clicking(synth):
+    synth.stop_all()
+    synth.render_block(256)
+    synth.play(0, 1.0)
+    baseline = 0.0
+    for _ in range(20):
+        block = synth.render_block(256).copy()
+        baseline = max(baseline, float(np.max(np.abs(np.diff(block)))))
+    last = synth.render_block(256).copy()
+    synth.stop_all()
+    previous = float(last[-1])
+    jump = 0.0
+    tails = []
+    for _ in range(6):
+        block = synth.render_block(256).copy()
+        jump = max(jump, abs(float(block[0]) - previous))
+        previous = float(block[-1])
+        tails.append(float(np.max(np.abs(block))))
+    assert jump < 0.3 * baseline, f"release step {jump:.4f} vs baseline {baseline:.4f}"
+    assert tails[-1] == 0.0, "voices must be silent when the fade completes"
+    assert len(synth._voices) == 0
+
+
+def test_higher_velocity_is_louder(synth):
+    peaks = {}
+    for velocity in (0.1, 1.0):
+        synth.stop_all()
+        synth.render_block(256)
+        synth.play(0, velocity)
+        peak = 0.0
+        for _ in range(16):
+            peak = max(peak, float(np.max(np.abs(synth.render_block(256)))))
+        peaks[velocity] = peak
+    assert peaks[1.0] > peaks[0.1] * 1.5
+
+
+def test_render_block_does_not_allocate(synth):
+    import tracemalloc
+
+    synth.stop_all()
+    synth.render_block(256)
+    for key_id in range(12):
+        synth.play(key_id, 0.8)
+    synth.render_block(256)
+
+    tracemalloc.start()
+    for _ in range(200):
+        synth.render_block(256)
+    _current, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 200 * 1024, f"allocated {peak / 1024:.0f} KB in 200 blocks"
+
+
+def test_callback_budget(synth):
+    import time as _time
+
+    synth.stop_all()
+    synth.render_block(256)
+    for key_id in range(12):
+        synth.play(key_id, 1.0)
+    synth.render_block(256)
+
+    start = _time.perf_counter()
+    for index in range(1000):
+        if index % 40 == 0:
+            for key_id in range(12):
+                synth.play(key_id, 1.0)
+        synth.render_block(256)
+    per_block_us = (_time.perf_counter() - start) / 1000 * 1e6
+    print(f"render_block(256) with voices: {per_block_us:.1f} us/block")
+    assert per_block_us < 2000

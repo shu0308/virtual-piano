@@ -158,11 +158,20 @@ class Synth:
         self.clock = AudioClock(samplerate)
         self.pending: deque[tuple[int, float]] = deque()
         self._voices: list[_Voice] = []
-        self._stop_requested = False
+        self._release_remaining = 0
+        self._release_total = 0
+        self._clear_after_block = False
         self._accompaniment: _Accompaniment | None = None
         self._stream = None
         self.underruns = 0
         self.peak = 0.0
+        self.rejected = 0
+        # Scratch buffers so the callback never allocates.
+        size = max(block, 2048)
+        self._out = np.zeros(size, dtype=np.float32)
+        self._tmp = np.zeros(size, dtype=np.float32)
+        self._ramp = np.zeros(size, dtype=np.float32)
+        self._arange = np.arange(size, dtype=np.float32)
 
     # -- transport ---------------------------------------------------------
     def start(self) -> None:
@@ -195,13 +204,23 @@ class Synth:
 
     # -- public API --------------------------------------------------------
     def play(self, key_id: int, velocity: float = 1.0) -> None:
-        """Queue a note. Safe to call from any thread."""
+        """Queue a note. Safe to call from any thread.
+
+        Out-of-range keys are dropped and counted in :attr:`rejected` rather
+        than raising inside the audio callback, where the exception would
+        silently stop the stream.
+        """
+        if not 0 <= int(key_id) < len(self.bank.layers):
+            self.rejected += 1
+            return
         self.pending.append((int(key_id), float(velocity)))
 
     def stop_all(self) -> None:
-        """Silence everything without touching lists the callback is using."""
+        """Fade every voice out over ~15 ms, then clear them."""
         self.pending.clear()
-        self._stop_requested = True
+        blocks = max(1, round(0.015 * self.samplerate / self.block))
+        self._release_total = blocks
+        self._release_remaining = blocks
 
     def load_accompaniment(self, source: "str | Path | np.ndarray") -> None:
         if isinstance(source, np.ndarray):
@@ -216,6 +235,10 @@ class Synth:
                 data = data.mean(axis=1)
         # One atomic reference swap: buffer and position always travel together.
         self._accompaniment = _Accompaniment(np.ascontiguousarray(data, dtype=np.float32), 0)
+        # A new section cancels any in-flight release so the chart is audible again.
+        self._release_remaining = 0
+        self._release_total = 0
+        self._clear_after_block = False
 
     def clear_accompaniment(self) -> None:
         self._accompaniment = None
@@ -226,35 +249,81 @@ class Synth:
         return 0 if state is None else state.position
 
     def render_block(self, frames: int) -> np.ndarray:
-        """Mix one block without any audio device. Used by tests and the CLI."""
-        out = np.zeros(frames, dtype=np.float32)
-        if self._stop_requested:
-            # Mutating the voice list here keeps it single-threaded: only the
-            # consumer (callback or test) ever clears it.
-            self._voices.clear()
-            self._stop_requested = False
+        """Mix one block into a reused buffer.
+
+        The returned array is a **view into an internal buffer**: consume it
+        before the next call and never keep a reference to it.
+        """
+        if frames > len(self._out):
+            self._out = np.zeros(frames, dtype=np.float32)
+            self._tmp = np.zeros(frames, dtype=np.float32)
+            self._ramp = np.zeros(frames, dtype=np.float32)
+            self._arange = np.arange(frames, dtype=np.float32)
+        out = self._out[:frames]
+        out.fill(0.0)
+
+        ramp = None
+        if self._release_remaining > 0:
+            # Sample-accurate linear fade: start -> end across this block, so the
+            # waveform never jumps when the release finishes.
+            start = self._release_remaining / self._release_total
+            self._release_remaining -= 1
+            end = self._release_remaining / self._release_total
+            ramp = self._ramp[:frames]
+            np.multiply(self._arange[:frames], (end - start) / frames, out=ramp)
+            ramp += start
+            if self._release_remaining == 0:
+                self._clear_after_block = True
+        else:
+            self._clear_after_block = False
+
         while self.pending:
             key_id, velocity = self.pending.popleft()
-            self._voices.append(_Voice(self.bank.pick(key_id, velocity), 0, 0.9))
+            soft, bright = self.bank.layers[key_id]
+            weight = float(np.clip(velocity, 0.0, 1.0))
+            gain = 0.25 + 0.75 * weight ** 1.5
+            # Two voices per note: the velocity crossfade costs no allocation.
+            self._voices.append(_Voice(soft, 0, gain * (1.0 - weight)))
+            self._voices.append(_Voice(bright, 0, gain * weight))
         if len(self._voices) > self.voice_cap:
             del self._voices[: len(self._voices) - self.voice_cap]
+
+        tmp = self._tmp[:frames]
         for voice in self._voices:
             available = min(frames, len(voice.buffer) - voice.position)
             if available > 0:
-                out[:available] += voice.buffer[voice.position: voice.position + available] * voice.gain
+                segment = voice.buffer[voice.position: voice.position + available]
+                np.multiply(segment, voice.gain, out=tmp[:available])
+                if ramp is not None:
+                    np.multiply(tmp[:available], ramp[:available], out=tmp[:available])
+                np.add(out[:available], tmp[:available], out=out[:available])
                 voice.position += available
-        self._voices = [voice for voice in self._voices if voice.position < len(voice.buffer)]
+
+        if self._clear_after_block:
+            self._voices.clear()
+            self._clear_after_block = False
+
+        # Reverse-order deletion keeps the list object identical.
+        index = len(self._voices) - 1
+        while index >= 0:
+            if self._voices[index].position >= len(self._voices[index].buffer):
+                del self._voices[index]
+            index -= 1
+
         accompaniment = self._accompaniment
-        if accompaniment is not None:
+        if accompaniment is not None and ramp is None:
             available = min(frames, len(accompaniment.buffer) - accompaniment.position)
             if available > 0:
-                out[:available] += accompaniment.buffer[
-                    accompaniment.position: accompaniment.position + available
-                ]
+                np.add(
+                    out[:available],
+                    accompaniment.buffer[accompaniment.position: accompaniment.position + available],
+                    out=out[:available],
+                )
                 accompaniment.position += available
-        mixed = np.tanh(out).astype(np.float32)
-        self.peak = max(self.peak, float(np.max(np.abs(mixed))) if frames else 0.0)
-        return mixed
+
+        np.tanh(out, out=out)
+        self.peak = max(self.peak, float(np.max(np.abs(out))) if frames else 0.0)
+        return out
 
     # -- callback ----------------------------------------------------------
     def _callback(self, outdata, frames, _time_info, status) -> None:
