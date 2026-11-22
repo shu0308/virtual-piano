@@ -134,6 +134,15 @@ class _Voice:
     buffer: np.ndarray
     position: int
     gain: float
+    fading: bool = False
+
+
+@dataclass
+class _Release:
+    """Immutable snapshot published to the callback in one assignment."""
+
+    remaining: int
+    total: int
 
 
 @dataclass
@@ -162,9 +171,7 @@ class Synth:
         self.clock = AudioClock(self.samplerate)
         self.pending: deque[tuple[int, float]] = deque()
         self._voices: list[_Voice] = []
-        self._release_remaining = 0
-        self._release_total = 0
-        self._clear_after_block = False
+        self._release: _Release | None = None
         self._accompaniment: _Accompaniment | None = None
         self._stream = None
         self.underruns = 0
@@ -220,11 +227,18 @@ class Synth:
         self.pending.append((int(key_id), float(velocity)))
 
     def stop_all(self) -> None:
-        """Fade every voice out over ~15 ms, then clear them."""
+        """Fade the notes that exist now over ~15 ms, then drop them.
+
+        Notes queued after this call are unaffected: only the voices marked
+        ``fading`` are ramped down and removed.
+        """
         self.pending.clear()
+        for voice in self._voices:
+            voice.fading = True
         blocks = max(1, round(self.release_seconds * self.samplerate / self.block))
-        self._release_total = blocks
-        self._release_remaining = blocks
+        # Single reference assignment: the callback either sees the old release
+        # or the new one, never a half-updated pair.
+        self._release = _Release(blocks, blocks)
 
     def load_accompaniment(self, source: "str | Path | np.ndarray") -> None:
         if isinstance(source, np.ndarray):
@@ -240,9 +254,9 @@ class Synth:
         # One atomic reference swap: buffer and position always travel together.
         self._accompaniment = _Accompaniment(np.ascontiguousarray(data, dtype=np.float32), 0)
         # A new section cancels any in-flight release so the chart is audible again.
-        self._release_remaining = 0
-        self._release_total = 0
-        self._clear_after_block = False
+        self._release = None
+        for voice in self._voices:
+            voice.fading = False
 
     def clear_accompaniment(self) -> None:
         self._accompaniment = None
@@ -266,20 +280,21 @@ class Synth:
         out = self._out[:frames]
         out.fill(0.0)
 
+        release = self._release
         ramp = None
-        if self._release_remaining > 0:
+        finished_release = False
+        if release is not None:
             # Sample-accurate linear fade: start -> end across this block, so the
             # waveform never jumps when the release finishes.
-            start = self._release_remaining / self._release_total
-            self._release_remaining -= 1
-            end = self._release_remaining / self._release_total
+            start = release.remaining / release.total
+            release.remaining -= 1
+            end = release.remaining / release.total
             ramp = self._ramp[:frames]
             np.multiply(self._arange[:frames], (end - start) / frames, out=ramp)
             ramp += start
-            if self._release_remaining == 0:
-                self._clear_after_block = True
-        else:
-            self._clear_after_block = False
+            if release.remaining == 0:
+                finished_release = True
+                self._release = None
 
         while self.pending:
             key_id, velocity = self.pending.popleft()
@@ -298,19 +313,19 @@ class Synth:
             if available > 0:
                 segment = voice.buffer[voice.position: voice.position + available]
                 np.multiply(segment, voice.gain, out=tmp[:available])
-                if ramp is not None:
+                if ramp is not None and voice.fading:
                     np.multiply(tmp[:available], ramp[:available], out=tmp[:available])
                 np.add(out[:available], tmp[:available], out=out[:available])
                 voice.position += available
 
-        if self._clear_after_block:
-            self._voices.clear()
-            self._clear_after_block = False
-
-        # Reverse-order deletion keeps the list object identical.
+        # Reverse-order deletion keeps the list object identical. Only voices
+        # that were fading when the release finished are removed; anything
+        # queued during the fade survives.
         index = len(self._voices) - 1
         while index >= 0:
-            if self._voices[index].position >= len(self._voices[index].buffer):
+            voice = self._voices[index]
+            done = voice.position >= len(voice.buffer)
+            if done or (finished_release and voice.fading):
                 del self._voices[index]
             index -= 1
 

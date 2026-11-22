@@ -98,13 +98,19 @@ class TempoTable:
 
     def __init__(self, tempo_map: list[tuple[int, int]], ticks_per_beat: int) -> None:
         self.ticks_per_beat = ticks_per_beat
+        # Seed with tick 0: some files place their first set_tempo later, and a
+        # table without a tick-0 entry extrapolates backwards with the wrong tempo.
+        merged: dict[int, int] = {0: DEFAULT_TEMPO}
+        for tick, tempo in tempo_map:
+            merged[int(tick)] = int(tempo)
+        entries = sorted(merged.items())
         self.ticks: list[int] = []
         self.seconds: list[float] = []
         self.tempos: list[int] = []
         elapsed = 0.0
         previous_tick = 0
         tempo = DEFAULT_TEMPO
-        for map_tick, map_tempo in tempo_map:
+        for map_tick, map_tempo in entries:
             elapsed += (map_tick - previous_tick) / ticks_per_beat * tempo / 1_000_000
             self.ticks.append(map_tick)
             self.seconds.append(elapsed)

@@ -187,3 +187,13 @@ def test_tempo_table_matches_reference():
     for _ in range(100):
         tick = random.randint(0, 3000)
         assert table.at(tick) == pytest.approx(tick_to_seconds(tick, tempo_map, 480), abs=1e-9)
+
+
+def test_tempo_table_handles_missing_tick_zero():
+    from src.core.audio.midi import TempoTable
+
+    table = TempoTable([(480, 600000)], 480)      # first tempo only at beat 1
+    assert table.at(0) == pytest.approx(0.0)
+    assert table.at(120) == pytest.approx(0.125)  # still 120 BPM before the change
+    assert table.at(480) == pytest.approx(0.5)
+    assert table.at(600) == pytest.approx(0.65)   # 60 BPM afterwards

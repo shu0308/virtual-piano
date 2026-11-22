@@ -160,3 +160,34 @@ def test_callback_budget(synth):
     per_block_us = (_time.perf_counter() - start) / 1000 * 1e6
     print(f"render_block(256) with voices: {per_block_us:.1f} us/block")
     assert per_block_us < 2000
+
+
+# -- review fixes ----------------------------------------------------------
+
+def test_note_played_during_release_is_not_swallowed(synth):
+    synth.stop_all()
+    synth.render_block(256)
+    synth.play(0, 1.0)
+    for _ in range(8):
+        synth.render_block(256)
+    synth.stop_all()                     # start a fade with a note ringing
+    synth.render_block(256)
+    synth.play(4, 1.0)                   # pressed while the fade is in flight
+    peak = 0.0
+    for _ in range(8):
+        peak = max(peak, float(np.max(np.abs(synth.render_block(256)))))
+    assert peak > 0.05, "a note queued during a release must still sound"
+
+
+def test_release_state_is_a_single_snapshot(synth):
+    synth.play(0, 1.0)
+    synth.render_block(256)
+    synth.stop_all()
+    assert synth._release is not None
+    total = synth._release.total
+    assert total >= 1
+    synth.render_block(256)
+    # Finishing the fade must drop the release object, not leave a zeroed pair.
+    for _ in range(8):
+        synth.render_block(256)
+    assert synth._release is None

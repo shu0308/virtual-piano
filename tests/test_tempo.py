@@ -103,5 +103,5 @@ def test_set_rate_fades_and_resets_position(tone: Path, tmp_path: Path):
     chart = NoteTrack(notes=[Note(1.0, 0, 0.5)], bpm=120.0, beats_per_bar=4, duration=1.5, path="x")
     scaled = set_rate(0.5, synth, chart, variants)
     assert synth.accompaniment_position == 0
-    assert synth._release_remaining > 0          # release started, not an instant cut
+    assert synth._release is not None            # release started, not an instant cut
     assert scaled.notes[0].ts == pytest.approx(2.0)
