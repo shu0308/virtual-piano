@@ -52,6 +52,7 @@ def test_render_block_is_bounded(synth):
 
 def test_voice_cap_limits_polyphony(synth):
     synth.stop_all()
+    synth.render_block(256)
     for _ in range(200):
         synth.play(0, 1.0)
     synth.render_block(256)
@@ -71,6 +72,6 @@ def test_accompaniment_is_mixed_and_advances(synth):
     synth.load_accompaniment(tone)
     block = synth.render_block(256)
     assert float(np.max(np.abs(block))) > 1e-3
-    assert synth._accompaniment_position == 256
+    assert synth.accompaniment_position == 256
     synth.clear_accompaniment()
     assert synth._accompaniment is None

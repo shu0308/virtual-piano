@@ -136,6 +136,14 @@ class _Voice:
     gain: float
 
 
+@dataclass
+class _Accompaniment:
+    """Published as a single reference so the callback never sees a torn pair."""
+
+    buffer: np.ndarray
+    position: int = 0
+
+
 class Synth:
     """Mixer with a null backend for tests and a sounddevice backend for play."""
 
@@ -150,8 +158,8 @@ class Synth:
         self.clock = AudioClock(samplerate)
         self.pending: deque[tuple[int, float]] = deque()
         self._voices: list[_Voice] = []
-        self._accompaniment: np.ndarray | None = None
-        self._accompaniment_position = 0
+        self._stop_requested = False
+        self._accompaniment: _Accompaniment | None = None
         self._stream = None
         self.underruns = 0
         self.peak = 0.0
@@ -191,8 +199,9 @@ class Synth:
         self.pending.append((int(key_id), float(velocity)))
 
     def stop_all(self) -> None:
+        """Silence everything without touching lists the callback is using."""
         self.pending.clear()
-        self._voices.clear()
+        self._stop_requested = True
 
     def load_accompaniment(self, source: "str | Path | np.ndarray") -> None:
         if isinstance(source, np.ndarray):
@@ -205,16 +214,25 @@ class Synth:
                 raise ValueError(f"accompaniment is {rate} Hz, expected {self.samplerate}")
             if data.ndim > 1:
                 data = data.mean(axis=1)
-        self._accompaniment = np.ascontiguousarray(data, dtype=np.float32)
-        self._accompaniment_position = 0
+        # One atomic reference swap: buffer and position always travel together.
+        self._accompaniment = _Accompaniment(np.ascontiguousarray(data, dtype=np.float32), 0)
 
     def clear_accompaniment(self) -> None:
         self._accompaniment = None
-        self._accompaniment_position = 0
+
+    @property
+    def accompaniment_position(self) -> int:
+        state = self._accompaniment
+        return 0 if state is None else state.position
 
     def render_block(self, frames: int) -> np.ndarray:
         """Mix one block without any audio device. Used by tests and the CLI."""
         out = np.zeros(frames, dtype=np.float32)
+        if self._stop_requested:
+            # Mutating the voice list here keeps it single-threaded: only the
+            # consumer (callback or test) ever clears it.
+            self._voices.clear()
+            self._stop_requested = False
         while self.pending:
             key_id, velocity = self.pending.popleft()
             self._voices.append(_Voice(self.bank.pick(key_id, velocity), 0, 0.9))
@@ -226,13 +244,14 @@ class Synth:
                 out[:available] += voice.buffer[voice.position: voice.position + available] * voice.gain
                 voice.position += available
         self._voices = [voice for voice in self._voices if voice.position < len(voice.buffer)]
-        if self._accompaniment is not None:
-            available = min(frames, len(self._accompaniment) - self._accompaniment_position)
+        accompaniment = self._accompaniment
+        if accompaniment is not None:
+            available = min(frames, len(accompaniment.buffer) - accompaniment.position)
             if available > 0:
-                out[:available] += self._accompaniment[
-                    self._accompaniment_position: self._accompaniment_position + available
+                out[:available] += accompaniment.buffer[
+                    accompaniment.position: accompaniment.position + available
                 ]
-                self._accompaniment_position += available
+                accompaniment.position += available
         mixed = np.tanh(out).astype(np.float32)
         self.peak = max(self.peak, float(np.max(np.abs(mixed))) if frames else 0.0)
         return mixed
