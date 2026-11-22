@@ -5,7 +5,8 @@ from pathlib import Path
 import mido
 import pytest
 
-from src.core.audio.midi import NoteTrack, load, scale_rate, tick_to_seconds
+from src.core.audio.midi import NoteTrack, load, melody_only, scale_rate, tick_to_seconds
+from src.core.types import Note
 from tests.conftest import ROOT
 
 
@@ -197,3 +198,64 @@ def test_tempo_table_handles_missing_tick_zero():
     assert table.at(120) == pytest.approx(0.125)  # still 120 BPM before the change
     assert table.at(480) == pytest.approx(0.5)
     assert table.at(600) == pytest.approx(0.65)   # 60 BPM afterwards
+
+
+# -- batch 3: melody (skyline) reduction -----------------------------------
+
+def test_melody_only_keeps_top_of_chord_and_preserves_order():
+    notes = [
+        Note(ts=0.0, key_id=0, duration=0.5),   # C
+        Note(ts=0.0, key_id=4, duration=0.5),   # E
+        Note(ts=0.0, key_id=7, duration=0.5),   # G (top)
+        Note(ts=0.6, key_id=2, duration=0.5),   # D
+        Note(ts=0.6, key_id=9, duration=0.5),   # A (top)
+    ]
+    result = melody_only(notes)
+    assert len(result) == 2
+    assert result[0].ts == pytest.approx(0.0)
+    assert result[0].key_id == 7
+    assert result[1].ts == pytest.approx(0.6)
+    assert result[1].key_id == 9
+    assert [note.ts for note in result] == sorted(note.ts for note in result)
+
+
+def test_melody_only_shortens_overlapping_note_with_floor():
+    notes = [
+        Note(ts=0.0, key_id=0, duration=1.0),
+        Note(ts=0.5, key_id=2, duration=0.5),
+    ]
+    result = melody_only(notes)
+    assert len(result) == 2
+    # shortened to end exactly where the next note begins
+    assert result[0].duration == pytest.approx(0.5)
+    assert result[1].duration == pytest.approx(0.5)  # last note untouched
+
+    tight = [
+        Note(ts=0.0, key_id=0, duration=1.0),
+        Note(ts=0.04, key_id=2, duration=0.5),
+    ]
+    result = melody_only(tight)
+    # 0.04 s apart but beyond overlap_s: the 0.05 s floor kicks in
+    assert result[0].duration == pytest.approx(0.05)
+
+
+def test_load_melody_skyline_on_ode():
+    path = ROOT / "assets" / "charts" / "ode.mid"
+    if not path.exists():
+        pytest.skip("ode.mid missing")
+    chart = load(path, melody=True)
+    ts = [note.ts for note in chart.notes]
+    assert ts == sorted(ts)
+    assert len(ts) == len(set(ts))  # strictly increasing
+    for current, following in zip(chart.notes, chart.notes[1:]):
+        overlap = (current.ts + current.duration) - following.ts
+        assert overlap <= 0.03
+
+
+def test_load_without_melody_unchanged():
+    path = ROOT / "assets" / "charts" / "ode.mid"
+    if not path.exists():
+        pytest.skip("ode.mid missing")
+    chart = load(path)
+    assert chart.melody is False
+    assert len(chart.notes) == 107  # unchanged by the melody feature

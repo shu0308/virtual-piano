@@ -167,7 +167,15 @@ class Synth:
         self.master_gain = float(audio.get("master_gain", 0.8))
         self.release_seconds = float(audio.get("release_ms", 15)) / 1000.0
         self.backend = backend
-        self.bank = SampleBank.from_config(self.config, self.samplerate)
+        sample_dir = Path(audio.get("sample_dir", "assets/samples"))
+        expected = {str(index) for index in range(len(self.config["key_names"]))}
+        present = {path.stem.split("_")[0] for path in sample_dir.glob("*.wav")} if sample_dir.is_dir() else set()
+        if sample_dir.is_dir() and expected.issubset(present):
+            self.bank = SampleBank.from_wav_dir(sample_dir, self.samplerate)
+            self.bank_source = str(sample_dir)
+        else:
+            self.bank = SampleBank.from_config(self.config, self.samplerate)
+            self.bank_source = "synthesised"
         self.clock = AudioClock(self.samplerate)
         self.pending: deque[tuple[int, float]] = deque()
         self._voices: list[_Voice] = []

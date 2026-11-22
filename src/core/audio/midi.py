@@ -37,6 +37,7 @@ class NoteTrack:
     path: str = ""
     dropped: int = 0
     folded: int = 0
+    melody: bool = False
 
     def __len__(self) -> int:
         return len(self.notes)
@@ -53,6 +54,7 @@ class NoteTrack:
             path=self.path,
             dropped=self.dropped,
             folded=self.folded,
+            melody=self.melody,
         )
 
 
@@ -181,7 +183,31 @@ def fold_pitch(pitch: int) -> int | None:
     return pitch if LOWEST_PITCH <= pitch <= HIGHEST_PITCH else None
 
 
-def load(path: Path | str, fold: bool = False) -> NoteTrack:
+def melody_only(notes: list[Note], overlap_s: float = 0.03) -> list[Note]:
+    """Reduce a chordal texture to a single melodic line (skyline).
+
+    Notes whose start times fall within ``overlap_s`` of one another are treated
+    as a chord and collapsed to their highest pitch. Each kept note is then
+    shortened so it ends when the next kept note begins, never below 0.05 s.
+    """
+    if not notes:
+        return []
+    ordered = sorted(notes, key=lambda note: note.ts)
+    kept: list[Note] = []
+    for note in ordered:
+        if kept and note.ts - kept[-1].ts <= overlap_s:
+            if note.key_id > kept[-1].key_id:
+                kept[-1] = Note(kept[-1].ts, note.key_id, kept[-1].duration)
+        else:
+            kept.append(Note(note.ts, note.key_id, note.duration))
+    for index in range(len(kept) - 1):
+        gap = kept[index + 1].ts - kept[index].ts
+        if kept[index].duration > gap:
+            kept[index] = Note(kept[index].ts, kept[index].key_id, max(0.05, gap))
+    return kept
+
+
+def load(path: Path | str, fold: bool = False, melody: bool = False) -> NoteTrack:
     """Parse a MIDI file into seconds, keeping the best melodic track."""
     path = Path(path)
     midi = mido.MidiFile(path)
@@ -213,6 +239,8 @@ def load(path: Path | str, fold: bool = False) -> NoteTrack:
         notes.append(Note(ts=start, key_id=key_pitch - LOWEST_PITCH,
                           duration=max(0.02, end - start)))
     notes.sort(key=lambda note: note.ts)
+    if melody:
+        notes = melody_only(notes)
 
     total = max((note.ts + note.duration for note in notes), default=0.0)
     beats_per_bar = _beats_per_bar(midi)
@@ -225,6 +253,7 @@ def load(path: Path | str, fold: bool = False) -> NoteTrack:
         path=str(path),
         dropped=dropped,
         folded=folded,
+        melody=melody,
     )
 
 
@@ -240,7 +269,7 @@ def describe(track: NoteTrack) -> str:
     lines = [
         f"path: {track.path}",
         f"bpm: {track.bpm:.2f} | beats/bar: {track.beats_per_bar} | duration: {track.duration:.2f} s",
-        f"notes: {len(track.notes)} | folded (octave shift): {track.folded} | dropped: {track.dropped}",
+        f"notes: {len(track.notes)} | folded (octave shift): {track.folded} | dropped: {track.dropped} | melody: {'on' if track.melody else 'off'}",
     ]
     return "\n".join(lines)
 
@@ -251,9 +280,10 @@ def main() -> int:
     parser.add_argument("--print", dest="print_all", action="store_true")
     parser.add_argument("--stats", action="store_true")
     parser.add_argument("--fold", action="store_true", help="Shift out-of-range notes by octaves")
+    parser.add_argument("--melody", action="store_true", help="Reduce to a single melodic line (skyline)")
     args = parser.parse_args()
     try:
-        track = load(args.path, fold=args.fold)
+        track = load(args.path, fold=args.fold, melody=args.melody)
     except Exception as error:  # noqa: BLE001 - CLI reports any parse failure
         print(f"Could not parse {args.path}: {error}")
         return 2
