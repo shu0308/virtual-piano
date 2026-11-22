@@ -203,22 +203,21 @@ def main() -> int:
     if args.rate != 1.0 or looping:
         backing = Path("assets/tempo") / f"{args.chart.stem}_{args.rate:.2f}.wav"
         if not backing.is_file():
-            print(f"Missing backing track: {backing}")
-            print("python scripts/render_chart.py --fold --melody --rates 0.5,0.75,1.0")
+            print(f"Missing backing track: {backing}\n"
+                  "python scripts/render_chart.py --fold --melody --rates 0.5,0.75,1.0")
             return 2
 
-    if args.rate != 1.0:
-        track = track.scale_rate(args.rate)
-
+    track = track.scale_rate(args.rate)
     # 0 means "run to the end of the chart, plus a tail for the last release".
     cap = args.seconds_cap if args.seconds_cap > 0 else track.duration + 5.0
 
+    loop_audio = None
     if looping:
         start, end = args.loop_start, args.loop_end
         if end <= start:
             print("Loop section must satisfy --loop-end > --loop-start.")
             return 2
-        track = loop_track(track, start, end, cap)
+        track, loop_audio = loop_section(track, backing, start, end, cap)
 
     rng = np.random.default_rng(SEED)
     events = build_events(track, args.skip, args.jitter_ms, rng)
@@ -233,18 +232,15 @@ def main() -> int:
         print(f"Could not build the synth: {error}")
         return 2
 
-    if backing is not None:
-        if looping:
-            loop_backing(synth, backing, start, end, cap)
-        else:
-            synth.load_accompaniment(backing)
+    if loop_audio is not None:
+        synth.load_accompaniment(loop_audio)
+    elif backing is not None:
+        synth.load_accompaniment(backing)
 
     header = (f"chart {args.chart} | notes {len(track.notes)} | skip {args.skip} | "
               f"jitter {args.jitter_ms} ms | backend {args.backend} | "
-              f"bank {synth.bank_source} | melody {'on' if args.melody else 'off'} | "
-              f"rate {args.rate:.2f}")
-    if looping:
-        header += f" | loop {start:.1f}-{end:.1f}s"
+              f"bank {synth.bank_source} | melody {'on' if args.melody else 'off'} | rate {args.rate:.2f}"
+              + (f" | loop {start:.1f}-{end:.1f}s" if looping else ""))
     print(header)
 
     try:
