@@ -1,0 +1,313 @@
+"""Polyphonic sample playback for the virtual piano.
+
+Design rules, in order of importance:
+
+1. One stream only. Accompaniment and key strikes are mixed into the same
+   ``OutputStream`` so the project has exactly one clock.
+2. The audio callback never allocates, locks, prints or touches the disk.
+   ``play`` only appends to a deque; the callback drains it.
+3. Every sample is decoded or synthesised once at start-up and kept in memory,
+   so a key press costs nothing but a list append.
+
+Piano samples are synthesised additively so the repository stays small and
+license-free. :meth:`SampleBank.from_wav_dir` is the seam for real recordings
+(for example the CC-BY-3.0 Salamander Grand Piano) without touching the mixer.
+"""
+
+import argparse
+from collections import deque
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import time
+
+import numpy as np
+
+from src.core.audio.clock import AudioClock
+
+DEFAULT_CONFIG = Path("config/dev.json")
+ATTACK_S = 0.005
+FADE_S = 0.002
+LAYERS = ("soft", "bright")
+PARTIALS = ((1.0, 1.00), (2.0, 0.45), (3.003, 0.22), (4.01, 0.12), (5.02, 0.06))
+
+
+def midi_to_frequency(pitch: int) -> float:
+    """Equal-tempered pitch to hertz, A4 = 440 Hz."""
+    return 440.0 * 2.0 ** ((pitch - 69) / 12.0)
+
+
+def synth_tone(pitch: int, seconds: float, samplerate: int, brightness: float,
+               seed: int = 0) -> np.ndarray:
+    """Additive piano-like tone with inharmonic partials and a hammer attack."""
+    frames = max(1, int(round(seconds * samplerate)))
+    time_axis = np.arange(frames, dtype=np.float32) / samplerate
+    rng = np.random.default_rng(seed + pitch)
+    out = np.zeros(frames, dtype=np.float32)
+    for index, (ratio, amplitude) in enumerate(PARTIALS):
+        decay = 1.8 + 1.6 * index / max(brightness, 0.2)
+        detune = ratio * (1.0 + 0.0015 * index)
+        phase = rng.uniform(0.0, 2.0 * np.pi)
+        gain = amplitude if index == 0 else amplitude * brightness
+        out += (gain * np.sin(2.0 * np.pi * midi_to_frequency(pitch) * detune * time_axis + phase)
+                * np.exp(-decay * time_axis)).astype(np.float32)
+    noise = rng.normal(0.0, 1.0, frames).astype(np.float32) * np.exp(-60.0 * time_axis)
+    out += 0.12 * float(brightness) * noise
+    out = _apply_envelope(out, samplerate)
+    peak = float(np.max(np.abs(out)))
+    return out if peak <= 0 else (out / peak * 0.9).astype(np.float32)
+
+
+def _apply_envelope(samples: np.ndarray, samplerate: int) -> np.ndarray:
+    """Short attack and fade-out so a truncated buffer never clicks."""
+    frames = len(samples)
+    attack = min(int(ATTACK_S * samplerate), frames // 2)
+    fade = min(int(FADE_S * samplerate), frames // 2)
+    if attack:
+        samples[:attack] *= np.linspace(0.0, 1.0, attack, dtype=np.float32)
+    if fade:
+        samples[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+    return samples
+
+
+class SampleBank:
+    """Velocitiy layers for every key in ``config["key_names"]``."""
+
+    def __init__(self, layers: dict[int, list[np.ndarray]], samplerate: int) -> None:
+        self.layers = layers
+        self.samplerate = samplerate
+
+    @classmethod
+    def from_config(cls, config: dict, samplerate: int, seconds: float = 3.0) -> "SampleBank":
+        pitches = key_pitches(config)
+        layers = {
+            key_id: [
+                synth_tone(pitch, seconds, samplerate, brightness=0.55, seed=1),
+                synth_tone(pitch, seconds, samplerate, brightness=1.0, seed=2),
+            ]
+            for key_id, pitch in enumerate(pitches)
+        }
+        return cls(layers, samplerate)
+
+    @classmethod
+    def from_wav_dir(cls, directory: Path, samplerate: int) -> "SampleBank":
+        """Load real recordings named ``<key_id>_<layer>.wav``."""
+        import soundfile
+
+        files = sorted(directory.glob("*.wav"))
+        if not files:
+            raise FileNotFoundError(f"no wav files in {directory}")
+        layers: dict[int, list[np.ndarray]] = {}
+        for path in files:
+            key_text, _, _layer = path.stem.partition("_")
+            data, rate = soundfile.read(path, dtype="float32", always_2d=False)
+            if rate != samplerate:
+                raise ValueError(f"{path} is {rate} Hz, expected {samplerate}")
+            if data.ndim > 1:
+                data = data.mean(axis=1)
+            layers.setdefault(int(key_text), []).append(np.ascontiguousarray(data))
+        return cls(layers, samplerate)
+
+    def pick(self, key_id: int, velocity: float) -> np.ndarray:
+        """Crossfade between the soft and bright layer."""
+        layers = self.layers[key_id]
+        if len(layers) == 1:
+            return layers[0]
+        position = float(np.clip(velocity, 0.0, 1.0)) * (len(layers) - 1)
+        low = int(np.floor(position))
+        high = min(low + 1, len(layers) - 1)
+        weight = position - low
+        if weight <= 0.0 or low == high:
+            return layers[low]
+        blend = (1.0 - weight) * layers[low][: len(layers[high])]
+        blend = blend + weight * layers[high][: len(blend)]
+        return blend.astype(np.float32)
+
+
+def key_pitches(config: dict) -> list[int]:
+    """Key ids start at MIDI 60 (C4) and follow ``key_names`` length."""
+    return list(range(60, 60 + len(config["key_names"])))
+
+
+@dataclass
+class _Voice:
+    buffer: np.ndarray
+    position: int
+    gain: float
+
+
+class Synth:
+    """Mixer with a null backend for tests and a sounddevice backend for play."""
+
+    def __init__(self, samplerate: int = 44100, block: int = 256, backend: str = "sounddevice",
+                 config: dict | None = None, voice_cap: int = 48) -> None:
+        self.samplerate = samplerate
+        self.block = block
+        self.backend = backend
+        self.voice_cap = voice_cap
+        self.config = config if config is not None else _load_config()
+        self.bank = SampleBank.from_config(self.config, samplerate)
+        self.clock = AudioClock(samplerate)
+        self.pending: deque[tuple[int, float]] = deque()
+        self._voices: list[_Voice] = []
+        self._accompaniment: np.ndarray | None = None
+        self._accompaniment_position = 0
+        self._stream = None
+        self.underruns = 0
+        self.peak = 0.0
+
+    # -- transport ---------------------------------------------------------
+    def start(self) -> None:
+        if self.backend != "sounddevice":
+            return
+        import sounddevice as sd
+
+        self._stream = sd.OutputStream(
+            samplerate=self.samplerate,
+            channels=2,
+            dtype="float32",
+            blocksize=self.block,
+            latency="low",
+            callback=self._callback,
+        )
+        self._stream.start()
+
+    def stop(self) -> None:
+        if self._stream is not None:
+            self._stream.stop()
+            self._stream.close()
+            self._stream = None
+
+    def __enter__(self) -> "Synth":
+        self.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.stop()
+
+    # -- public API --------------------------------------------------------
+    def play(self, key_id: int, velocity: float = 1.0) -> None:
+        """Queue a note. Safe to call from any thread."""
+        self.pending.append((int(key_id), float(velocity)))
+
+    def stop_all(self) -> None:
+        self.pending.clear()
+        self._voices.clear()
+
+    def load_accompaniment(self, source: "str | Path | np.ndarray") -> None:
+        if isinstance(source, np.ndarray):
+            data = np.asarray(source, dtype=np.float32)
+        else:
+            import soundfile
+
+            data, rate = soundfile.read(Path(source), dtype="float32", always_2d=False)
+            if rate != self.samplerate:
+                raise ValueError(f"accompaniment is {rate} Hz, expected {self.samplerate}")
+            if data.ndim > 1:
+                data = data.mean(axis=1)
+        self._accompaniment = np.ascontiguousarray(data, dtype=np.float32)
+        self._accompaniment_position = 0
+
+    def clear_accompaniment(self) -> None:
+        self._accompaniment = None
+        self._accompaniment_position = 0
+
+    def render_block(self, frames: int) -> np.ndarray:
+        """Mix one block without any audio device. Used by tests and the CLI."""
+        out = np.zeros(frames, dtype=np.float32)
+        while self.pending:
+            key_id, velocity = self.pending.popleft()
+            self._voices.append(_Voice(self.bank.pick(key_id, velocity), 0, 0.9))
+        if len(self._voices) > self.voice_cap:
+            del self._voices[: len(self._voices) - self.voice_cap]
+        for voice in self._voices:
+            available = min(frames, len(voice.buffer) - voice.position)
+            if available > 0:
+                out[:available] += voice.buffer[voice.position: voice.position + available] * voice.gain
+                voice.position += available
+        self._voices = [voice for voice in self._voices if voice.position < len(voice.buffer)]
+        if self._accompaniment is not None:
+            available = min(frames, len(self._accompaniment) - self._accompaniment_position)
+            if available > 0:
+                out[:available] += self._accompaniment[
+                    self._accompaniment_position: self._accompaniment_position + available
+                ]
+                self._accompaniment_position += available
+        mixed = np.tanh(out).astype(np.float32)
+        self.peak = max(self.peak, float(np.max(np.abs(mixed))) if frames else 0.0)
+        return mixed
+
+    # -- callback ----------------------------------------------------------
+    def _callback(self, outdata, frames, _time_info, status) -> None:
+        if status:
+            self.underruns += 1
+        self.clock.tick(frames)
+        block = self.render_block(frames)
+        outdata[:] = block[:, None]
+
+
+def _load_config(path: Path = DEFAULT_CONFIG) -> dict:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--demo", action="store_true", help="Play a short arpeggio")
+    parser.add_argument("--seconds", type=float, default=6.0)
+    parser.add_argument("--backend", choices=("sounddevice", "null"), default="sounddevice")
+    parser.add_argument("--samplerate", type=int, default=44100)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    args = parser.parse_args()
+
+    config = _load_config(args.config)
+    synth = Synth(args.samplerate, 256, args.backend, config)
+    schedule = [(1.0, 0, 0.5), (2.0, 4, 0.6), (3.0, 7, 0.7), (4.0, 0, 0.8)]
+    chord_at = 4.5
+    played = 0
+    chord_done = False
+
+    if args.backend == "null":
+        step = synth.block
+        blocks = int(round(args.seconds * synth.samplerate / step))
+        for index in range(blocks):
+            elapsed = index * step / synth.samplerate
+            synth.clock.tick(step)
+            while played < len(schedule) and elapsed >= schedule[played][0]:
+                _, key_id, velocity = schedule[played]
+                synth.play(key_id, velocity)
+                played += 1
+            if not chord_done and elapsed >= chord_at:
+                for key_id in (0, 4, 7):
+                    synth.play(key_id, 0.6)
+                chord_done = True
+            block = synth.render_block(step)
+            if not np.all(np.isfinite(block)):
+                print("Synth failed: non-finite samples.")
+                return 2
+        print(f"Backend: null | blocks {blocks} | voices alive {len(synth._voices)}")
+    else:
+        with synth:
+            started = time.monotonic()
+            while time.monotonic() - started < args.seconds:
+                elapsed = time.monotonic() - started
+                while played < len(schedule) and elapsed >= schedule[played][0]:
+                    _, key_id, velocity = schedule[played]
+                    synth.play(key_id, velocity)
+                    played += 1
+                if not chord_done and elapsed >= chord_at:
+                    for key_id in (0, 4, 7):
+                        synth.play(key_id, 0.6)
+                    chord_done = True
+                time.sleep(0.005)
+        print(f"Backend: sounddevice | underruns {synth.underruns}")
+
+    print(f"Peak: {synth.peak:.3f} | clock {synth.clock.now():.2f} s")
+    if synth.peak > 1.0 or synth.underruns:
+        print("Synth target not met.")
+        return 1
+    print("Synth target met.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

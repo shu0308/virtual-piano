@@ -46,6 +46,20 @@ py -3.13 -m venv .venv
 
 生成脚本默认更新 `docs/keyboard-a3.pdf`。回放默认读取 `fixtures/tap-events.json`，按相对时间依次产生 C4、C4、G4、G4、E4 五个 `TapEvent`。界面可消费 `src.app.replay.replay(path)` 返回的事件。若用 GUI 主线程渲染，请在后台消费，或使用界面定时器按事件时间调度。
 
+### C · 音频与曲谱
+
+```powershell
+.\\.venv\\Scripts\\python.exe -m src.core.audio.clock --seconds 3 --backend null
+.\\.venv\\Scripts\\python.exe -m src.core.audio.synth --demo --seconds 6
+.\\.venv\\Scripts\\python.exe -m src.core.audio.midi --stats fixtures/twinkle.mid
+.\\.venv\\Scripts\\python.exe -m src.core.audio.tempo --verify
+.\\.venv\\Scripts\\python.exe -m pytest tests -q
+```
+
+`--backend null` 不打开声卡，用于没有音频设备的机器与单元测试。音频时钟是全系统唯一时间源：其它模块记录时间时调用 `AudioClock.now()`，不要用 `time.time()`。
+
+`fixtures/twinkle.mid` 由 `scripts/make_fixture_midi.py` 生成，含一次中途变速，用来验证 tempo map。真实钢琴采样可用 `SampleBank.from_wav_dir()` 替换，混音与时钟无需改动。
+
 ### 模块接口
 
 - A 负责直接读取摄像头。其他模块使用 `HandFrame` 或 `TapEvent`。手部关键点为归一化图像坐标，桌面毫米坐标由标定映射得到。
