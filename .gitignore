@@ -12,3 +12,6 @@ Python综合课程设计.md
 # 本地生成的音频产物（可重新生成）
 assets/tempo/
 *.wav.tmp
+
+# 运行产物
+runs/
