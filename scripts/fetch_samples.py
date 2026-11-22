@@ -14,6 +14,7 @@ exercise the conversion path offline.
 import argparse
 from pathlib import Path
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 
@@ -21,7 +22,7 @@ import numpy as np
 import soundfile
 
 BASE_URL = ("https://raw.githubusercontent.com/sgossner/VCSL/master/"
-            "Chordophones/Zithers/Grand Piano, Steinway B/NoSus/")
+            "Chordophones/Zithers/Grand%20Piano%2C%20Steinway%20B/NoSus/")
 # VCSL records these pitches in this octave; everything else is pitch-shifted.
 RECORDED = {"C4": 60, "D4": 62, "E4": 64, "F#4": 66, "G#4": 68, "A#4": 70}
 LAYERS = {0: "vl2", 1: "vl4"}
@@ -32,7 +33,7 @@ FADE = 0.02
 
 
 def source_name(pitch_name: str, layer: str) -> str:
-    return f"JHPiano_NoSus_Close_{urllib.parse.quote(pitch_name)}_{layer}_rr1.wav"
+    return f"JHPiano_NoSus_Close_{pitch_name}_{layer}_rr1.wav"
 
 
 def download(destination: Path, pitch_name: str, layer: str) -> Path:
@@ -41,10 +42,17 @@ def download(destination: Path, pitch_name: str, layer: str) -> Path:
         return destination
     name = source_name(pitch_name, layer)
     url = BASE_URL + urllib.parse.quote(name)
-    print(f"  {pitch_name} {layer} ...", flush=True)
-    with urllib.request.urlopen(url, timeout=180) as response:
-        destination.write_bytes(response.read())
-    return destination
+    last_error: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            print(f"  {pitch_name} {layer} (try {attempt}) ...", flush=True)
+            with urllib.request.urlopen(url, timeout=180) as response:
+                destination.write_bytes(response.read())
+            return destination
+        except Exception as error:  # noqa: BLE001 - network flakiness is expected
+            last_error = error
+            time.sleep(2.0 * attempt)
+    raise RuntimeError(f"could not download {name}: {last_error}")
 
 
 def convert(source: Path, target_pitch: int, output: Path) -> Path:

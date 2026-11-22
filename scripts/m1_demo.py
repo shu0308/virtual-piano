@@ -30,7 +30,7 @@ from src.core.judge.rules import Judge
 from src.core.types import TapEvent
 
 DEFAULT_CONFIG = Path("config/dev.json")
-DEFAULT_CHART = Path("fixtures/twinkle.mid")
+DEFAULT_CHART = Path("assets/charts/ode.mid")
 SAMPLERATE = 44100
 BLOCK = 256
 SEED = 0
@@ -145,7 +145,12 @@ def main() -> int:
                         default="sounddevice")
     parser.add_argument("--jitter-ms", type=float, default=15.0)
     parser.add_argument("--skip", type=int, default=2)
-    parser.add_argument("--seconds-cap", type=float, default=30.0)
+    parser.add_argument("--seconds-cap", type=float, default=0.0,
+                        help="safety limit; 0 means chart duration + 5 s")
+    parser.add_argument("--fold", action="store_true",
+                        help="Shift out-of-range notes by octaves")
+    parser.add_argument("--melody", action="store_true",
+                        help="Reduce to a single melodic line (skyline)")
     args = parser.parse_args()
 
     try:
@@ -155,7 +160,7 @@ def main() -> int:
         return 2
 
     try:
-        track = load(args.chart)
+        track = load(args.chart, fold=args.fold, melody=args.melody)
     except Exception as error:  # noqa: BLE001 - CLI reports any parse failure
         print(f"Could not load chart {args.chart}: {error}")
         return 2
@@ -174,13 +179,17 @@ def main() -> int:
         return 2
 
     print(f"chart {args.chart} | notes {len(track.notes)} | skip {args.skip} | "
-          f"jitter {args.jitter_ms} ms | backend {args.backend}")
+          f"jitter {args.jitter_ms} ms | backend {args.backend} | "
+          f"bank {synth.bank_source} | melody {'on' if args.melody else 'off'}")
+
+    # 0 means "run to the end of the chart, plus a tail for the last release".
+    cap = args.seconds_cap if args.seconds_cap > 0 else track.duration + 5.0
 
     try:
         if args.backend == "null":
-            run_null(synth, judge, events, args.seconds_cap)
+            run_null(synth, judge, events, cap)
         else:
-            run_sounddevice(synth, judge, events, args.seconds_cap)
+            run_sounddevice(synth, judge, events, cap)
     except Exception as error:  # noqa: BLE001 - CLI reports any device failure
         print(f"Could not run the {args.backend} backend: {error}")
         return 2
