@@ -27,7 +27,7 @@ if str(ROOT) not in sys.path:
 from src.core.audio.midi import NoteTrack, load
 from src.core.audio.synth import Synth
 from src.core.judge.rules import Judge
-from src.core.types import TapEvent
+from src.core.types import Note, TapEvent
 
 DEFAULT_CONFIG = Path("config/dev.json")
 DEFAULT_CHART = Path("assets/charts/ode.mid")
@@ -128,6 +128,30 @@ def run_sounddevice(synth: Synth, judge: Judge, events: list[TapEvent],
         synth.stop()
 
 
+def loop_section(track: NoteTrack, path: Path, start: float, end: float,
+                 cap: float) -> tuple[NoteTrack, np.ndarray]:
+    """Tile the notes in ``[start, end)`` and slice a looping backing buffer."""
+    import soundfile
+
+    period = end - start
+    tiled: list[Note] = []
+    for note in track.notes:
+        if start <= note.ts < end:
+            ts = note.ts - start
+            while ts < cap:
+                tiled.append(Note(ts, note.key_id, note.duration))
+                ts += period
+    tiled.sort(key=lambda note: note.ts)
+    looped = NoteTrack(tiled, track.bpm, track.beats_per_bar, cap, track.path,
+                       track.dropped, track.folded, track.melody)
+    data, rate = soundfile.read(path, dtype="float32", always_2d=False)
+    if data.ndim > 1:
+        data = data.mean(axis=1)
+    seg = data[int(start * rate): int(end * rate)]
+    backing = np.tile(seg, int(np.ceil(cap / period)))[: int(cap * rate)]
+    return looped, backing
+
+
 def print_summary(stats: dict) -> None:
     """Print the aggregate counts, combo, accuracy and score."""
     header = (f"{'perfect':>8}{'great':>7}{'good':>6}{'miss':>6}"
@@ -151,7 +175,17 @@ def main() -> int:
                         help="Shift out-of-range notes by octaves")
     parser.add_argument("--melody", action="store_true",
                         help="Reduce to a single melodic line (skyline)")
+    parser.add_argument("--rate", type=float, default=1.0, choices=(0.5, 0.75, 1.0),
+                        help="Playback speed (0.5, 0.75 or 1.0)")
+    parser.add_argument("--loop-start", type=float, default=None,
+                        help="Loop section start in the scaled timeline")
+    parser.add_argument("--loop-end", type=float, default=None,
+                        help="Loop section end in the scaled timeline")
     args = parser.parse_args()
+
+    if (args.loop_start is None) != (args.loop_end is None):
+        parser.error("--loop-start and --loop-end must be used together")
+    looping = args.loop_start is not None
 
     try:
         config = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))
@@ -164,6 +198,27 @@ def main() -> int:
     except Exception as error:  # noqa: BLE001 - CLI reports any parse failure
         print(f"Could not load chart {args.chart}: {error}")
         return 2
+
+    backing = None
+    if args.rate != 1.0 or looping:
+        backing = Path("assets/tempo") / f"{args.chart.stem}_{args.rate:.2f}.wav"
+        if not backing.is_file():
+            print(f"Missing backing track: {backing}")
+            print("python scripts/render_chart.py --fold --melody --rates 0.5,0.75,1.0")
+            return 2
+
+    if args.rate != 1.0:
+        track = track.scale_rate(args.rate)
+
+    # 0 means "run to the end of the chart, plus a tail for the last release".
+    cap = args.seconds_cap if args.seconds_cap > 0 else track.duration + 5.0
+
+    if looping:
+        start, end = args.loop_start, args.loop_end
+        if end <= start:
+            print("Loop section must satisfy --loop-end > --loop-start.")
+            return 2
+        track = loop_track(track, start, end, cap)
 
     rng = np.random.default_rng(SEED)
     events = build_events(track, args.skip, args.jitter_ms, rng)
@@ -178,12 +233,19 @@ def main() -> int:
         print(f"Could not build the synth: {error}")
         return 2
 
-    print(f"chart {args.chart} | notes {len(track.notes)} | skip {args.skip} | "
-          f"jitter {args.jitter_ms} ms | backend {args.backend} | "
-          f"bank {synth.bank_source} | melody {'on' if args.melody else 'off'}")
+    if backing is not None:
+        if looping:
+            loop_backing(synth, backing, start, end, cap)
+        else:
+            synth.load_accompaniment(backing)
 
-    # 0 means "run to the end of the chart, plus a tail for the last release".
-    cap = args.seconds_cap if args.seconds_cap > 0 else track.duration + 5.0
+    header = (f"chart {args.chart} | notes {len(track.notes)} | skip {args.skip} | "
+              f"jitter {args.jitter_ms} ms | backend {args.backend} | "
+              f"bank {synth.bank_source} | melody {'on' if args.melody else 'off'} | "
+              f"rate {args.rate:.2f}")
+    if looping:
+        header += f" | loop {start:.1f}-{end:.1f}s"
+    print(header)
 
     try:
         if args.backend == "null":
