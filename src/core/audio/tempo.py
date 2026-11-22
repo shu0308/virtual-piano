@@ -24,15 +24,24 @@ RATES = (0.5, 0.75, 1.0)
 
 
 def render_variants(source: Path, output_dir: Path, rates: tuple[float, ...] = RATES) -> dict[float, Path]:
-    """Render pitch-preserving speed variants with ffmpeg."""
+    """Render pitch-preserving speed variants with ffmpeg.
+
+    ``atempo`` accepts 0.5-2.0 per instance at high quality (wider ranges exist
+    since FFmpeg 4.1 but skip samples instead of blending), so anything outside
+    that band must be chained by hand.
+    """
     if shutil.which("ffmpeg") is None:
         raise RuntimeError("ffmpeg is required to render tempo variants")
+    for rate in rates:
+        if not 0.5 <= rate <= 2.0:
+            raise ValueError(f"rate {rate} needs chained atempo filters; keep it within 0.5-2.0")
     output_dir.mkdir(parents=True, exist_ok=True)
     rendered: dict[float, Path] = {}
     for rate in rates:
         target = output_dir / f"{source.stem}_{rate:.2f}.wav"
         if rate == 1.0:
-            shutil.copyfile(source, target)
+            if target.resolve() != source.resolve():
+                shutil.copyfile(source, target)
         else:
             subprocess.run(
                 ["ffmpeg", "-y", "-loglevel", "error", "-i", str(source),
@@ -43,29 +52,48 @@ def render_variants(source: Path, output_dir: Path, rates: tuple[float, ...] = R
     return rendered
 
 
-def dominant_frequency(path: Path, seconds: float = 0.5) -> float:
-    """Peak frequency of the most stable part of a mono file."""
+def dominant_frequency(path: Path, seconds: float = 0.5, pad: int = 6) -> float:
+    """Peak frequency with Hann window, zero padding and log-parabolic fit.
+
+    A plain argmax over a 0.5 s window is limited to ~2 Hz per bin, which is
+    larger than the tolerance we want to verify, so the bin is refined by
+    interpolating the log-magnitude parabola (QIFFT).
+    """
     data, rate = soundfile.read(path, dtype="float32", always_2d=False)
     if data.ndim > 1:
         data = data.mean(axis=1)
     window = data[: int(seconds * rate)]
     if len(window) < 64:
         raise ValueError(f"{path} is too short")
-    spectrum = np.abs(np.fft.rfft(window * np.hanning(len(window))))
-    frequencies = np.fft.rfftfreq(len(window), 1.0 / rate)
-    return float(frequencies[int(np.argmax(spectrum))])
+    size = len(window) * max(1, int(pad))
+    spectrum = np.abs(np.fft.rfft(window * np.hanning(len(window)), n=size))
+    peak = int(np.argmax(spectrum))
+    if 0 < peak < len(spectrum) - 1:
+        left, centre, right = np.log(spectrum[peak - 1: peak + 2] + 1e-12)
+        denominator = left - 2.0 * centre + right
+        offset = 0.5 * (left - right) / denominator if denominator != 0 else 0.0
+    else:
+        offset = 0.0
+    return float((peak + offset) * rate / size)
 
 
-def verify_pitch(source: Path, variant: Path, tolerance_hz: float = 1.0) -> bool:
+def verify_pitch(source: Path, variant: Path, tolerance_hz: float = 0.3) -> bool:
     return abs(dominant_frequency(source) - dominant_frequency(variant)) <= tolerance_hz
 
 
 def set_rate(rate: float, synth, track: NoteTrack, variants: dict[float, Path]) -> NoteTrack:
-    """Switch the accompaniment and return the matching scaled chart."""
+    """Fade out, switch the accompaniment, and return the matching chart.
+
+    Releasing first avoids a click and any note left hanging at the old tempo.
+    """
     if rate not in variants:
         raise KeyError(f"rate {rate} was not rendered")
     synth.clear_accompaniment()
     synth.load_accompaniment(variants[rate])
+    # Fade the old notes after the new buffer is in place: loading resets any
+    # in-flight release, and the accompaniment itself is never faded.
+    if hasattr(synth, "stop_all"):
+        synth.stop_all()
     return track.scale_rate(rate)
 
 

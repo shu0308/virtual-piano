@@ -74,5 +74,12 @@
     ],
     "black_key_width_ratio": 0.6,
     "black_key_height_ratio": 0.59
+  },
+  "audio": {
+    "samplerate": 44100,
+    "block": 256,
+    "voice_cap": 64,
+    "master_gain": 0.8,
+    "release_ms": 15
   }
 }

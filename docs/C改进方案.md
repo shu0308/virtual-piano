@@ -242,3 +242,27 @@ $PY scripts/m1_demo.py --backend null --skip 2
 - 同音高重叠与解析策略：Ardour Manual「Handling Overlapping Notes」、teragonaudio MIDI 规范
 - 抛物线插值测频：DAFx-20「On the Estimation of Sinusoidal Parameters via Parabolic Interpolation」、CCRMA SASP「Bias of Parabolic Peak Interpolation」
 - `atempo` 范围与 WSOLA：FFmpeg Filters 文档、Stack Overflow 38218956
+
+---
+
+## 执行记录（2026-11-22 下午）
+
+| 批次 | 状态 | 提交 | 关键实测 |
+|---|---|---|---|
+| 第一批 回调健壮性 | ✅ | `d0bbee7` | 淡出后块边界跳变 12.3% 基线（原瞬时归零）；回调 91.4 µs/block；200 块分配 < 200 KB |
+| 第二批 MIDI 健壮性 | ✅ | `58179be` | 鼓轨不再被选中；重叠同音保留双音；`--fold` 把 48/84/96 折回 C4 |
+| 第三批 变速与验证 | ✅ | （本次提交） | 测频误差 0.000 Hz（原 ±1 Hz）；`set_rate` 先换伴奏再淡出旧音 |
+
+### 已知限制：本机测不出声学往返
+
+`scripts/measure_latency.py` 用单条双工 `sd.Stream` 播放 200 ms 扫频并录音，相关峰值需高于底噪 18 dB 才算有效。本机实测 5 次全部被拒（15–17 dB），且延迟读数在 77–332 ms 之间乱跳——说明**麦克风没有拾取到干净的扫频**（笔记本阵列麦 + PipeWire 回声消除 + 房间噪声）。
+
+结论：
+- 脚本逻辑与门限是对的（无效数据被正确拒绝，没有编数字）；
+- **声学往返必须在安静环境 + 耳机/有线回环下测**，答辩机现场测一次即可；
+- 软件侧可先引用 `python -m src.core.audio.clock` 报的流延迟（本机 11.6 ms，SD 1.5 ms）。
+
+### 未做（按用户要求收窄范围）
+
+- 采样缓存 `.npy`、release 采样、sustain 逻辑：暂不需要；
+- 视觉/判定模块的后续改动：不属于 C。

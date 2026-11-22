@@ -147,15 +147,19 @@ class _Accompaniment:
 class Synth:
     """Mixer with a null backend for tests and a sounddevice backend for play."""
 
-    def __init__(self, samplerate: int = 44100, block: int = 256, backend: str = "sounddevice",
-                 config: dict | None = None, voice_cap: int = 48) -> None:
-        self.samplerate = samplerate
-        self.block = block
-        self.backend = backend
-        self.voice_cap = voice_cap
+    def __init__(self, samplerate: int | None = None, block: int | None = None,
+                 backend: str = "sounddevice", config: dict | None = None,
+                 voice_cap: int | None = None) -> None:
         self.config = config if config is not None else _load_config()
-        self.bank = SampleBank.from_config(self.config, samplerate)
-        self.clock = AudioClock(samplerate)
+        audio = self.config.get("audio", {})
+        self.samplerate = int(samplerate if samplerate is not None else audio.get("samplerate", 44100))
+        self.block = int(block if block is not None else audio.get("block", 256))
+        self.voice_cap = int(voice_cap if voice_cap is not None else audio.get("voice_cap", 64))
+        self.master_gain = float(audio.get("master_gain", 0.8))
+        self.release_seconds = float(audio.get("release_ms", 15)) / 1000.0
+        self.backend = backend
+        self.bank = SampleBank.from_config(self.config, self.samplerate)
+        self.clock = AudioClock(self.samplerate)
         self.pending: deque[tuple[int, float]] = deque()
         self._voices: list[_Voice] = []
         self._release_remaining = 0
@@ -167,7 +171,7 @@ class Synth:
         self.peak = 0.0
         self.rejected = 0
         # Scratch buffers so the callback never allocates.
-        size = max(block, 2048)
+        size = max(self.block, 2048)
         self._out = np.zeros(size, dtype=np.float32)
         self._tmp = np.zeros(size, dtype=np.float32)
         self._ramp = np.zeros(size, dtype=np.float32)
@@ -218,7 +222,7 @@ class Synth:
     def stop_all(self) -> None:
         """Fade every voice out over ~15 ms, then clear them."""
         self.pending.clear()
-        blocks = max(1, round(0.015 * self.samplerate / self.block))
+        blocks = max(1, round(self.release_seconds * self.samplerate / self.block))
         self._release_total = blocks
         self._release_remaining = blocks
 
@@ -322,6 +326,8 @@ class Synth:
                 accompaniment.position += available
 
         np.tanh(out, out=out)
+        if self.master_gain != 1.0:
+            np.multiply(out, self.master_gain, out=out)
         self.peak = max(self.peak, float(np.max(np.abs(out))) if frames else 0.0)
         return out
 

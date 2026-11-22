@@ -61,3 +61,47 @@ def test_missing_rate_raises(tone: Path, tmp_path: Path):
     synth = Synth(44100, 256, "null", config)
     with pytest.raises(KeyError):
         set_rate(0.25, synth, NoteTrack(), {1.0: tone})
+
+
+# -- batch 3: precise pitch and clean rate switching -----------------------
+
+def test_frequency_estimate_is_sub_hertz(tmp_path: Path):
+    rate = 44100
+    for target in (443.0, 447.0, 452.0):
+        time_axis = np.arange(int(rate * 1.5)) / rate
+        data = (0.5 * np.sin(2.0 * np.pi * target * time_axis)).astype(np.float32)
+        path = tmp_path / f"{int(target)}.wav"
+        soundfile.write(path, data, rate)
+        assert abs(dominant_frequency(path) - target) < 0.2
+
+
+def test_render_variants_tolerates_source_in_output_dir(tone: Path):
+    variants = render_variants(tone, tone.parent, RATES)
+    assert variants[1.0].exists()
+    assert variants[0.5].exists()
+
+
+def test_render_variants_rejects_unchained_rate(tone: Path, tmp_path: Path):
+    with pytest.raises(ValueError):
+        render_variants(tone, tmp_path / "out", (0.25,))
+
+
+def test_set_rate_fades_and_resets_position(tone: Path, tmp_path: Path):
+    import json
+
+    from src.core.audio.synth import Synth
+    from src.core.types import Note
+    from tests.conftest import CONFIG_PATH
+
+    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    synth = Synth(44100, 256, "null", config)
+    variants = render_variants(tone, tmp_path / "out", RATES)
+    synth.play(0, 1.0)
+    synth.render_block(256)
+    assert len(synth._voices) > 0
+
+    chart = NoteTrack(notes=[Note(1.0, 0, 0.5)], bpm=120.0, beats_per_bar=4, duration=1.5, path="x")
+    scaled = set_rate(0.5, synth, chart, variants)
+    assert synth.accompaniment_position == 0
+    assert synth._release_remaining > 0          # release started, not an instant cut
+    assert scaled.notes[0].ts == pytest.approx(2.0)
