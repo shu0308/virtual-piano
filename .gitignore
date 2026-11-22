@@ -3,3 +3,12 @@ __pycache__/
 .venv*/
 .env
 .pytest_cache/
+
+# 本地调研资料（体积大，不入库；如需共享请走网盘）
+调研数据库/
+图片和附件/
+Python综合课程设计.md
+
+# 本地生成的音频产物（可重新生成）
+assets/tempo/
+*.wav.tmp
