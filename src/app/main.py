@@ -19,7 +19,7 @@ def main() -> None:
     args = parser.parse_args()
     config = json.loads(args.config.read_text(encoding="utf-8"))
     page = "library" if args.practice else "free" if args.free else "home"
-    run_game(PianoRenderer(config), page, args.fullscreen)
+    run_game(PianoRenderer(config), page, args.fullscreen, config=config)
 
 
 if __name__ == "__main__":
