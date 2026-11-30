@@ -14,7 +14,7 @@ from src.core.audio.midi import NoteTrack
 from src.core.audio.synth import Synth
 from src.core.config import DETECTOR_CONFIG
 from src.core.session import PianoSession
-from src.core.types import Note
+from src.core.types import Note, TapEvent
 from src.core.vision import CameraCapture, HandFrame, HandTracker, VisionSmoother
 
 BPM = 72
@@ -54,6 +54,7 @@ class CameraPlay:
         self.config = config
         self.model = model
         self.commands = SimpleQueue()
+        self.taps = SimpleQueue()
         self.stop_event = Event()
         self.snapshot = CameraSnapshot("正在打开摄像头和音频设备…")
         self.thread = Thread(target=self._run, daemon=True)
@@ -107,7 +108,9 @@ class CameraPlay:
                     command, song = self.commands.get_nowait()
                 except Empty:
                     break
-                if command == "calibrate":
+                if command == "play":
+                    synth.play(song)
+                elif command == "calibrate":
                     calibration = session = chart = tap = None
                     finished = False
                     feedback = ""
@@ -142,7 +145,12 @@ class CameraPlay:
                 # Smoothing helps the preview but attenuates B's downstroke velocity.
                 detection_frame = HandFrame(ts, raw_hands)
                 for event, judgement in session.process(detection_frame, width, height):
-                    tap = (event.key_id, monotonic())
+                    shown_at = monotonic()
+                    tap = (event.key_id, shown_at)
+                    self.taps.put(TapEvent(
+                        shown_at - max(0.0, ts - session.epoch - event.ts),
+                        event.finger, event.key_id, event.velocity, event.confidence,
+                    ))
                     if chart is not None and not finished and event.ts >= LEAD_IN - .2:
                         unmatched += judgement is None
                         feedback = {

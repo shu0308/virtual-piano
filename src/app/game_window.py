@@ -3,6 +3,9 @@
 from dataclasses import dataclass
 from math import cos, exp, sin, sqrt
 import sys
+from pathlib import Path
+from queue import Empty
+from textwrap import wrap
 from time import perf_counter
 import tkinter as tk
 
@@ -11,7 +14,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from src.app.backdrop import PianoBackdrop
-from src.app.camera_window import open_camera_window
+from src.app.camera_play import CameraPlay
 from src.app.practice import SCORE_HEIGHT, SONGS, PracticeRound, practice_frame
 from src.app.render import (
     APP_BACKGROUND, DIVIDER, HEIGHT, HOVER, MUTED, SURFACE, TAP, WHITE, WIDTH, put_text,
@@ -25,7 +28,10 @@ PANEL_X = (STAGE_WIDTH - WIDTH) // 2
 TEACH_BUTTON = (72, 294, 464, 376)
 PLAY_BUTTON = (72, 388, 464, 470)
 FREE_BUTTON = (72, 482, 464, 564)
-CAMERA_BUTTON = (72, 576, 464, 658)
+CAMERA_BUTTON = (965, 94, 1093, 141)
+CALIBRATE_BUTTON = (965, 149, 1093, 196)
+DEVICE_BUTTON = (965, 204, 1093, 251)
+PLAY_PAGES = ("free", "practice", "teaching")
 HOME_BUTTON = (20, 35, 148, 82)
 ROUND_BUTTON = (965, 35, 1093, 82)
 SKIP_BUTTON = (20, 94, 148, 141)
@@ -140,6 +146,10 @@ class GameView:
         self.last_tap: TapEvent | None = None
         self.score_at: float | None = None
         self.fullscreen = False
+        self.camera = None
+        self.camera_index = 0
+        self.camera_error = ''
+        self.flash_at = 0.0
         self.background = np.full((STAGE_HEIGHT, STAGE_WIDTH, 3), APP_BACKGROUND, dtype=np.uint8)
 
     def button_scale(self, bounds):
@@ -153,13 +163,12 @@ class GameView:
         frame = np.full((height, width, 3), APP_BACKGROUND, dtype=np.uint8)
         sx, sy = width / STAGE_WIDTH, height / STAGE_HEIGHT
         put_text(frame, "虚拟钢琴", round(72 * sx), round(230 * sy), 2.95 * sy, WHITE, serif=True)
-        rounded_fill(frame, (round(60 * sx), round(282 * sy), round(476 * sx), round(670 * sy)),
+        rounded_fill(frame, (round(60 * sx), round(282 * sy), round(476 * sx), round(576 * sy)),
                      max(1, round(18 * sy)), MENU_SURFACE)
         for index, (bounds, title, detail) in enumerate((
             (TEACH_BUTTON, "跟灯教学", "按亮起的琴键练习旋律"),
             (PLAY_BUTTON, "看谱练习", "按谱弹奏，查看得分和节拍"),
             (FREE_BUTTON, "自由练习", "随意弹奏"),
-            (CAMERA_BUTTON, "纸键演奏", "用摄像头识别琴键纸上的敲击"),
         )):
             left, top, right, bottom = bounds
             cx, cy = (left + right) / 2, (top + bottom) / 2
@@ -222,14 +231,37 @@ class GameView:
 
     def controls(self):
         if self.page == "home":
-            return (TEACH_BUTTON, PLAY_BUTTON, FREE_BUTTON, CAMERA_BUTTON)
+            return (TEACH_BUTTON, PLAY_BUTTON, FREE_BUTTON)
         if self.page == "library":
             return (HOME_BUTTON, *SONG_BUTTONS[:len(self.songs)])
         if self.page == "practice" and not self.practice.finished:
-            return (HOME_BUTTON, SKIP_BUTTON, ROUND_BUTTON)
+            return (HOME_BUTTON, SKIP_BUTTON, ROUND_BUTTON, *self.camera_controls())
         if self.practice is not None:
-            return (HOME_BUTTON, ROUND_BUTTON)
-        return (HOME_BUTTON,)
+            return (HOME_BUTTON, ROUND_BUTTON, *self.camera_controls())
+        return (HOME_BUTTON, *self.camera_controls())
+
+    def camera_controls(self):
+        if self.camera is None:
+            return CAMERA_BUTTON, DEVICE_BUTTON
+        snapshot = self.camera.snapshot
+        return (CAMERA_BUTTON, CALIBRATE_BUTTON) if snapshot.preview is not None else (CAMERA_BUTTON,)
+
+    def draw_camera(self, stage):
+        snapshot = self.camera.snapshot if self.camera else None
+        self.draw_button(stage, CAMERA_BUTTON, "关闭纸键" if self.camera else "开启纸键")
+        if self.camera is None:
+            self.draw_button(stage, DEVICE_BUTTON, f"摄像头 {self.camera_index}")
+        elif snapshot.preview is not None:
+            self.draw_button(stage, CALIBRATE_BUTTON, "标定琴键")
+            frame = snapshot.preview
+            width = 145
+            height = max(1, round(frame.shape[0] * width / frame.shape[1]))
+            stage[263:263+height, 957:957+width] = cv2.resize(frame, (width, height))
+        text = snapshot.message if snapshot else self.camera_error or "A3琴键纸四角入镜"
+        if self.camera and self.camera.stop_event.is_set():
+            text = "正在关闭摄像头"
+        for index, line in enumerate(wrap(text, width=11)[:12]):
+            put_text(stage, line, 959, 441 + 22 * index, .44, MUTED)
 
     def move_song_focus(self, direction):
         if not self.songs:
@@ -260,7 +292,7 @@ class GameView:
         guide = SCORE_HEIGHT if self.page == "practice" else 0
         return self.renderer.key_at_pixel(x - PANEL_X, y - self.panel_y - guide)
 
-    def accept_tap(self, event: TapEvent) -> None:
+    def accept_tap(self, event: TapEvent, *, camera=False) -> None:
         if self.page not in ("free", "practice", "teaching"):
             return
         if self.practice is not None:
@@ -269,9 +301,14 @@ class GameView:
             score_before = self.practice.score if isinstance(self.practice, PracticeRound) else None
             self.practice.tap(event)
             if score_before is not None and self.practice.score > score_before:
-                self.score_at = event.ts
+                self.score_at = perf_counter()
         self.last_tap = event
-        self.sound.play(event.key_id)
+        self.flash_at = perf_counter()
+        if not camera:
+            if self.camera is None:
+                self.sound.play(event.key_id)
+            elif self.camera.thread.is_alive() and not self.camera.stop_event.is_set():
+                self.camera.commands.put(("play", event.key_id))
 
     def frame(self, now, viewport=None):
         self.frame_time = now
@@ -284,7 +321,7 @@ class GameView:
         hover = self.key_under_pointer()
         active, level = None, 0.0
         if self.last_tap is not None:
-            age = now - self.last_tap.ts
+            age = now - self.flash_at
             if 0 <= age < FLASH_SECONDS:
                 active = self.last_tap.key_id
                 level = (1 - age / FLASH_SECONDS) ** 1.4
@@ -312,7 +349,8 @@ class GameView:
         elif self.page == "teaching":
             title = "再学一次" if self.practice.finished else "从头练习"
             self.draw_button(stage, ROUND_BUTTON, title, primary=True)
-        if self.sound.error:
+        self.draw_camera(stage)
+        if self.camera is None and self.sound.error:
             put_text(stage, "音频输出不可用", 20, 777, .52, TAP)
         return stage
 
@@ -346,7 +384,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
     backdrop_size = None
     next_frame = None
     pressed_keys = set()
-    camera_open = False
+    view.camera_index = config["camera"]["index"]
     key_ids = {letter.lower(): index for index, letter in enumerate(renderer.shortcuts)}
 
     def toggle_fullscreen(_event=None):
@@ -401,24 +439,38 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
 
         root.after(BUTTON_ACTIVATE_MS, activate_after_rebound)
 
-    def open_paper_play():
-        nonlocal camera_open
-        if camera_open:
+    def toggle_camera():
+        if view.camera is not None:
+            view.camera.stop_event.set()
             return
-        camera_open = True
+        model = Path(__file__).resolve().parents[2] / "models" / "hand_landmarker.task"
+        if not model.is_file():
+            view.camera_error = "缺少手部模型，请运行 python -m scripts.fetch_models"
+            return
+        view.camera_error = ""
+        camera_config = dict(config["camera"], index=view.camera_index)
         view.sound.close()
-        root.withdraw()
+        view.camera = CameraPlay(dict(config, camera=camera_config), model)
+        view.camera.thread.start()
 
-        def restore(thread):
-            nonlocal camera_open
-            if thread is not None and thread.is_alive():
-                root.after(50, restore, thread)
-                return
+    def poll_camera():
+        camera = view.camera
+        if camera is None:
+            return
+        if view.page not in PLAY_PAGES:
+            camera.stop_event.set()
+        if not camera.thread.is_alive():
+            view.camera_error = camera.snapshot.message if camera.snapshot.failed else ""
+            view.camera = None
             view.sound = PianoSound(renderer.names)
-            root.deiconify()
-            camera_open = False
-
-        open_camera_window(root, renderer, config, on_close=restore)
+            return
+        while True:
+            try:
+                event = camera.taps.get_nowait()
+            except Empty:
+                break
+            if not camera.stop_event.is_set():
+                view.accept_tap(event, camera=True)
 
     def activate_at_pointer():
         now = perf_counter()
@@ -433,6 +485,13 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
         if view.page != "home":
             if contains(HOME_BUTTON, view.pointer):
                 view.enter("library" if view.practice is not None else "home")
+            elif contains(CAMERA_BUTTON, view.pointer):
+                toggle_camera()
+            elif view.camera is not None and contains(CALIBRATE_BUTTON, view.pointer):
+                if view.camera.snapshot.preview is not None:
+                    view.camera.commands.put(("calibrate", None))
+            elif view.camera is None and contains(DEVICE_BUTTON, view.pointer):
+                view.camera_index = (view.camera_index + 1) % 10
             elif view.page == "practice" and contains(ROUND_BUTTON, view.pointer):
                 if view.practice.finished:
                     view.restart_practice()
@@ -453,8 +512,6 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
             view.open_library("practice")
         elif contains(FREE_BUTTON, view.pointer):
             view.enter("free")
-        elif contains(CAMERA_BUTTON, view.pointer):
-            open_paper_play()
 
     def key_press(event):
         now = perf_counter()
@@ -507,9 +564,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
 
     def tick():
         nonlocal viewport, image, next_frame, backdrop_image, backdrop_size
-        if camera_open:
-            next_frame = root.after(100, tick)
-            return
+        poll_camera()
         size = canvas.winfo_width(), canvas.winfo_height()
         if min(size) < 32:
             next_frame = root.after(24, tick)
@@ -560,4 +615,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
     try:
         root.mainloop()
     finally:
+        if view.camera is not None:
+            view.camera.stop_event.set()
+            view.camera.thread.join(timeout=4.0)
         view.sound.close()

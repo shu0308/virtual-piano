@@ -115,8 +115,7 @@ Recalibrate if the camera or paper moves.
 
 Capture, tracking, and marker detection use unmirrored frames. With
 `--live-taps`, the camera stamps frames from the audio clock before tracking.
-This diagnostic mode exercises real input and sound. The desktop song screen
-continues to use mouse and keyboard until it is wired to the live session.
+This diagnostic mode exercises real input and sound. The same input is available in all three desktop practice modes.
 
 ### 桌面交付演示
 
@@ -128,10 +127,9 @@ python -m scripts.fetch_models
 python -m src.app.main
 ```
 
-1. 将 `docs/keyboard-a3.pdf` 按 A3、100% 比例打印，固定摄像头，让四个标记完整入镜。
-2. 在主页选「纸键演奏」，允许 Windows 使用摄像头。看到预览后点「标定琴键」。
-3. 先自由弹奏，确认黑键和白键的亮键与声音一致。移动纸或相机后重新标定。
-4. 选一首歌，点「开始 / 重弹」。跟随倒计时与目标音提示，结束后看命中、漏弹、未匹配敲击和节拍得分。「自由弹奏」可结束当前曲目并返回无评分模式。
-5. 关闭摄像头或退出纸键窗口，返回主页继续原来的键鼠练习。摄像头读不到画面时先关闭摄像头，再切换设备编号后重新打开，并检查设备权限和其他应用占用；音频错误时检查默认输出设备。
+1. 将 `docs/keyboard-a3.pdf` 按 A3、100% 比例打印。固定摄像头，让四个标记完整入镜。
+2. 进入「跟灯教学」「看谱练习」或「自由练习」，点击右侧「开启纸键」。看到预览后，点击「标定琴键」。
+3. 敲击琴键纸即可按该模式的规则弹奏。教学会推进提示，乐谱练习会计分，自由练习可直接弹奏。键盘和鼠标也可以继续用。
+4. 移动纸或相机后重新标定。若摄像头无法打开，在关闭状态点击设备编号切换后重试。退出演奏页会释放摄像头，切换曲目后可重新开启。
 
-纸键模式采用 25 键 C4–C6，并使用音频时钟和统一的判定引擎。正式演示前，应实测黑键、相邻键、同键连敲、悬停和遮挡，记录实际帧率、误触和漏判。软件测试里的合成画面不能替代这一步。
+纸键模式采用 25 键 C4–C6。正式演示前，应实测黑键、相邻键、同键连敲、悬停和遮挡，记录实际帧率、误触和漏判。
