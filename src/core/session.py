@@ -32,6 +32,8 @@ class PianoSession:
                 points.append(Landmark(float(x), float(y), float(z),
                                        float(confidence), key_id=self.layout.key_at(desk)))
             hands.append(Hand(points, hand.handedness))
+        if frame.ts < self.epoch:
+            return []
         motion = HandFrame(frame.ts - self.epoch, hands, frame.interpolated)
         results = []
         for tap in self.detector.process(motion):

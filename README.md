@@ -96,3 +96,24 @@ python BPart.py
 python -m scripts.m1_demo --backend null --fold --melody
 python -m pytest
 ```
+
+### Live camera and paper keyboard check
+
+Print `docs/keyboard-a3.pdf` on A3 at 100% scale. Run these commands from the
+integration repository:
+
+```powershell
+python -m scripts.fetch_models
+python -m scripts.vision_demo --live-taps
+```
+
+Show all four markers, then press **C** in the preview. Tap a white key or a
+black key to hear it and see the detected key ID and note name in the terminal.
+Press **Q** or **Esc** to exit. Use **S** to save a calibration and
+`--calibration config/calibration.json` to load it for the same camera setup.
+Recalibrate if the camera or paper moves.
+
+Capture, tracking, and marker detection use unmirrored frames. With
+`--live-taps`, the camera stamps frames from the audio clock before tracking.
+This diagnostic mode exercises real input and sound. The desktop song screen
+continues to use mouse and keyboard until it is wired to the live session.

@@ -340,6 +340,7 @@ def calibration_from_marker_corners(
     layout: KeyLayout | None = None,
     marker_ids=DEFAULT_MARKER_IDS,
     extra_meta: dict | None = None,
+    marker_centers_mm: dict[int, list[float]] | None = None,
 ) -> Calibration:
     """4 个 marker 的角点 → 标定结果。
 
@@ -353,7 +354,13 @@ def calibration_from_marker_corners(
     src = np.vstack(
         [np.asarray(markers[i], dtype=np.float64).reshape(4, 2) for i in marker_ids]
     )
-    dst = marker_corners_mm(paper_size_mm, marker_inset_mm, marker_size_mm, marker_ids)
+    if marker_centers_mm is None:
+        dst = marker_corners_mm(paper_size_mm, marker_inset_mm, marker_size_mm, marker_ids)
+    else:
+        centers = np.asarray([marker_centers_mm[i] for i in marker_ids], dtype=float)
+        half = marker_size_mm / 2
+        offsets = np.asarray([[-half, -half], [half, -half], [half, half], [-half, half]])
+        dst = (centers[:, None, :] + offsets).reshape(-1, 2)
 
     H = dlt_homography(src, dst)
     rmse, residual = reprojection_error(H, src, dst)

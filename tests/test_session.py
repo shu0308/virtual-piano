@@ -14,7 +14,7 @@ from src.core.vision.aruco import Calibration
 from src.core.vision.schema import Hand, HandFrame
 
 
-@pytest.mark.parametrize("key_id", [0, 1, 12, 24])
+@pytest.mark.parametrize("key_id", range(25))
 def test_calibrated_press_routes_pitch_and_scoring(key_id):
     config = json.loads(Path("config/dev.json").read_text())
     layout = KeyboardLayout(config["keyboard_paper"])
@@ -37,3 +37,27 @@ def test_calibrated_press_routes_pitch_and_scoring(key_id):
     event, judgement = results[0]
     assert event.key_id == key_id
     assert judgement.grade == "PERFECT"
+
+
+def test_printed_markers_calibrate_and_agree_with_all_key_regions():
+    import cv2
+
+    from scripts.vision_demo import calibrate_paper, load_layout
+
+    paper = json.loads(Path("config/dev.json").read_text())["keyboard_paper"]
+    width, height = paper["page_mm"]
+    scale = 4
+    frame = np.full((height * scale, width * scale), 255, dtype=np.uint8)
+    dictionary = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, paper["marker_dictionary"]))
+    size = paper["marker_size_mm"] * scale
+    for marker_id, (x, y) in paper["marker_centers_mm"].items():
+        left, top = x * scale - size // 2, y * scale - size // 2
+        frame[top:top + size, left:left + size] = cv2.aruco.generateImageMarker(
+            dictionary, int(marker_id), size
+        )
+    physical_layout = KeyboardLayout(paper)
+    calibration = calibrate_paper(cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR), paper, load_layout(paper))
+    for key in physical_layout.black_keys + physical_layout.white_keys:
+        x = (key.left + key.right) / 2
+        y = key.bottom - 8
+        assert calibration.key_at((x * scale, y * scale)) == key.key_id
