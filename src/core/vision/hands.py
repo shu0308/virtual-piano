@@ -1,214 +1,150 @@
-"""Track hands in a camera stream with the MediaPipe Hand Landmarker Tasks API."""
+"""MediaPipe Hand Landmarker 封装。
 
-import argparse
-from pathlib import Path
-from time import perf_counter
+对外只吐 `Hand`（21 点归一化 + 手别 + 置信度），不吐 MediaPipe 的对象，
+这样 B 的 tap.py 单测时可以拿构造出来的 Hand 直接跑，不需要装 mediapipe。
 
-import cv2
-import mediapipe as mp
-from mediapipe.tasks.python import BaseOptions, vision
+镜像约定
+    相机拍到的画面，左右和用户自己看到的相反。这里把镜像统一做在 A 内部：
+    先把图像水平翻转再送进模型，于是输出的坐标天然是"使用者视角"，
+    但 MediaPipe 的 handedness 会因为画面被翻转而标反，所以要再翻回来一次。
+    下游（B/D）拿到的一定是解剖学意义上的 Left/Right，不要再翻第二次。
 
-from src.core.types import Hand, Landmark
+模型文件
+    models/hand_landmarker.task 不在仓库里（体积大），首次运行前先跑
+    `python scripts/fetch_models.py`。
+"""
 
-MODEL_PATH = Path("models/hand_landmarker.task")
+from __future__ import annotations
 
+import os
 
-def mirror_hands(hands: list[Hand]) -> list[Hand]:
-    """Return ``hands`` with "Left" and "Right" handedness swapped."""
-    swapped: list[Hand] = []
-    for hand in hands:
-        handedness = {"Left": "Right", "Right": "Left"}.get(hand.handedness, hand.handedness)
-        swapped.append(Hand(hand.landmarks, handedness, hand.visibility))
-    return swapped
+import numpy as np
+
+from .schema import Hand
+
+DEFAULT_MODEL_PATH = "models/hand_landmarker.task"
+
+_MODEL_HINT = (
+    "找不到手部模型 {path}。先下载一次：\n"
+    "    python scripts/fetch_models.py\n"
+    "或用 --model 指定已有的 .task 文件路径。"
+)
+
+_MEDIA_HINT = "需要 mediapipe：pip install mediapipe（Python 3.12 及以下）"
+
+_SWAP = {"Left": "Right", "Right": "Left"}
 
 
 class HandTracker:
-    """Detect up to two hands per frame with the MediaPipe Hand Landmarker."""
+    """MediaPipe Tasks API 的薄封装。线程不安全，请只在推理线程里用。"""
 
     def __init__(
         self,
-        model_path=MODEL_PATH,
-        num_hands=2,
-        min_detection=0.5,
-        min_presence=0.5,
-        min_tracking=0.5,
-    ):
-        self.model_path = Path(model_path)
-        options = vision.HandLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=str(self.model_path)),
-            running_mode=vision.RunningMode.VIDEO,
-            num_hands=num_hands,
-            min_hand_detection_confidence=min_detection,
-            min_hand_presence_confidence=min_presence,
-            min_tracking_confidence=min_tracking,
+        model_path: str = DEFAULT_MODEL_PATH,
+        num_hands: int = 1,
+        mirror: bool = True,
+        min_hand_detection_confidence: float = 0.5,
+        min_hand_presence_confidence: float = 0.5,
+        min_tracking_confidence: float = 0.5,
+    ) -> None:
+        self.model_path = model_path
+        self.num_hands = num_hands
+        self.mirror = mirror
+        self.min_hand_detection_confidence = min_hand_detection_confidence
+        self.min_hand_presence_confidence = min_hand_presence_confidence
+        self.min_tracking_confidence = min_tracking_confidence
+        self._landmarker = None
+        self._mp = None
+        self._last_ms = -1
+
+    # ---------------- 生命周期 ----------------
+
+    def _build(self) -> None:
+        try:
+            import mediapipe as mp
+            from mediapipe.tasks import python as mp_python
+            from mediapipe.tasks.python import vision as mp_vision
+        except ImportError as exc:  # pragma: no cover
+            raise RuntimeError(_MEDIA_HINT) from exc
+
+        if not os.path.exists(self.model_path):
+            raise RuntimeError(_MODEL_HINT.format(path=self.model_path))
+
+        options = mp_vision.HandLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=self.model_path),
+            running_mode=mp_vision.RunningMode.VIDEO,
+            num_hands=int(self.num_hands),
+            min_hand_detection_confidence=float(self.min_hand_detection_confidence),
+            min_hand_presence_confidence=float(self.min_hand_presence_confidence),
+            min_tracking_confidence=float(self.min_tracking_confidence),
         )
-        self._landmarker = vision.HandLandmarker.create_from_options(options)
-
-    def detect(self, frame_bgr, timestamp_ms, mirror=False) -> list[Hand]:
-        """Return the detected hands with normalized landmarks and handedness.
-
-        ``mirror=True`` swaps "Left" and "Right" so the result matches what the
-        player sees in a mirrored preview.
-        """
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        result = self._landmarker.detect_for_video(image, int(timestamp_ms))
-
-        hands: list[Hand] = []
-        for index, hand_landmarks in enumerate(result.hand_landmarks or []):
-            landmarks = [Landmark(p.x, p.y, p.z) for p in hand_landmarks]
-            handedness = "Right"
-            if result.handedness and index < len(result.handedness):
-                handedness = result.handedness[index][0].category_name
-            hands.append(Hand(landmarks, handedness, 1.0))
-        return mirror_hands(hands) if mirror else hands
+        self._landmarker = mp_vision.HandLandmarker.create_from_options(options)
+        self._mp = mp
 
     def close(self) -> None:
-        """Release the underlying MediaPipe task."""
-        self._landmarker.close()
+        if self._landmarker is not None:
+            try:
+                self._landmarker.close()
+            except Exception:  # pragma: no cover - 关闭失败不该影响退出
+                pass
+            self._landmarker = None
 
-    def __enter__(self):
+    def __enter__(self) -> "HandTracker":
+        self._build()
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback):
+    def __exit__(self, *exc) -> None:
         self.close()
 
+    # ---------------- 推理 ----------------
 
-class Smoother:
-    """Exponential moving average over landmark coordinates.
+    def detect(self, bgr, ts: float = 0.0) -> list[Hand]:
+        """一帧 BGR 图像 → 手列表。ts 必须是单调递增的秒。"""
+        if self._landmarker is None:
+            self._build()
+        cv2 = _load_cv2()
 
-    State is keyed by ``(hand index, landmark index)`` so each hand keeps its
-    own history, and a hand that reappears at a new index starts from the raw
-    value instead of a stale one.
-    """
+        frame = cv2.flip(bgr, 1) if self.mirror else bgr
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
 
-    def __init__(self, alpha=0.5):
-        self.alpha = alpha
-        self._previous: dict[tuple[int, int], tuple[float, float, float]] = {}
-        self._count: int | None = None
+        # detect_for_video 要求时间戳严格递增，同一毫秒重复调用会抛异常
+        ms = int(round(float(ts) * 1000.0))
+        if ms <= self._last_ms:
+            ms = self._last_ms + 1
+        self._last_ms = ms
 
-    def apply(self, hands) -> list[Hand]:
-        """Return a smoothed copy of ``hands``, preserving their shape."""
-        if len(hands) != self._count:
-            # The number of hands changed, so index positions no longer refer
-            # to the same hands; restart every index from the raw values.
-            self._previous.clear()
-            self._count = len(hands)
-        smoothed: list[Hand] = []
-        for hand_index, hand in enumerate(hands):
-            points: list[Landmark] = []
-            for landmark_index, landmark in enumerate(hand.landmarks):
-                key = (hand_index, landmark_index)
-                previous = self._previous.get(key)
-                if previous is None:
-                    x, y, z = landmark.x, landmark.y, landmark.z
-                else:
-                    px, py, pz = previous
-                    x = self.alpha * landmark.x + (1.0 - self.alpha) * px
-                    y = self.alpha * landmark.y + (1.0 - self.alpha) * py
-                    z = self.alpha * landmark.z + (1.0 - self.alpha) * pz
-                self._previous[key] = (x, y, z)
-                points.append(Landmark(x, y, z))
-            smoothed.append(Hand(points, hand.handedness, hand.visibility))
-        return smoothed
+        result = self._landmarker.detect_for_video(mp_image, ms)
+        hands: list[Hand] = []
+        for landmarks, categories in zip(result.hand_landmarks, result.handedness):
+            arr = np.array(
+                [[lm.x, lm.y, getattr(lm, "z", 0.0) or 0.0] for lm in landmarks],
+                dtype=np.float32,
+            )
+            vis = np.array(
+                [1.0 if getattr(lm, "visibility", None) is None else float(lm.visibility) for lm in landmarks],
+                dtype=np.float32,
+            )
+            label = "Right"
+            if categories:
+                name = getattr(categories[0], "category_name", "") or ""
+                if self.mirror:
+                    name = _SWAP.get(name, name)
+                label = name or "Right"
+            hands.append(Hand(landmarks=arr, handedness=label, visibility=vis))
+        return hands
 
-    def reset(self) -> None:
-        """Forget all history so the next sample passes through unchanged."""
-        self._previous.clear()
+    def detect_frame(self, bgr, ts: float = 0.0):
+        """便捷入口：直接返回 HandFrame（不平滑，平滑交给 smooth.py）。"""
+        from .schema import HandFrame
 
-
-class DropoutFilter:
-    """Hold the last seen hands across brief detection dropouts."""
-
-    def __init__(self, max_gap_s=0.5):
-        self.max_gap_s = max_gap_s
-        self._last_hands: list[Hand] | None = None
-        self._last_ts: float | None = None
-
-    def feed(self, hands, ts) -> tuple[list[Hand], bool]:
-        """Return ``(hands_to_use, stale)`` for a frame at time ``ts``.
-
-        Frames that carry hands are returned as-is. Empty frames fall back to
-        the last seen hands, flagged ``stale`` once ``max_gap_s`` has elapsed.
-        """
-        if hands:
-            self._last_hands = hands
-            self._last_ts = ts
-            return hands, False
-        if self._last_hands is None:
-            return [], False
-        stale = ts - self._last_ts > self.max_gap_s
-        return self._last_hands, stale
-
-    def reset(self) -> None:
-        """Forget the last held hands."""
-        self._last_hands = None
-        self._last_ts = None
+        return HandFrame(ts=float(ts), hands=self.detect(bgr, ts=ts), interpolated=False)
 
 
-def run(camera: int, seconds: float, mirror: bool, model: Path) -> int:
-    """Measure hand tracking throughput from a live camera. Exit 0/2."""
-    if not model.exists():
-        print(f"Model not found: {model}")
-        return 2
+def _load_cv2():
     try:
-        tracker = HandTracker(model_path=model)
-    except Exception as exc:  # pragma: no cover - depends on a corrupt model
-        print(f"Could not load the hand model: {exc}")
-        return 2
+        import cv2  # noqa: PLC0415
 
-    device = cv2.VideoCapture(camera)
-    if not device.isOpened():
-        print(f"Could not open camera {camera}. Check the index and camera access.")
-        tracker.close()
-        return 2
-
-    frames = 0
-    frames_with_hand = 0
-    max_hands = 0
-    landmark_counts: list[int] = []
-    start = perf_counter()
-    elapsed = 0.0
-    try:
-        while elapsed < seconds:
-            ok, frame = device.read()
-            if not ok or frame is None:
-                print(f"Camera {camera} opened but did not return a frame.")
-                return 2
-            timestamp_ms = int((perf_counter() - start) * 1000)
-            hands = tracker.detect(frame, timestamp_ms, mirror=mirror)
-            frames += 1
-            if hands:
-                frames_with_hand += 1
-                max_hands = max(max_hands, len(hands))
-                landmark_counts.extend(len(hand.landmarks) for hand in hands)
-            elapsed = perf_counter() - start
-    finally:
-        tracker.close()
-        device.release()
-
-    fps = frames / elapsed if elapsed > 0 else 0.0
-    print(f"Measured: {fps:.2f} FPS ({frames} frames / {elapsed:.2f} s)")
-    print(f"Frames with a hand: {frames_with_hand}")
-    print(f"Max hands seen: {max_hands}")
-    if landmark_counts:
-        print(f"Landmarks per hand: {sum(landmark_counts) / len(landmark_counts):.1f}")
-    else:
-        print("Landmarks per hand: n/a")
-    return 0
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--camera", type=int, default=0)
-    parser.add_argument("--seconds", type=float, default=5.0)
-    parser.add_argument("--mirror", action="store_true", help="Mirror handedness for a preview")
-    parser.add_argument("--model", type=Path, default=MODEL_PATH)
-    args = parser.parse_args()
-    if not 0.1 <= args.seconds <= 300:
-        parser.error("--seconds must be between 0.1 and 300")
-    return run(args.camera, args.seconds, args.mirror, args.model)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+        return cv2
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("需要 opencv-python：pip install opencv-python") from exc

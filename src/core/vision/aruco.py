@@ -1,241 +1,484 @@
-"""Detect the four calibration markers and map paper millimetres to pixels.
+"""ArUco 四角标定：marker 检测 → 单应性 H → 桌面毫米坐标 → 键位命中。
 
-The printed keyboard carries one DICT_4X4_50 ArUco marker in each corner. Their
-centres (millimetres from the page's top-left) are listed in the config, so
-detecting them yields the homography that maps paper coordinates to image
-pixels and back.
+坐标系约定（整套系统只有这一处定义，别处照抄）
+
+    纸面像素 (u, v)：图像坐标，原点左上，y 向下。
+    桌面毫米 (x, y)：原点=纸的左上角，x 向右，y 向"使用者一侧"（远离显示器的一侧）。
+                     12 键按 x 递增排列，所以 key_id 0 在最左边。
+
+一次标定只对一次相机位置有效。相机被挪动后重投影误差会从 <1 px 跳到 3 px 以上，
+把这个数显示在标定页上，比让用户自己猜"有没有歪"可靠得多。
+
+纯 numpy 部分（单应性、误差、键位命中）不依赖 OpenCV，可以脱离摄像头单测；
+只有 `detect_markers` / `calibrate_from_image` 需要 opencv-python。
 """
 
-import argparse
+from __future__ import annotations
+
 import json
-import time
+import math
+from dataclasses import dataclass, field
 from pathlib import Path
 
-import cv2
 import numpy as np
 
-# Marker corner order: top-left, top-right, bottom-right, bottom-left, as
-# offsets from the marker centre in units of half the marker size.
-_OFFSETS = ((-1, -1), (1, -1), (1, 1), (-1, 1))
+_CV2_HINT = "需要 opencv-python：pip install opencv-python"
+
+# 标定纸四角的 marker ID 约定：0=左上 1=右上 2=右下 3=左下（D 的 paper.py 按此生成）
+DEFAULT_MARKER_IDS = (0, 1, 2, 3)
 
 
-def detect_markers(frame: np.ndarray) -> dict[int, np.ndarray]:
-    """Return ``{marker id: 4x2 corners}``, corners ordered TL, TR, BR, BL."""
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
-    detector = cv2.aruco.ArucoDetector(
-        cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50),
-        cv2.aruco.DetectorParameters(),
+# --------------------------------------------------------------------------
+# 纯 numpy 几何
+# --------------------------------------------------------------------------
+
+
+def _as_points(pts) -> np.ndarray:
+    arr = np.asarray(pts, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 2:
+        raise ValueError(f"点集必须是 (N,2)，收到 {arr.shape}")
+    return arr
+
+
+def apply_homography(H: np.ndarray, pts) -> np.ndarray:
+    """把 (N,2) 点通过 3×3 单应性变换到目标平面。"""
+    P = _as_points(pts)
+    H = np.asarray(H, dtype=np.float64)
+    homo = np.hstack([P, np.ones((len(P), 1))])
+    out = homo @ H.T
+    w = out[:, 2:3]
+    if np.any(np.abs(w) < 1e-12):
+        raise ValueError("单应性变换后出现 w≈0 的点，输入或 H 退化")
+    return out[:, :2] / w
+
+
+def _normalize_points(pts: np.ndarray):
+    """Hartley 归一化：质心移到原点、平均距离缩放到 √2。提升 DLT 数值稳定性。"""
+    centroid = pts.mean(axis=0)
+    shifted = pts - centroid
+    mean_dist = np.mean(np.linalg.norm(shifted, axis=1))
+    scale = math.sqrt(2.0) / mean_dist if mean_dist > 1e-12 else 1.0
+    T = np.array(
+        [[scale, 0.0, -scale * centroid[0]], [0.0, scale, -scale * centroid[1]], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
     )
+    return T, shifted * scale
+
+
+def dlt_homography(src, dst) -> np.ndarray:
+    """直接线性变换求 H（dst ≈ H·src），至少 4 组点，返回 (3,3)。"""
+    S = _as_points(src)
+    D = _as_points(dst)
+    if len(S) != len(D):
+        raise ValueError("src 与 dst 点数不一致")
+    if len(S) < 4:
+        raise ValueError("至少需要 4 组对应点")
+
+    Ts, Sn = _normalize_points(S)
+    Td, Dn = _normalize_points(D)
+
+    rows = []
+    for (x, y), (u, v) in zip(Sn, Dn):
+        rows.append([-x, -y, -1.0, 0.0, 0.0, 0.0, u * x, u * y, u])
+        rows.append([0.0, 0.0, 0.0, -x, -y, -1.0, v * x, v * y, v])
+    A = np.asarray(rows, dtype=np.float64)
+
+    _, _, Vt = np.linalg.svd(A)
+    h = Vt[-1]
+    Hn = h.reshape(3, 3)
+    H = np.linalg.inv(Td) @ Hn @ Ts
+    if abs(H[2, 2]) > 1e-12:
+        H = H / H[2, 2]
+    return H
+
+
+def reprojection_error(H: np.ndarray, src, dst) -> tuple[float, np.ndarray]:
+    """返回 (RMSE 像素, 每个点的残差)。这是标定质量的唯一客观指标。"""
+    D = _as_points(dst)
+    proj = apply_homography(H, src)
+    residual = np.linalg.norm(proj - D, axis=1)
+    rmse = float(np.sqrt(np.mean(residual**2)))
+    return rmse, residual
+
+
+def order_quad(pts) -> np.ndarray:
+    """把 4 个点整理成 左上、右上、右下、左下（图像坐标，y 向下）。"""
+    P = _as_points(pts)
+    if len(P) != 4:
+        raise ValueError("order_quad 需要正好 4 个点")
+    centroid = P.mean(axis=0)
+    angles = np.arctan2(P[:, 1] - centroid[1], P[:, 0] - centroid[0])
+    order = np.argsort(angles)
+    Q = P[order]
+    start = int(np.argmin(Q.sum(axis=1)))  # 最接近左上角的点
+    Q = np.roll(Q, -start, axis=0)
+    # 保证顺时针（图像坐标下 TL→TR→BR→BL 的叉积为正）
+    edge1 = Q[1] - Q[0]
+    edge2 = Q[2] - Q[1]
+    if edge1[0] * edge2[1] - edge1[1] * edge2[0] < 0:
+        Q = np.vstack([Q[0], Q[3], Q[2], Q[1]])
+    return Q
+
+
+def polygon_area(poly) -> float:
+    P = _as_points(poly)
+    x, y = P[:, 0], P[:, 1]
+    return float(0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def _ensure_ccw(poly: np.ndarray) -> np.ndarray:
+    x, y = poly[:, 0], poly[:, 1]
+    signed = 0.5 * (np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+    return poly if signed >= 0 else poly[::-1]
+
+
+def polygon_signed_distance(poly, pt) -> float:
+    """点到凸多边形的有符号距离：内部为正，外部为负。键位滞回就靠它。"""
+    P = _ensure_ccw(_as_points(poly))
+    p = np.asarray(pt, dtype=np.float64)
+    best = float("inf")
+    for i in range(len(P)):
+        a = P[i]
+        b = P[(i + 1) % len(P)]
+        e = b - a
+        length = np.linalg.norm(e)
+        if length < 1e-12:
+            continue
+        cross = e[0] * (p[1] - a[1]) - e[1] * (p[0] - a[0])
+        best = min(best, cross / length)
+    return float(best)
+
+
+def polygon_contains(poly, pt) -> bool:
+    return polygon_signed_distance(poly, pt) > 0.0
+
+
+# --------------------------------------------------------------------------
+# 键位
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Key:
+    key_id: int
+    polygon: np.ndarray  # (4,2) 桌面毫米，顺时针或逆时针皆可
+
+    @property
+    def center(self) -> np.ndarray:
+        return self.polygon.mean(axis=0)
+
+
+@dataclass
+class KeyLayout:
+    """键位几何。真相源应当是 D 的 paper.py 生成的键盘纸参数，这里只是它的镜像。"""
+
+    keys: list[Key]
+
+    def __post_init__(self) -> None:
+        self._by_id = {k.key_id: k for k in self.keys}
+        if len(self._by_id) != len(self.keys):
+            raise ValueError("key_id 重复")
+
+    def __len__(self) -> int:
+        return len(self.keys)
+
+    @property
+    def key_ids(self) -> list[int]:
+        return sorted(self._by_id)
+
+    def polygon(self, key_id: int) -> np.ndarray | None:
+        key = self._by_id.get(key_id)
+        return None if key is None else key.polygon
+
+    def hit_test(
+        self,
+        pt_mm,
+        last_key_id: int | None = None,
+        hysteresis_mm: float = 2.0,
+    ) -> int | None:
+        """点 → key_id。
+
+        滞回：如果这一点还在上一次命中键的"向外扩 hysteresis_mm"范围内，就保持原键，
+        避免指尖压在两个键的边界上来回抖，一条线上刷出一串敲击。
+        """
+        if last_key_id is not None:
+            poly = self.polygon(last_key_id)
+            if poly is not None and polygon_signed_distance(poly, pt_mm) > -hysteresis_mm:
+                return last_key_id
+        for key in self.keys:
+            if polygon_contains(key.polygon, pt_mm):
+                return key.key_id
+        return None
+
+    @staticmethod
+    def grid(
+        n_keys: int,
+        origin_mm=(0.0, 0.0),
+        key_w_mm: float = 35.0,
+        key_h_mm: float = 120.0,
+        gap_mm: float = 0.0,
+        key_ids: list[int] | None = None,
+    ) -> "KeyLayout":
+        """一排平行键（本项目就是这种布局）。x 从左到右递增。"""
+        ids = list(range(n_keys)) if key_ids is None else list(key_ids)
+        if len(ids) != n_keys:
+            raise ValueError("key_ids 长度必须等于 n_keys")
+        ox, oy = float(origin_mm[0]), float(origin_mm[1])
+        keys = []
+        for i, key_id in enumerate(ids):
+            x0 = ox + i * (key_w_mm + gap_mm)
+            x1 = x0 + key_w_mm
+            poly = np.array(
+                [[x0, oy], [x1, oy], [x1, oy + key_h_mm], [x0, oy + key_h_mm]],
+                dtype=np.float64,
+            )
+            keys.append(Key(int(key_id), poly))
+        return KeyLayout(keys)
+
+    @classmethod
+    def from_config(cls, cfg) -> "KeyLayout":
+        """从 config/dev.json 的 keys 段构造。支持两种写法：
+
+        显式多边形：
+            {"keys": [{"key_id": 0, "polygon_mm": [[x,y], ...]}, ...]}
+        栅格：
+            {"keys": {"n": 12, "origin_mm": [0,0], "key_w_mm": 35,
+                      "key_h_mm": 120, "gap_mm": 0}}
+        """
+        if isinstance(cfg, list):
+            keys = [
+                Key(int(item["key_id"]), np.asarray(item["polygon_mm"], dtype=np.float64))
+                for item in cfg
+            ]
+            return cls(keys)
+        if not isinstance(cfg, dict):
+            raise TypeError("keys 配置必须是 dict 或 list")
+        if isinstance(cfg.get("keys"), (dict, list)):
+            return cls.from_config(cfg["keys"])
+        n = cfg.get("n") or cfg.get("count")
+        if not n:
+            raise ValueError("keys 配置缺少 n/count，也没有显式的 keys 列表")
+        return cls.grid(
+            int(n),
+            origin_mm=cfg.get("origin_mm", (0.0, 0.0)),
+            key_w_mm=float(cfg.get("key_w_mm", 35.0)),
+            key_h_mm=float(cfg.get("key_h_mm", 120.0)),
+            gap_mm=float(cfg.get("gap_mm", 0.0)),
+            key_ids=cfg.get("key_ids"),
+        )
+
+    def to_json(self) -> dict:
+        return {
+            "keys": [
+                {"key_id": k.key_id, "polygon_mm": k.polygon.tolist()} for k in self.keys
+            ]
+        }
+
+
+# --------------------------------------------------------------------------
+# 标定结果
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Calibration:
+    homography: np.ndarray  # (3,3) 纸面像素 → 桌面毫米
+    paper_size_mm: tuple[float, float] = (420.0, 297.0)  # A3 横向
+    reproj_err_px: float = float("nan")
+    layout: KeyLayout | None = None
+    meta: dict = field(default_factory=dict)
+
+    def to_desk(self, pts_px) -> np.ndarray:
+        return apply_homography(self.homography, pts_px)
+
+    def key_at(
+        self,
+        pt_px,
+        last_key_id: int | None = None,
+        hysteresis_mm: float = 2.0,
+    ) -> int | None:
+        if self.layout is None:
+            raise RuntimeError("这份标定没有附带键位布局（layout is None）")
+        pt_mm = self.to_desk([pt_px])[0]
+        return self.layout.hit_test(pt_mm, last_key_id=last_key_id, hysteresis_mm=hysteresis_mm)
+
+    @property
+    def is_healthy(self) -> bool:
+        """重投影误差 < 3 px 才算标定成功，超过就提示重摆纸/重标。"""
+        return bool(np.isfinite(self.reproj_err_px) and self.reproj_err_px < 3.0)
+
+    def save(self, path: str | Path) -> None:
+        payload = {
+            "homography": np.asarray(self.homography, dtype=float).tolist(),
+            "paper_size_mm": list(map(float, self.paper_size_mm)),
+            "reproj_err_px": float(self.reproj_err_px),
+            "layout": None if self.layout is None else self.layout.to_json(),
+            "meta": self.meta,
+        }
+        Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Calibration":
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        layout = None
+        if payload.get("layout"):
+            layout = KeyLayout.from_config(payload["layout"])
+        return cls(
+            homography=np.asarray(payload["homography"], dtype=np.float64),
+            paper_size_mm=tuple(payload.get("paper_size_mm", (420.0, 297.0))),
+            reproj_err_px=float(payload.get("reproj_err_px", float("nan"))),
+            layout=layout,
+            meta=payload.get("meta", {}),
+        )
+
+
+def calibration_from_marker_corners(
+    markers: dict[int, np.ndarray],
+    paper_size_mm=(420.0, 297.0),
+    marker_inset_mm: float = 20.0,
+    marker_size_mm: float = 40.0,
+    layout: KeyLayout | None = None,
+    marker_ids=DEFAULT_MARKER_IDS,
+    extra_meta: dict | None = None,
+) -> Calibration:
+    """4 个 marker 的角点 → 标定结果。
+
+    用 16 个角点做最小二乘，而不是 4 个中心点：4 点解 8 个自由度是恰好定解，
+    重投影误差恒为 0，那个数没有意义。16 点有冗余，算出来的才是真的误差。
+    """
+    missing = [i for i in marker_ids if i not in markers]
+    if missing:
+        raise ValueError(f"缺少角标 {missing}（画面里只找到 {sorted(markers)}）")
+
+    src = np.vstack(
+        [np.asarray(markers[i], dtype=np.float64).reshape(4, 2) for i in marker_ids]
+    )
+    dst = marker_corners_mm(paper_size_mm, marker_inset_mm, marker_size_mm, marker_ids)
+
+    H = dlt_homography(src, dst)
+    rmse, residual = reprojection_error(H, src, dst)
+
+    meta = {
+        "marker_ids": list(marker_ids),
+        "marker_inset_mm": float(marker_inset_mm),
+        "marker_size_mm": float(marker_size_mm),
+        "residual_px": [float(r) for r in residual],
+        "n_points": int(len(src)),
+    }
+    if extra_meta:
+        meta.update(extra_meta)
+
+    return Calibration(
+        homography=H,
+        paper_size_mm=(float(paper_size_mm[0]), float(paper_size_mm[1])),
+        reproj_err_px=rmse,
+        layout=layout,
+        meta=meta,
+    )
+
+
+# --------------------------------------------------------------------------
+# OpenCV 相关（只在真正检测 marker 时才需要）
+# --------------------------------------------------------------------------
+
+
+def _load_cv2():
+    try:
+        import cv2  # noqa: PLC0415
+
+        return cv2
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError(_CV2_HINT) from exc
+
+
+def detect_markers(bgr, dictionary: str = "DICT_6X6_250") -> dict[int, np.ndarray]:
+    """检测图中的 ArUco marker，返回 {id: (4,2) 图像像素角点}。"""
+    cv2 = _load_cv2()
+    if not hasattr(cv2, "aruco"):
+        raise RuntimeError("当前 opencv 没带 aruco 模块，请装 opencv-contrib-python")
+    dict_id = getattr(cv2.aruco, dictionary, None)
+    if dict_id is None:
+        raise ValueError(f"未知字典 {dictionary}")
+    params = cv2.aruco.DetectorParameters()
+    detector = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(dict_id), params)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
     corners, ids, _ = detector.detectMarkers(gray)
     if ids is None:
         return {}
-    ids = np.asarray(ids).reshape(-1)
-    return {int(ids[i]): corners[i].reshape(4, 2) for i in range(len(ids))}
+    return {
+        int(i): np.asarray(c, dtype=np.float64).reshape(4, 2)
+        for i, c in zip(ids.reshape(-1), corners)
+    }
 
 
-def _centers(config: dict) -> dict[int, tuple[float, float]]:
-    paper = config["keyboard_paper"]
-    return {int(marker_id): tuple(center) for marker_id, center in paper["marker_centers_mm"].items()}
+def marker_corners_mm(
+    paper_size_mm=(420.0, 297.0),
+    marker_inset_mm: float = 20.0,
+    marker_size_mm: float = 40.0,
+    ids=DEFAULT_MARKER_IDS,
+) -> np.ndarray:
+    """四个 marker 的 16 个角点在纸面毫米下的理论位置，顺序与 OpenCV 一致。
 
-
-def _corner_points(config: dict, marker_id: int) -> np.ndarray:
-    """Return the four millimetre corners of a marker as an (4, 2) array."""
-    paper = config["keyboard_paper"]
-    half = paper["marker_size_mm"] / 2.0
-    cx, cy = _centers(config)[marker_id]
-    return np.asarray([[cx + half * dx, cy + half * dy] for dx, dy in _OFFSETS], dtype=np.float64)
-
-
-def _apply(homography: np.ndarray, points: np.ndarray) -> np.ndarray:
-    """Map an (N, 2) array of points through a 3x3 homography."""
-    points = np.asarray(points, dtype=np.float64)
-    homogeneous = np.column_stack([points, np.ones(len(points))])
-    transformed = homogeneous @ homography.T
-    return transformed[:, :2] / transformed[:, 2:3]
-
-
-def compute_homography(config: dict, markers: dict[int, np.ndarray]) -> np.ndarray:
-    """Fit the millimetres-to-pixels homography from every found marker corner.
-
-    Raises :class:`ValueError` when fewer than one marker is available.
+    OpenCV 返回的 marker 角点顺序，是以"marker 正着看"为参照的
+    左上、右上、右下、左下（顺时针）。这里按同一约定生成理论坐标，
+    一一对应之后，重投影误差才是真的误差（16 个点做最小二乘，有冗余），
+    而不是 4 个点硬拟合出来的 0。
     """
-    centers = _centers(config)
-    source: list[list[float]] = []
-    target: list[list[float]] = []
-    for marker_id, corners in markers.items():
-        if marker_id not in centers:
-            continue
-        source.extend(_corner_points(config, marker_id).tolist())
-        target.extend(corners.tolist())
-    if len(source) < 4:
-        raise ValueError("at least one marker is required to compute a homography")
-    homography, _ = cv2.findHomography(np.asarray(source), np.asarray(target))
-    return homography
+    w, h = map(float, paper_size_mm)
+    inset, s = float(marker_inset_mm), float(marker_size_mm)
+    if inset + s > min(w, h) / 2:
+        raise ValueError("marker 尺寸/内缩过大，纸放不下四个角标")
+
+    # 每个角标的外接框 (x0, y0)，按 ID 顺序：左上、右上、右下、左下
+    boxes = {
+        ids[0]: (inset, inset),
+        ids[1]: (w - inset - s, inset),
+        ids[2]: (w - inset - s, h - inset - s),
+        ids[3]: (inset, h - inset - s),
+    }
+    out = []
+    for marker_id in ids:
+        x0, y0 = boxes[marker_id]
+        out.extend(
+            [
+                [x0, y0],
+                [x0 + s, y0],
+                [x0 + s, y0 + s],
+                [x0, y0 + s],
+            ]
+        )
+    return np.asarray(out, dtype=np.float64)
 
 
-def paper_to_image(homography: np.ndarray, point_mm) -> tuple[float, float]:
-    """Map a paper point in millimetres to image pixels."""
-    x, y = _apply(homography, np.array([[point_mm[0], point_mm[1]]]))[0]
-    return float(x), float(y)
-
-
-def image_to_paper(homography: np.ndarray, point_px) -> tuple[float, float]:
-    """Map an image point in pixels back to paper millimetres."""
-    x, y = _apply(np.linalg.inv(homography), np.array([[point_px[0], point_px[1]]]))[0]
-    return float(x), float(y)
-
-
-def _key_geometry(config: dict) -> tuple[float, float, float, float, float, float]:
-    """Return ``(left, top, right, bottom, white_width, black_bottom)``."""
-    paper = config["keyboard_paper"]
-    left, top, right, bottom = paper["keybed_mm"]
-    white_width = (right - left) / len(paper["white_key_ids"])
-    black_bottom = top + (bottom - top) * paper["black_key_height_ratio"]
-    return left, top, right, bottom, white_width, black_bottom
-
-
-def key_at(config: dict, point_mm) -> int | None:
-    """Return the key id under a paper point in millimetres, or ``None``.
-
-    Key ids range 0..11. Black keys take priority where their rectangles
-    overlap the white keys beneath them, and points outside the keybed return
-    ``None``.
-    """
-    paper = config["keyboard_paper"]
-    left, top, right, bottom, white_width, black_bottom = _key_geometry(config)
-    x, y = point_mm
-    if not (left <= x <= right and top <= y <= bottom):
-        return None
-
-    black_half = white_width * paper["black_key_width_ratio"] / 2.0
-    for gap, key_id in enumerate(paper["black_key_ids_by_gap"], start=1):
-        if key_id is None:
-            continue
-        center = left + gap * white_width
-        if center - black_half <= x <= center + black_half and top <= y <= black_bottom:
-            return key_id
-
-    for index, key_id in enumerate(paper["white_key_ids"]):
-        x0 = left + index * white_width
-        if x0 <= x <= x0 + white_width:
-            return key_id
-    return None
-
-
-def reprojection_error(config: dict, markers: dict[int, np.ndarray], homography: np.ndarray) -> float:
-    """Return the RMS reprojection error in pixels over every marker corner."""
-    centers = _centers(config)
-    squared, count = 0.0, 0
-    for marker_id, corners in markers.items():
-        if marker_id not in centers:
-            continue
-        delta = _apply(homography, _corner_points(config, marker_id)) - corners.reshape(4, 2)
-        squared += float(np.sum(delta * delta))
-        count += 4
-    return 0.0 if count == 0 else float(np.sqrt(squared / count))
-
-
-def _sample_points(config: dict) -> list[tuple[str, tuple[float, float]]]:
-    left, top, right, bottom, white_width, black_bottom = _key_geometry(config)
-    return [
-        ("first white key centre", (left + white_width / 2.0, (top + bottom) / 2.0)),
-        ("first black key centre", (left + white_width, (top + black_bottom) / 2.0)),
-        ("above keybed", ((left + right) / 2.0, top - 20.0)),
-    ]
-
-
-def _write_preview(frame: np.ndarray, markers: dict[int, np.ndarray]) -> None:
-    output = Path("runs/aruco_preview.png")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    annotated = frame.copy()
-    for marker_id, corners in markers.items():
-        points = corners.reshape(-1, 1, 2).astype(np.int32)
-        cv2.polylines(annotated, [points], True, (0, 255, 0), 2)
-        x, y = points[0][0]
-        cv2.putText(annotated, str(marker_id), (int(x), int(y) - 6),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-    cv2.imwrite(str(output), annotated)
-    print(f"Wrote annotated preview to {output}")
-
-
-def _grab(config: dict, index: int, seconds: float) -> np.ndarray | None:
-    device = cv2.VideoCapture(index)
-    if not device.isOpened():
-        print(f"Could not open camera {index}. Check the index and camera access.")
-        return None
-    try:
-        best: np.ndarray | None = None
-        best_count = -1
-        deadline = time.perf_counter() + seconds
-        while time.perf_counter() < deadline:
-            ok, frame = device.read()
-            if not ok or frame is None:
-                print(f"Camera {index} opened but did not return a frame.")
-                return None
-            count = len(detect_markers(frame))
-            if count > best_count:
-                best, best_count = frame, count
-            if count >= 4:
-                break
-        return best
-    finally:
-        device.release()
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path("config/dev.json"))
-    parser.add_argument("--image", type=Path, help="Detect markers in a still image")
-    parser.add_argument("--camera", type=int, help="Detect markers from a camera index")
-    parser.add_argument("--seconds", type=float, default=3.0, help="How long to keep looking at the camera")
-    parser.add_argument("--preview", action="store_true", help="Write an annotated image to runs/aruco_preview.png")
-    args = parser.parse_args()
-    if args.image is not None and args.camera is not None:
-        parser.error("--image and --camera are mutually exclusive")
-
-    config = json.loads(args.config.read_text(encoding="utf-8"))
-
-    if args.image is not None:
-        frame = cv2.imread(str(args.image))
-        if frame is None:
-            print(f"Could not read image {args.image}.")
-            return 2
-    else:
-        index = args.camera if args.camera is not None else config["camera"]["index"]
-        frame = _grab(config, index, args.seconds)
-        if frame is None:
-            return 2
-
-    markers = detect_markers(frame)
-    print(f"Detected ids: {sorted(markers)}")
-
-    missing = {0, 1, 2, 3} - set(markers)
-    if not markers:
-        print("No markers detected; cannot compute a homography.")
-        if args.preview:
-            _write_preview(frame, markers)
-        return 1
-
-    homography = compute_homography(config, markers)
-    error = reprojection_error(config, markers, homography)
-    print(f"Mean reprojection error: {error:.3f} px")
-
-    for label, point in _sample_points(config):
-        px = paper_to_image(homography, point)
-        key_id = key_at(config, point)
-        print(f"{label}: paper {point} -> px ({px[0]:.1f}, {px[1]:.1f}) -> key {key_id}")
-
-    if args.preview:
-        _write_preview(frame, markers)
-
+def marker_centers(markers: dict[int, np.ndarray], ids=DEFAULT_MARKER_IDS) -> np.ndarray:
+    missing = [i for i in ids if i not in markers]
     if missing:
-        print(f"Missing markers: {sorted(missing)}")
-        return 1
-    if error >= 2.0:
-        print("Reprojection error above 2.0 px.")
-        return 1
-    return 0
+        raise ValueError(f"缺少角标 {missing}（画面里只找到 {sorted(markers)}）")
+    return np.vstack([np.asarray(markers[i], dtype=np.float64).mean(axis=0) for i in ids])
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+def calibrate_from_image(
+    image_path: str | Path,
+    paper_size_mm=(420.0, 297.0),
+    marker_inset_mm: float = 20.0,
+    marker_size_mm: float = 40.0,
+    layout: KeyLayout | None = None,
+    dictionary: str = "DICT_6X6_250",
+    marker_ids=DEFAULT_MARKER_IDS,
+) -> Calibration:
+    """用一张照片完成标定（不需要摄像头）。"""
+    cv2 = _load_cv2()
+    img = cv2.imread(str(image_path))
+    if img is None:
+        raise RuntimeError(f"读不到图片：{image_path}")
+    markers = detect_markers(img, dictionary=dictionary)
+    h, w = img.shape[:2]
+    return calibration_from_marker_corners(
+        markers,
+        paper_size_mm=paper_size_mm,
+        marker_inset_mm=marker_inset_mm,
+        marker_size_mm=marker_size_mm,
+        layout=layout,
+        marker_ids=marker_ids,
+        extra_meta={"image_size": [int(w), int(h)], "dictionary": dictionary},
+    )
