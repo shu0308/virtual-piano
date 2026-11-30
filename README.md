@@ -69,3 +69,30 @@ py -3.13 -m venv .venv
 - `finger` 从拇指到小指依次为 0–4。默认配置的 `key_id` 为 0–24，音名取 `config/dev.json` 的 `key_names`。`duration` 以秒为单位。`Judgement.delta_ms` 大于零表示晚弹，小于零表示早弹。
 
 分工计划引用的原始 `docs/选题分析.md` 取得后可补入仓库。
+
+### Integration branch
+
+The integrated interface uses A's vision implementation, B's tap detector, and
+`src.core.judge.Judge` for scoring. B's standalone diagnostic is `python BPart.py`.
+
+- Key IDs 0–24 map chromatically from C4 to C6 (MIDI 60–84). D's printed
+  key geometry is authoritative, including black-key precedence. C's legacy MIDI
+  folding demo still targets C4–B4.
+- Stamp A's frame with `PianoSession.capture_timestamp()` before inference.
+  `PianoSession.process()` projects the normalized landmarks through A's
+  calibration to millimeters and uses the printed 2D key geometry. Pass
+  `mirrored=True` when tracker output is horizontally mirrored relative to the
+  calibration image. Motion depth still uses image y, as B's thresholds expect.
+- Start C's Synth before creating a PianoSession. Capture timestamps use audio
+  seconds, and the session maps them to seconds from the same song epoch.
+  Submit the resulting events to the UI on its own thread when wiring the live
+  camera. The desktop entry point still supports its existing local controls.
+
+Smoke checks:
+
+```powershell
+python -m src.app.main --help
+python BPart.py
+python -m scripts.m1_demo --backend null --fold --melody
+python -m pytest
+```
