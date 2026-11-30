@@ -51,6 +51,10 @@ class HandFrame:
     hands: list[Hand]
     interpolated: bool = False
 
+    frame_index: int = 0
+    image_width: int = 0
+    image_height: int = 0
+
     def get_hand(self, side):
         side = normalize_side(side)
         return next((hand for hand in self.hands if hand.side == side), None)

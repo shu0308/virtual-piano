@@ -42,7 +42,7 @@ def test_tone_is_finite_and_decaying():
 
 def test_render_block_is_bounded(synth):
     synth.stop_all()
-    for key_id in range(12):
+    for key_id in range(25):
         synth.play(key_id, 1.0)
     block = synth.render_block(256)
     assert block.shape == (256,)
@@ -83,7 +83,7 @@ def test_out_of_range_keys_are_rejected(synth):
     synth.stop_all()
     synth.render_block(256)          # flush the pending release
     before = synth.rejected
-    synth.play(12, 1.0)
+    synth.play(len(synth.config["key_names"]), 1.0)
     synth.play(-1, 1.0)
     assert synth.rejected == before + 2
     assert len(synth.pending) == 0
@@ -130,7 +130,7 @@ def test_render_block_does_not_allocate(synth):
 
     synth.stop_all()
     synth.render_block(256)
-    for key_id in range(12):
+    for key_id in range(25):
         synth.play(key_id, 0.8)
     synth.render_block(256)
 
@@ -147,14 +147,14 @@ def test_callback_budget(synth):
 
     synth.stop_all()
     synth.render_block(256)
-    for key_id in range(12):
+    for key_id in range(25):
         synth.play(key_id, 1.0)
     synth.render_block(256)
 
     start = _time.perf_counter()
     for index in range(1000):
         if index % 40 == 0:
-            for key_id in range(12):
+            for key_id in range(25):
                 synth.play(key_id, 1.0)
         synth.render_block(256)
     per_block_us = (_time.perf_counter() - start) / 1000 * 1e6
@@ -209,7 +209,7 @@ def _write_fake_samples(directory, keys=12, layers=2, seconds=0.3):
 
 
 def test_wav_bank_is_used_when_complete(tmp_path, config):
-    _write_fake_samples(tmp_path / "samples")
+    _write_fake_samples(tmp_path / "samples", keys=len(config["key_names"]))
     local = json.loads(json.dumps(config))
     local.setdefault("audio", {})["sample_dir"] = str(tmp_path / "samples")
     synth = Synth(backend="null", config=local)
