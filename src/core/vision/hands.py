@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import numpy as np
 
@@ -40,14 +41,14 @@ class HandTracker:
 
     def __init__(
         self,
-        model_path: str = DEFAULT_MODEL_PATH,
+        model_path: str | os.PathLike[str] = DEFAULT_MODEL_PATH,
         num_hands: int = 1,
         mirror: bool = True,
         min_hand_detection_confidence: float = 0.5,
         min_hand_presence_confidence: float = 0.5,
         min_tracking_confidence: float = 0.5,
     ) -> None:
-        self.model_path = model_path
+        self.model_path = os.fspath(model_path)
         self.num_hands = num_hands
         self.mirror = mirror
         self.min_hand_detection_confidence = min_hand_detection_confidence
@@ -71,7 +72,8 @@ class HandTracker:
             raise RuntimeError(_MODEL_HINT.format(path=self.model_path))
 
         options = mp_vision.HandLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=self.model_path),
+            # Python opens the file so Windows Unicode paths also work.
+            base_options=mp_python.BaseOptions(model_asset_buffer=Path(self.model_path).read_bytes()),
             running_mode=mp_vision.RunningMode.VIDEO,
             num_hands=int(self.num_hands),
             min_hand_detection_confidence=float(self.min_hand_detection_confidence),
