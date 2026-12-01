@@ -8,6 +8,7 @@ from queue import Empty
 from textwrap import wrap
 from time import perf_counter
 import tkinter as tk
+from tkinter import messagebox
 
 import cv2
 import numpy as np
@@ -101,7 +102,7 @@ def rounded_fill(frame, bounds, radius, color):
             cv2.circle(frame, (cx, cy), radius, color, cv2.FILLED, cv2.LINE_AA)
 
 
-def draw_button(frame, bounds, title, detail, pointer, primary=False, scale=1.0):
+def draw_button(frame, bounds, title, detail, pointer, primary=False, scale=1.0, *, accent=False):
     x, y, right, bottom = bounds
     hovered = contains(bounds, pointer)
     title_color = TAP if primary or hovered else WHITE
@@ -109,7 +110,7 @@ def draw_button(frame, bounds, title, detail, pointer, primary=False, scale=1.0)
     shadow = (21, 21, 22) if depth == 1 else (15, 15, 16)
     fill = (48, 47, 47) if hovered else (41, 40, 39) if primary else SURFACE
     rounded_fill(frame, (x, y + depth, right, bottom + depth), 8, shadow)
-    rounded_fill(frame, bounds, 8, DIVIDER)
+    rounded_fill(frame, bounds, 8, TAP if accent else DIVIDER)
     rounded_fill(frame, (x + 1, y + 1, right - 1, bottom - 1), 7, fill)
     if detail:
         put_text(frame, title, x + 12, y + 33, .84, title_color, 2)
@@ -156,8 +157,9 @@ class GameView:
         motion = self.button_motion
         return motion.scale_at(self.frame_time) if motion and motion.bounds == bounds else 1.0
 
-    def draw_button(self, frame, bounds, title, detail="", *, primary=False):
-        draw_button(frame, bounds, title, detail, self.pointer, primary, self.button_scale(bounds))
+    def draw_button(self, frame, bounds, title, detail="", *, primary=False, accent=False):
+        draw_button(frame, bounds, title, detail, self.pointer, primary,
+                    self.button_scale(bounds), accent=accent)
 
     def home(self, width=STAGE_WIDTH, height=STAGE_HEIGHT):
         frame = np.full((height, width, 3), APP_BACKGROUND, dtype=np.uint8)
@@ -248,7 +250,8 @@ class GameView:
 
     def draw_camera(self, stage):
         snapshot = self.camera.snapshot if self.camera else None
-        self.draw_button(stage, CAMERA_BUTTON, "关闭纸键" if self.camera else "开启纸键")
+        self.draw_button(stage, CAMERA_BUTTON, "关闭纸键" if self.camera else "开启纸键",
+                         primary=self.camera is None, accent=self.camera is None)
         if self.camera is None:
             self.draw_button(stage, DEVICE_BUTTON, f"摄像头 {self.camera_index}")
         elif snapshot.preview is not None:
@@ -480,6 +483,15 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
             for index, bounds in enumerate(SONG_BUTTONS[:len(view.songs)]):
                 if contains(bounds, view.pointer):
                     view.choose_song(index)
+                    if messagebox.askyesno(
+                        title="选择演奏方式",
+                        message=f"《{view.practice.song.title}》\n\n是否开启摄像头，使用纸键演奏？",
+                        detail="选「是」后，请让琴键纸四个角标入镜，再点击「标定琴键」。"
+                               "\n选「否」可直接用键盘或鼠标演奏。",
+                        default=messagebox.NO,
+                        parent=root,
+                    ):
+                        toggle_camera()
                     break
             return
         if view.page != "home":
