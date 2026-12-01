@@ -244,18 +244,17 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             if tracker.missing > cfg.max_missing_frames:  # 丢失超过容忍帧数
                 self._abort(tracker, now)  # 放弃该次按压
             return None  # 无效帧不参与几何判定
-        press.frames += 1  # 帧数加一
-        key = tip.key_id if self._calibrated else self._layout.key_at(tip.x)  # 当前键号
-        if key is None:
-            return None
-        press.keys.append(key)  # 记录键号样本
-        press.vis_sum += tip.visibility  # 累加可见度
-        press.depth_peak = max(press.depth_peak, depth)  # 更新最大深度
-        press.velocity_peak = max(press.velocity_peak, velocity)  # 更新最大速度
-        tracker.missing = 0  # 有有效样本就清空丢失计数
         if abs(tip.x - press.x_start) > self._layout.key_width * cfg.slide_x_ratio:  # 横向漂移过大
             self._abort(tracker, now)  # 判定为滑音，丢弃
             return None  # 不产生事件
+        key = tip.key_id if self._calibrated else self._layout.key_at(tip.x)  # 当前键号
+        if key is not None:
+            press.frames += 1  # 帧数加一
+            press.keys.append(key)  # 记录键号样本
+            press.vis_sum += tip.visibility  # 累加可见度
+            press.depth_peak = max(press.depth_peak, depth)  # 更新最大深度
+            press.velocity_peak = max(press.velocity_peak, velocity)  # 更新最大速度
+            tracker.missing = 0  # 有有效样本就清空丢失计数
         if depth > cfg.press_depth_exit:  # 还没回到抬起阈值
             return None  # 继续等待回弹
         t_end = self._crossing_time(tracker.prev_t, now, tracker.prev_depth, depth, cfg.press_depth_exit)  # 亚帧插值求回弹时刻
