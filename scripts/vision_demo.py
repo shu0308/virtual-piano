@@ -201,7 +201,8 @@ class FingertipFocus:
 
 def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats, *,
                  hud: bool = True, focus_tip: tuple[int, int] | None = None,
-                 banner: str | None = None, banner_color=(0, 0, 190)):
+                 banner: str | None = None, banner_color=(0, 0, 190),
+                 keybed_outline: bool = True):
     """在相机画面上叠加键位多边形、手骨架与状态。
 
     focus_tip 是当前最该高亮的指尖像素坐标；只对它画黄色大光圈，
@@ -233,13 +234,15 @@ def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats, *,
             paint_key(key)
         # 键床外框最后画：避免被最外侧琴键的边线盖掉。
         # 它是“虚拟键盘左右边界”的醒目基准，也是前端对齐验收量取 x 的依据。
-        corners = np.vstack([key.polygon for key in layout.keys])
-        left, top = corners.min(axis=0)
-        right, bottom = corners.max(axis=0)
-        outline = np.array([[left, top], [right, top], [right, bottom], [left, bottom]])
-        outline_px = np.round(apply_homography(H_inv, outline)).astype(np.int32)
-        cv2.polylines(frame, [outline_px.reshape(-1, 1, 2)], True, (60, 200, 255), 3,
-                      cv2.LINE_AA)
+        # 合并视图里主键盘就是这张照片本身，这圈亮黄边会显得像没做完，所以可关。
+        if keybed_outline:
+            corners = np.vstack([key.polygon for key in layout.keys])
+            left, top = corners.min(axis=0)
+            right, bottom = corners.max(axis=0)
+            outline = np.array([[left, top], [right, top], [right, bottom], [left, bottom]])
+            outline_px = np.round(apply_homography(H_inv, outline)).astype(np.int32)
+            cv2.polylines(frame, [outline_px.reshape(-1, 1, 2)], True, (60, 200, 255), 3,
+                          cv2.LINE_AA)
 
     if hand_frame and hand_frame.hands:
         for hand in hand_frame.hands:

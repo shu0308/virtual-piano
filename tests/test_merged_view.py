@@ -136,6 +136,19 @@ class MergedViewTest(unittest.TestCase):
         self.assertIs(self.view.camera, camera, msg="切歌/切模式不应重建摄像头对象")
         self.assertFalse(self.view.camera.stop_event.is_set())
 
+    def test_depth_ab_toggle_queues_command(self) -> None:
+        # F2 现场 A/B：切口径不能重启摄像头，只往命令队列塞一条
+        from queue import SimpleQueue
+
+        commands = SimpleQueue()
+        self.view.camera.commands = commands
+        self.assertEqual(self.view.depth_ab, "auto")
+        self.assertEqual(self.view.toggle_depth_source(), "image")
+        self.assertEqual(commands.get_nowait(), ("depth", "image"))
+        self.assertEqual(self.view.toggle_depth_source(), "auto")
+        self.assertEqual(commands.get_nowait(), ("depth", "auto"))
+        self.assertIsNotNone(self.view.camera, msg="切口径不应销毁摄像头对象")
+
     def test_page_change_does_not_stop_camera(self) -> None:
         # 旧实现：只要离开演奏页就 stop_event.set()，于是每次回首页都要重开摄像头。
         self.view.page = "home"

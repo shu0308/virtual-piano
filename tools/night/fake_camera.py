@@ -277,7 +277,8 @@ def synthetic_camera(size=DEFAULT_SIZE, tilt_deg=DEFAULT_TILT, *,
 
 def fake_snapshot(calibration, paper: dict, frame: np.ndarray, *,
                   calibrated: bool = True, hover: int | None = 12,
-                  message: str = "已标定") -> CameraSnapshot:
+                  message: str = "已标定",
+                  keybed_outline: bool = False) -> CameraSnapshot:
     """按 CameraPlay._frames 的写法生成预览图，返回 CameraSnapshot。
 
     已标定：draw_overlay → rectify_preview（俯视重投影，和 App 完全一致）；
@@ -288,6 +289,8 @@ def fake_snapshot(calibration, paper: dict, frame: np.ndarray, *,
     overlay = draw_overlay(
         cv2, frame.copy(), None, calibration if calibrated else None, layout, active,
         0.0, {"dropped": 0}, hud=False, banner="" if not calibrated else None,
+        # App 默认是合并视图，那里不画调试用的键床外框，截图要跟它一致。
+        keybed_outline=keybed_outline,
     )
     if calibrated:
         preview = rectify_preview(cv2, overlay, calibration, paper)

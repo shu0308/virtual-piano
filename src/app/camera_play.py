@@ -215,6 +215,11 @@ class CameraPlay:
         self.taps = SimpleQueue()
         self.stop_event = Event()
         self.snapshot = CameraSnapshot("正在打开摄像头…")
+        # 现场可切换的深度口径（"auto"/"world"/"image"），F2 键在 App 里切。
+        self.depth_source = str((config.get("detector") or {}).get("depth_source", "auto"))
+        # 合并视图里主键盘就是这张照片，键床外框不用画（由 GameView 设置）。
+        self.show_keybed_outline = True
+        self.image_gain = 1.0
         self.thread = Thread(target=self._run, daemon=True)
 
     def _run(self):
@@ -367,10 +372,19 @@ class CameraPlay:
                     marker_error = None
                     calib_started = monotonic()
                     message = "正在多帧采集角标，请保持纸和手不动…"
+                elif command == "depth":
+                    # 现场 A/B：在 3D 口径与旧口径之间切换，不需要重启摄像头/重新标定。
+                    self.depth_source = str(song or "auto")
+                    if session is not None:
+                        session.depth_source = self.depth_source
+                        session.image_depth_gain = 1.0 if self.depth_source == "image" else self.image_gain
+                    print(f"[depth] 切换到 {self.depth_source} 口径", flush=True)
                 elif command == "round" and calibration is not None:
                     chart = song_track(song) if song is not None else None
                     sink.stop_all()
                     session = PianoSession(self.config, sink, chart or NoteTrack(), calibration)
+                    session.depth_source = self.depth_source
+                    self.image_gain = session.image_depth_gain
                     tap = None
                     finished, feedback, unmatched = False, "", 0
 
@@ -481,6 +495,7 @@ class CameraPlay:
                 source.stats(), hud=False, focus_tip=focus_tip,
                 # 未标定提示改在铺满预览后按画布尺寸重画，这里不再画小横幅。
                 banner="" if calibration is None else None,
+                keybed_outline=self.show_keybed_outline,
             )
             # 已标定：俯视重投影，让键床左右边框落在预览画布左右边缘；
             # 未标定：等比缩放并保留顶部“按 C 标定”的醒目提示条。

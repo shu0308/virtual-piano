@@ -181,6 +181,9 @@ class GameView:
         # 视图模式："merged" 把摄像头拍到的纸键盘直接当主键盘（不再画两套键盘）；
         # "split" 是改动前的样子（矢量键盘 + 下方俯视画面），留给对照和排查。
         self.view_mode = "merged"
+        # 现场 A/B："auto"（3D 口径优先）/ "image"（改动前的旧口径）
+        self.depth_ab = "auto"
+        self.depth_note_at = 0.0
         self.background = np.full((STAGE_HEIGHT, STAGE_WIDTH, 3), APP_BACKGROUND, dtype=np.uint8)
 
     def button_scale(self, bounds):
@@ -305,6 +308,18 @@ class GameView:
         return (PANEL_X + self.renderer.left, self.panel_y + TOP + guide,
                 PANEL_X + self.renderer.right, self.panel_y + self.renderer.bottom + guide)
 
+    def toggle_depth_source(self) -> str:
+        """F2：在 3D 口径与旧口径之间切换（现场体感对比用）。
+
+        切换不需要重启摄像头、也不需要重新标定：检测器在口径变化时会自动重置基线
+        （见 	ap_detector._update_tracker 的 channel 分支）。
+        """
+        self.depth_ab = "image" if self.depth_ab != "image" else "auto"
+        if self.camera is not None:
+            self.camera.commands.put(("depth", self.depth_ab))
+        self.depth_note_at = perf_counter()
+        return self.depth_ab
+
     def target_key(self) -> int | None:
         """当前这一局要求弹的键（教学/看谱），自由练习没有目标键。"""
         if isinstance(self.practice, TeachingRound):
@@ -324,6 +339,10 @@ class GameView:
                                           layout.right, layout.bottom]},
                            size=(width, height))
         panel[top:top + height, left:left + width] = crop
+        # 预览里的黄色键床外框是调试用的（draw_overlay 画的），合并视图里换成
+        # 和界面一致的 1px 分隔线，否则纸键盘顶着一圈亮黄边，像没做完。
+        cv2.rectangle(panel, (left, top), (left + width - 1, top + height - 1),
+                      DIVIDER, 4)
         target = self.target_key()
         guide = self.keybed_guide()
         for key in (*layout.white_keys, *layout.black_keys):
@@ -361,7 +380,11 @@ class GameView:
                 detail.append(f"下压 {snapshot.depth_mm:.1f}mm（{channel}）")
             if snapshot.fps:
                 detail.append(f"{snapshot.fps:.0f}fps")
-        put_text(stage, label, left + 12, y + 25, .50, TAP if snapshot else MUTED)
+        if perf_counter() - self.depth_note_at < 4.0:
+            ab = "图像口径（改动前）" if self.depth_ab == "image" else "3D 口径"
+            label = f"F2 → {ab}"
+        put_text(stage, label, left + 12, y + 25, .50, HOVER if snapshot and
+                 perf_counter() - self.depth_note_at < 4.0 else TAP if snapshot else MUTED)
         put_text(stage, "   ".join(detail), left + 130, y + 25, .48, MUTED)
 
     def sidebar_song_bounds(self, index):
@@ -452,12 +475,13 @@ class GameView:
                           DIVIDER, 1, cv2.LINE_AA)
             put_text(stage, "开启纸键后，这里实时显示琴键纸画面",
                      left + 18, top + 30, .58, MUTED)
-        text = snapshot.message if snapshot else self.camera_error or "A3琴键纸四角入镜"
-        if self.camera and self.camera.stop_event.is_set():
-            text = "正在关闭摄像头"
-        # 提示文字挪到预览下方：右侧那一列现在是常驻侧边栏，不能再往那儿写字。
-        for index, line in enumerate(wrap(text, width=28)[:2]):
-            put_text(stage, line, left + 2, top + height + 26 + 22 * index, .46, MUTED)
+        if snapshot is None or snapshot.preview is None:
+            # 有预览时画面顶部已经画了红色提示条（_preview_notice），不再重复。
+            text = snapshot.message if snapshot else self.camera_error or "A3琴键纸四角入镜"
+            if self.camera and self.camera.stop_event.is_set():
+                text = "正在关闭摄像头"
+            for index, line in enumerate(wrap(text, width=28)[:2]):
+                put_text(stage, line, left + 2, top + height + 26 + 22 * index, .46, MUTED)
 
     def poll_camera(self):
         """取出摄像头线程产出的敲击；页面切换不停线程。"""
@@ -751,6 +775,8 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
                   f"error={view.sound.error}", flush=True)
         view.camera = CameraPlay(dict(config, camera=camera_config), model,
                                  on_note=view.play_camera_note)
+        # 合并视图下不画调试用的键床外框（那圈亮黄边会顶在主键盘边缘上）。
+        view.camera.show_keybed_outline = (view.view_mode == "split")
         view.camera.thread.start()
 
     def activate_at_pointer():
@@ -911,6 +937,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
     canvas.bind("<ButtonPress-1>", press_button)
     canvas.bind("<ButtonRelease-1>", release_button)
     root.bind("<F11>", toggle_fullscreen)
+    root.bind("<F2>", lambda _event: view.toggle_depth_source())
     root.bind("<KeyPress>", key_press)
     root.bind("<KeyRelease>", key_release)
     root.bind("<FocusOut>", clear_pressed)
