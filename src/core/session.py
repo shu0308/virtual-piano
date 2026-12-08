@@ -11,6 +11,7 @@ from src.core.judge.rules import Judge
 from src.core.tap_detector import TapDetector
 from src.core.types import TapEvent
 from src.core.vision.depth import PalmDepthEstimator
+from src.core.vision.half_keyboard import band_from_meta
 
 # 指尖下标 → 手指名，用于给每个指尖单独维护“上一次命中的键”
 _TIP_NAMES = {index: finger for finger, index in TIP_INDEX.items()}
@@ -63,6 +64,8 @@ class PianoSession:
         self.last_depths: dict[tuple[str, str], float] = {}
         self.last_depth_channel = "image"
         self.detector.image_depth_gain = self.image_depth_gain
+        # 同侧两角标（risky）时只信任靠近角标的那一半键床；正常标定这里是 None，不限制。
+        self.trusted_band = band_from_meta(getattr(calibration, "meta", None))
         self.judge = Judge(track, offset_ms=config.get("offset_ms", 0))
         if not synth.clock.started:
             raise RuntimeError("Start the audio clock before opening a session")
@@ -143,8 +146,12 @@ class PianoSession:
         return results
 
     def _map_key(self, desk_pt, last_key):
-        """桌面毫米坐标 → 键号（带滞回，黑键优先）。"""
+        """桌面毫米坐标 → 键号（带滞回，黑键优先；受限模式下带外返回 None）。"""
         point = (float(desk_pt[0]), float(desk_pt[1]))
+        if self.trusted_band is not None:
+            y0, y1 = self.trusted_band
+            if not (y0 <= point[1] <= y1):
+                return None
         return self.layout.key_at_stable(
             point, last_key_id=last_key, hysteresis_mm=self.hysteresis_mm
         )

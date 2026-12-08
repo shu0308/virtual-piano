@@ -263,6 +263,7 @@ class CameraPlay:
         自报残差恒为 0，那个数字没有意义。
         """
         from src.core.vision.aruco import merge_marker_corners
+        from src.core.vision.half_keyboard import trusted_band_mm
         from src.core.vision.partial import calibrate_partial
 
         ids = tuple(sorted({marker_id for sample in samples for marker_id in sample}))
@@ -280,14 +281,19 @@ class CameraPlay:
         candidate.meta.setdefault("image_size", [int(image_size[0]), int(image_size[1])])
         candidate.meta["paper"] = paper
         candidate.meta["mirrored"] = False
+        # 同侧两角标的误差沿“离角标行”的方向放大：把不可信的那一半琴键关掉，
+        # 否则用户会遇到“弹着弹着莫名错键”。四角/三角标定不受影响。
+        band = trusted_band_mm(paper, result.used_ids) if result.same_side else None
         candidate.meta["partial"] = {
             "used_ids": list(result.used_ids),
             "missing_ids": list(result.missing_ids),
             "quality": result.quality,
+            "trusted_band_mm": list(band) if band else None,
         }
         missing = "、".join(str(i) for i in result.missing_ids) or "无"
-        hint = ("（同侧两角，键床下排误差偏大；建议只弹上排或再让第三个角标入镜）"
-                if result.quality == "risky" else "")
+        hint = (f"（同侧两角：只认键床 {band[0]:.0f}~{band[1]:.0f}mm 这一段，其余位置请补第三个角标）"
+                if result.quality == "risky" and band else
+                "（同侧两角，误差偏大；建议再让第三个角标入镜）" if result.quality == "risky" else "")
         message = (f"已用 {len(result.used_ids)} 个角标标定（缺 {missing}；"
                    f"估计键位误差 {result.keybed_error_mm:.1f}mm）{hint}；"
                    "移动纸或相机后请重标")
