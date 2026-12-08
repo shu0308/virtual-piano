@@ -120,7 +120,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | partial_calib_study.py | 角标子集（同侧/对角/三角/四角）× 俯角的键中心误差实验 | python -m tools.night.partial_calib_study |
 | 
 eal_hand_check.py | 用录屏里的**真实相机画面**跑真 MediaPipe，查世界坐标可用性与掌长 | python -m tools.night.real_hand_check --video <mp4> --seconds 6,12,18 |
-| collect_taps.py | 真机敲击采集：敲的同时按空格标注，落盘 JSON | python -m tools.night.collect_taps --camera 0 --seconds 60 |
+| collect_taps.py | 真机敲击采集：敲的同时按空格标注，落盘 JSON；--save-video 可同时录原始帧供离线复算 | python -m tools.night.collect_taps --camera 0 --seconds 60 --save-video |
 | 	ap_metrics.py | 把采集结果算成 TP / 漏检 / 错键 / 误触 | python -m tools.night.tap_metrics --latest |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 

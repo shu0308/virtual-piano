@@ -90,6 +90,8 @@ def main() -> int:
     parser.add_argument("--config", type=Path, default=ROOT / "config" / "dev.json")
     parser.add_argument("--model", type=Path, default=ROOT / "models" / "hand_landmarker.task")
     parser.add_argument("--out", type=Path, default=ROOT / "_output")
+    parser.add_argument("--save-video", action="store_true",
+                        help="把输入帧也录下来（之后可用 --video 回放，离线反复调参）")
     parser.add_argument("--debug", action="store_true", help="打开逐帧判定日志")
     parser.add_argument("--no-window", action="store_true",
                         help="不开窗口（批量/自检用，不接收按键）")
@@ -105,6 +107,8 @@ def main() -> int:
         crop = tuple(int(v) for v in args.crop.split(","))
 
     records: list[dict] = []
+    writer = None
+    video_path = None
     with ExitStack() as stack:
         if args.video:
             source = _VideoSource(args.video, crop)
@@ -143,13 +147,25 @@ def main() -> int:
                 continue
             frame, ts = item
             height, width = frame.shape[:2]
+            if args.save_video:
+                if writer is None:
+                    args.out.mkdir(parents=True, exist_ok=True)
+                    video_path = args.out / f"taps_{time.strftime('%Y%m%d-%H%M%S')}.mp4"
+                    writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"),
+                                              30.0, (width, height))
+                writer.write(frame)
             if calibration is None:
+                # 单帧标定可能正好撞上角点抖动：残差超 3mm 就别用，等下一帧再试。
                 try:
-                    calibration = _calibrate_first_frame(frame, paper, layout)
+                    candidate = _calibrate_first_frame(frame, paper, layout)
+                    if not candidate.is_healthy:
+                        raise ValueError(
+                            f"残差 {candidate.reproj_err_mm:.2f}mm 超过 3mm，等下一帧")
+                    calibration = candidate
                     session = PianoSession(dict(config, detector=dict(
                         config.get("detector") or {}, depth_source=depth_ab)), sink,
                         NoteTrack(), calibration)
-                    print(f"[标定] 残差 {calibration.reproj_err_px:.2f}mm，"
+                    print(f"[标定] 残差 {calibration.reproj_err_mm:.2f}mm，"
                           f"仰角 {calibration.plane_elevation_deg():.1f}°", flush=True)
                 except Exception as exc:  # noqa: BLE001 - 首帧没角标很正常
                     calibration = None
@@ -194,6 +210,8 @@ def main() -> int:
                 if session is not None:
                     session.depth_source = depth_ab
                 print(f"[口径] -> {depth_ab}", flush=True)
+    if writer is not None:
+        writer.release()
     if not args.no_window:
         cv2.destroyAllWindows()
 
@@ -204,6 +222,7 @@ def main() -> int:
         "created": stamp,
         "source": str(args.video) if args.video else f"camera {args.camera}",
         "crop": crop,
+        "video": str(video_path) if video_path else None,
         "config_depth_source": (config.get("detector") or {}).get("depth_source", "auto"),
         "records": records,
     }
