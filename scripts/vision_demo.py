@@ -280,7 +280,7 @@ def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats, *,
         if hand_frame is not None:
             lines.append("HOLD" if hand_frame.interpolated else "live")
         if calib is not None:
-            lines.append(f"reproj {calib.reproj_err_px:.2f}mm")
+            lines.append(f"reproj {calib.reproj_err_mm:.2f}mm  elev {calib.plane_elevation_deg():.0f}deg")
         for i, line in enumerate(lines):
             cv2.putText(frame, line, (10, y0 + i * 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                         (240, 240, 240), 1, cv2.LINE_AA)
