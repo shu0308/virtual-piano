@@ -39,6 +39,9 @@ TIPS = {"thumb": 4, "index": 8, "middle": 12, "ring": 16, "pinky": 20}
 # 掌长合理区间（毫米）。超出的多半是 3D 估计崩了，宁可退回图像口径。
 MIN_PALM_MM = 45.0
 MAX_PALM_MM = 130.0
+# 单根手指相对掌面的深度不该超过这个量级（成年人手指总长 < 120mm）。
+# 超出的多半是 3D 估计崩了，宁可这一帧不用，也不要喂给判定逻辑。
+MAX_FINGER_DEPTH_MM = 150.0
 
 
 def palm_normal(world_mm: np.ndarray) -> np.ndarray | None:
@@ -106,6 +109,8 @@ class PalmDepthEstimator:
             return {}
         raw = raw_depths_mm(arr_mm)
         if not raw:
+            return {}
+        if any(abs(value) > MAX_FINGER_DEPTH_MM for value in raw.values()):
             return {}
         # 掌心方向：静止时五指同号。信号够强才更新符号，否则沿用上一次。
         side_key = str(side)

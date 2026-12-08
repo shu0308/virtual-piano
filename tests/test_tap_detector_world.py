@@ -174,6 +174,18 @@ class PalmSignTest(unittest.TestCase):
         again = estimator.depths(relaxed, "Right", 0.1)
         self.assertAlmostEqual(again["index"], right["index"], delta=1.0)
 
+    def test_implausible_world_points_are_rejected(self) -> None:
+        # 3D 估计崩了（手指深度离谱 / 掌长离谱）时宁可不给结果，让检测器退回图像口径
+        from src.core.vision.depth import PalmDepthEstimator
+
+        estimator = PalmDepthEstimator(smoothing=0.0)
+        world = to_hand_local(HandPose(angles_deg=(10.0, 15.0, 10.0)).world()).copy()
+        world[8] = world[8] + np.array([0.0, 0.0, 0.4])  # 指尖被拉到 40cm 外
+        self.assertEqual(estimator.depths(world, "Right", 0.0), {})
+        # 掌长异常（整体缩小一半）同样不接受
+        squashed = to_hand_local(HandPose(angles_deg=(10.0, 15.0, 10.0)).world()) * 0.4
+        self.assertEqual(estimator.depths(squashed, "Right", 0.0), {})
+
     def test_curl_increases_depth_monotonically(self) -> None:
         from src.core.vision.depth import PalmDepthEstimator
 
