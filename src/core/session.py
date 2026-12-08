@@ -121,7 +121,8 @@ class PianoSession:
             self.synth.play(event.key_id, event.velocity)
             if self.verbose:
                 print(f"[session] -> synth.play key={event.key_id} "
-                      f"vel={event.velocity:.2f}", flush=True)
+                      f"vel={event.velocity:.2f} depth={tap.peak_depth:.1f}mm "
+                      f"channel={self.last_depth_channel}", flush=True)
             results.append((event, self.judge.submit(event)))
         return results
 

@@ -244,7 +244,8 @@ def world_depth_mm(points: dict[str, np.ndarray]) -> float:
     对应 MediaPipe 的 `hand_world_landmarks`（以手为中心的米制 3D）。它不含相机
     投影，因此**不随相机角度变化**；敲击时指尖沿掌面法向下沉，这个量随之增大。
     """
-    return float(np.dot(points["tip_index"] - points["mcp_index"], palm_normal(points)))
+    # 取负号：掌心朝上时指尖在掌面下方，而"下压深度"应当在蜷曲时变大
+    return float(-np.dot(points["tip_index"] - points["mcp_index"], palm_normal(points)))
 
 
 def paper_calibration(camera: Camera, paper: dict):

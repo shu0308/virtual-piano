@@ -18,8 +18,10 @@
 - `keybed_error_mm`：没有真值相机时的琴键区误差**估计**（误差传播，不是实测）；
 - `leave_one_out_error`：留一个角标做外部验证，是唯一**不需要真值相机**的实测
   指标。但它测的是留出角标那 4 个角点，位于样本凸包之外（外推），实测比琴键区
-  真误差大一个量级（见研究脚本的 `loo_mm` 列），所以只用来抓粗大错误
-  （角标镜像/错序/漏检），不参与毫米级判级。
+  真误差大 5~20 倍（见研究脚本表 4 的 `loo/真值` 列），所以只用来抓粗大错误
+  （角标镜像/错序/漏检），不参与毫米级判级。**只剩两颗角标时它直接返回 NaN**：
+  留一颗下来等于又一次恰好定解，会给几百到几千毫米的无意义数字。也就是说
+  只用两颗角标时根本拿不到任何外部验证，好不好只能靠事先的几何判断。
 
 诚实边界：这里不读摄像头、不改任何现有文件；`keybed_error_mm` 是估计值，
 真实精度必须靠带真值相机的实验（`tools/night/partial_calib_study.py`）核对。
@@ -52,8 +54,6 @@ LOO_UNUSABLE_MM = 50.0
 SAME_SIDE_ANGLE_DEG = 20.0
 # 误差传播的蒙特卡洛次数（固定种子 → 结果可复算）
 PERTURB_TRIALS = 32
-# 键床探针映射到多远之外就认为 H 已经发散（毫米）
-PROBE_MAX_MM = 1e4
 
 GOOD = "good"
 RISKY = "risky"
@@ -241,6 +241,8 @@ class PartialCalibration:
 
     def key_at(self, pt_px, last_key_id: int | None = None,
                hysteresis_mm: float = 2.0) -> int | None:
+        """键位命中。只有在 `calibrate_partial` 收到 `aruco.KeyLayout` 时才可用：
+        传 `src.app.keyboard.KeyboardLayout` 时它只当键位探针用，这里会抛 RuntimeError。"""
         return self.calibration.key_at(pt_px, last_key_id=last_key_id,
                                        hysteresis_mm=hysteresis_mm)
 
@@ -254,6 +256,7 @@ class PartialCalibration:
                              else round(float(self.loo_error_mm), 3)),
             "same_side": bool(self.same_side),
             "n_points": int(self.n_points),
+            # 沿用 `aruco.Calibration` 的字段名，但注意它实际是毫米域残差（见模块说明）
             "reproj_err_px": round(float(self.calibration.reproj_err_px), 3),
             "detail": self.detail,
         }
@@ -358,16 +361,19 @@ def calibrate_partial(
 def leave_one_out_error(markers: dict[int, np.ndarray], paper: dict) -> float:
     """轮换留一个角标：用其余角标拟合，量留出角标 4 个角点的毫米 RMSE。
 
-    这是唯一不需要真值相机的外部验证——但也**偏保守**：留出的角标一定在剩余样本
-    的凸包之外，属于外推，实测比琴键区的真误差大一个量级（研究脚本里
-    `loo_mm / mm_mean` ≈ 10~15）。所以它适合抓粗大错误，不适合当毫米级判据。
-
-    剩下的角标不足 1 颗（即总共只有 1 颗）时返回 NaN。
+    两个必须说清楚的边界：
+    1. **至少要 3 颗角标**。只剩 2 颗时"留一个"意味着用单个角标的 4 个角点拟合
+       （8 个方程对 8 个自由度，又一个恰好定解），再外推 390mm 去猜另一颗——
+       实测会给出几百到几千毫米的无意义数字。所以这种情况直接返回 NaN。这也说明
+       一件重要的事：**只用两个角标时没有任何外部验证手段**，好不好全靠猜。
+    2. 它**偏保守**：留出的角标一定在剩余样本的凸包之外，属于外推，实测比琴键区的
+       真误差大 5~20 倍（`tools/night/partial_calib_study.py` 表 4 的 `loo/真值`）。
+       所以它只适合抓粗大错误（角标镜像/错序/漏检），不适合当毫米级判据。
     """
     centers = marker_centers_mm(paper)
     corners_mm = marker_corners_by_id(paper)
     usable = tuple(sorted(i for i in markers if i in centers))
-    if len(usable) < 2:
+    if len(usable) < 3:
         return float("nan")
     squared: list[float] = []
     for held in usable:

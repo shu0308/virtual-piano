@@ -93,7 +93,11 @@ def dlt_homography(src, dst) -> np.ndarray:
 
 
 def reprojection_error(H: np.ndarray, src, dst) -> tuple[float, np.ndarray]:
-    """返回 (RMSE 像素, 每个点的残差)。这是标定质量的唯一客观指标。"""
+    """返回 (RMSE, 每个点的残差)。
+
+    注意单位：残差是 `H·src` 与 `dst` 的差，而 `dst` 是**桌面毫米**，
+    所以这里的 RMSE 是**毫米**，不是像素。字段名 `reproj_err_px` 是历史遗留。
+    """
     D = _as_points(dst)
     proj = apply_homography(H, src)
     residual = np.linalg.norm(proj - D, axis=1)
@@ -325,8 +329,13 @@ class Calibration:
         return float(min(5000.0, max(50.0, scale)))
 
     @property
+    def reproj_err_mm(self) -> float:
+        """标定残差（毫米）。`reproj_err_px` 是历史字段名，单位其实是毫米。"""
+        return float(self.reproj_err_px)
+
+    @property
     def is_healthy(self) -> bool:
-        """重投影误差 < 3 px 才算标定成功，超过就提示重摆纸/重标。"""
+        """残差 < 3mm（约 1/8 键宽）才算标定成功，超过就提示重摆纸/重标。"""
         return bool(np.isfinite(self.reproj_err_px) and self.reproj_err_px < 3.0)
 
     def save(self, path: str | Path) -> None:

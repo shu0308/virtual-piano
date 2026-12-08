@@ -277,7 +277,7 @@ def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats, *,
         if hand_frame is not None:
             lines.append("HOLD" if hand_frame.interpolated else "live")
         if calib is not None:
-            lines.append(f"reproj {calib.reproj_err_px:.2f}px")
+            lines.append(f"reproj {calib.reproj_err_px:.2f}mm")
         for i, line in enumerate(lines):
             cv2.putText(frame, line, (10, y0 + i * 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                         (240, 240, 240), 1, cv2.LINE_AA)
@@ -403,7 +403,7 @@ def main(argv=None) -> int:
                     candidate = calibrate_paper(frame, paper, layout)
                     if not (np.isfinite(candidate.reproj_err_px) and candidate.is_healthy):
                         raise ValueError(
-                            f"角标定位误差过大（重投影 {candidate.reproj_err_px:.2f}px，需 <3px）"
+                            f"角标定位残差过大（重投影 {candidate.reproj_err_px:.2f}mm，需 <3mm）"
                         )
                 except Exception as exc:  # noqa: BLE001 - 标定失败要把可读原因回显给用户
                     calib = session = None
@@ -421,12 +421,12 @@ def main(argv=None) -> int:
                     session = None
                     focus.reset()
                     banner_text = (
-                        f"已标定 · 重投影 {calib.reproj_err_px:.2f}px · 可以敲击琴键纸"
+                        f"已标定 · 重投影 {calib.reproj_err_px:.2f}mm · 可以敲击琴键纸"
                     )
                     banner_color = (30, 140, 40)
                     banner_until = now + 3.0
                     print(
-                        f"标定成功：重投影误差 {calib.reproj_err_px:.3f}px，"
+                        f"标定成功：重投影残差 {calib.reproj_err_px:.3f}mm，"
                         "已启用键位高亮与敲击判定。",
                         flush=True,
                     )

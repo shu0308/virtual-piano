@@ -45,7 +45,6 @@ from src.app.keyboard import KeyboardLayout  # noqa: E402  (只读：从它取�
 from src.core.vision.aruco import (  # noqa: E402
     apply_homography,
     calibration_from_marker_corners,
-    dlt_homography,
 )
 from src.core.vision.partial import calibrate_partial, key_rects_mm  # noqa: E402
 from tools.night.tilt_model import Camera  # noqa: E402
@@ -69,8 +68,21 @@ SUBSETS = (
     ("0+1+2 三角", (0, 1, 2), "三角"),
     ("0+1+2+3 四角", (0, 1, 2, 3), "四角"),
 )
-KIND_OF = {ids: kind for _, ids, kind in SUBSETS}
 NAME_OF = {ids: name for name, ids, _ in SUBSETS}
+
+
+def _round(value: float, digits: int = 6) -> float:
+    """常规四舍五入；1e-13 这种量级保持原值，否则"无噪声=0"的陷阱演示会被抹平。"""
+    return value if abs(value) < 10.0 ** -digits else round(value, digits)
+
+
+def _display_width(text: str) -> int:
+    """中文占两列，len() 会少算，表格会错行。"""
+    return sum(2 if ord(ch) > 0x2E80 else 1 for ch in text)
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - _display_width(text))
 
 
 # --------------------------------------------------------------------------
@@ -100,9 +112,21 @@ def true_corners_px(camera: Camera, corners_mm: dict[int, np.ndarray]) -> dict[i
             for i, c in corners_mm.items()}
 
 
-def fit(px: dict[int, np.ndarray], ids, corners_mm: dict[int, np.ndarray]) -> np.ndarray:
-    return dlt_homography(np.vstack([px[i] for i in ids]),
-                          np.vstack([corners_mm[i] for i in ids]))
+def fit_subset(px: dict[int, np.ndarray], ids, paper: dict):
+    """用指定角标子集做标定：走 App 里同一条链路，子集信息经 marker_ids 传进去。
+
+    这里刻意调 `calibration_from_marker_corners` 而不是自己拼 dlt：
+    子集选择（marker_ids）和纸面角点位置（marker_centers_mm）都由它解释，
+    研究脚本才和真实链路完全一致，也顺便拿到那个"自报重投影误差"做对照。
+    """
+    return calibration_from_marker_corners(
+        px,
+        paper_size_mm=tuple(paper["page_mm"]),
+        marker_size_mm=float(paper["marker_size_mm"]),
+        marker_ids=tuple(ids),
+        marker_centers_mm={int(k): list(map(float, v))
+                           for k, v in paper["marker_centers_mm"].items()},
+    )
 
 
 def tap_samples(layout: KeyboardLayout) -> tuple[np.ndarray, np.ndarray]:
@@ -140,8 +164,10 @@ def measure_errors(
     back_mm = apply_homography(H, key_px)
     residual = np.linalg.norm(back_mm - key_polys, axis=1)
     per_key = residual.reshape(-1, 4).mean(axis=1)
-    key_centers_y = key_polys.reshape(-1, 4, 2)[:, :, 1].mean(axis=1)
-    mid_y = 0.5 * (key_centers_y.min() + key_centers_y.max())
+    # 键床上下两排角点分开算：角标 0/1 在 y=27mm 的上排，它们到上排键沿只有 46mm，
+    # 到下排 196mm。误差随"离角标所在行的距离"放大，这两列就是它的量化。
+    corner_y = key_polys[:, 1]
+    mid_y = 0.5 * (float(np.min(corner_y)) + float(np.max(corner_y)))
 
     # 回投像素误差：真值像素 vs 估计 H 反投像素
     estimated_px = apply_homography(np.linalg.inv(H), key_polys)
@@ -157,8 +183,8 @@ def measure_errors(
         "mm_p95": float(np.percentile(residual, 95)),
         "mm_max": float(residual.max()),
         "key_center_mean_mm": float(per_key.mean()),
-        "near_half_mm": float(per_key[key_centers_y <= mid_y].mean()),
-        "far_half_mm": float(per_key[key_centers_y > mid_y].mean()),
+        "top_edge_mm": float(residual[corner_y <= mid_y].mean()),
+        "bottom_edge_mm": float(residual[corner_y > mid_y].mean()),
         "backproj_px": backproj_px,
         "wrong_key_rate": float(wrong / len(samples)),
     }
@@ -184,7 +210,7 @@ def run() -> dict:
         camera = camera_for(pitch, paper)
         px_true = true_corners_px(camera, corners_mm)
         flat = np.vstack(list(px_true.values()))
-        H_true = fit(px_true, (0, 1, 2, 3), corners_mm)
+        H_true = fit_subset(px_true, (0, 1, 2, 3), paper).homography
         frames[str(pitch)] = {
             "eye_mm": [round(float(v), 1) for v in camera.eye],
             "pitch_deg_actual": round(float(camera.pitch_deg()), 2),
@@ -201,17 +227,17 @@ def run() -> dict:
             for trial in range(TRIALS):
                 noisy = {i: p + rng.normal(0.0, sigma, (4, 2)) for i, p in px_true.items()}
                 for _, ids, kind in SUBSETS:
-                    H = fit(noisy, ids, corners_mm)
-                    metrics = measure_errors(H, H_true, camera, key_polys,
-                                             samples, sample_ids, layout)
-                    metrics["reproj_self_mm"] = float(np.sqrt(np.mean(
-                        np.sum((apply_homography(H, np.vstack([noisy[i] for i in ids]))
-                               - np.vstack([corners_mm[i] for i in ids])) ** 2, axis=1))))
+                    calibration = fit_subset(noisy, ids, paper)
+                    metrics = measure_errors(calibration.homography, H_true, camera,
+                                             key_polys, samples, sample_ids, layout)
+                    # 自报值：注意它名字叫 px，实际是毫米域残差（见模块说明）
+                    metrics["reproj_self_mm"] = float(calibration.reproj_err_px)
                     acc[ids].append(metrics)
                 if sigma == HEADLINE_NOISE and trial < VALIDATION_TRIALS:
                     for _, ids, kind in SUBSETS:
+                        # 只把这一子集递进去：calibrate_partial 的语义就是"画面里看见谁就用谁"
                         partial = calibrate_partial(
-                            noisy, paper, layout,
+                            {i: noisy[i] for i in ids}, paper, layout,
                             corner_noise_px=max(sigma, 0.05), seed=SEED)
                         validation.append({
                             "pitch_deg": pitch, "subset": NAME_OF[ids], "kind": kind,
@@ -221,8 +247,9 @@ def run() -> dict:
                             "loo_mm": (None if partial.loo_error_mm != partial.loo_error_mm
                                        else round(float(partial.loo_error_mm), 3)),
                             "true_mm": round(float(measure_errors(
-                                fit(noisy, ids, corners_mm), H_true, camera, key_polys,
-                                samples, sample_ids, layout)["mm_mean"]), 3),
+                                fit_subset(noisy, ids, paper).homography, H_true,
+                                camera, key_polys, samples, sample_ids,
+                                layout)["mm_mean"]), 3),
                         })
             for _, ids, kind in SUBSETS:
                 agg = acc[ids]
@@ -235,9 +262,9 @@ def run() -> dict:
                     "noise_px": sigma,
                 }
                 for key in ("reproj_self_mm", "mm_mean", "mm_p95", "mm_max",
-                            "key_center_mean_mm", "near_half_mm", "far_half_mm",
+                            "key_center_mean_mm", "top_edge_mm", "bottom_edge_mm",
                             "backproj_px", "wrong_key_rate"):
-                    row[key] = round(float(np.mean([m[key] for m in agg])), 4)
+                    row[key] = _round(float(np.mean([m[key] for m in agg])))
                 rows.append(row)
         print(f"  俯角 {pitch}° 完成")
 
@@ -286,8 +313,9 @@ def build_conclusion(rows: list[dict], frames: dict) -> dict:
             "p95_lt_5mm_pitches": p95_ok,
             "mm_mean_by_pitch": {str(r["pitch_deg"]): r["mm_mean"] for r in subset_rows},
             "mm_p95_by_pitch": {str(r["pitch_deg"]): r["mm_p95"] for r in subset_rows},
-            "near_far_by_pitch": {
-                str(r["pitch_deg"]): [r["near_half_mm"], r["far_half_mm"]]
+            "key_edge_by_pitch": {
+                str(r["pitch_deg"]): {"键床上排": r["top_edge_mm"],
+                                      "键床下排": r["bottom_edge_mm"]}
                 for r in subset_rows},
             "wrong_key_rate_by_pitch": {
                 str(r["pitch_deg"]): r["wrong_key_rate"] for r in subset_rows},
@@ -311,6 +339,7 @@ def build_conclusion(rows: list[dict], frames: dict) -> dict:
             "same_side_vs_diagonal": round(same / diag, 2),
             "same_side_vs_triangle": round(same / tri, 2),
             "same_side_vs_four": round(same / four, 2),
+            "diagonal_vs_triangle": round(diag / tri, 2),
             "diagonal_vs_four": round(diag / four, 2),
         }
 
@@ -319,9 +348,15 @@ def build_conclusion(rows: list[dict], frames: dict) -> dict:
 
     crisp = ratios["45"]
     shallow = ratios["25"]
-    front = {str(p): {"0+1 同侧(上)": by_subset["0+1 同侧(上)"]["near_far_by_pitch"][str(p)],
-                      "0+2 对角": by_subset["0+2 对角"]["near_far_by_pitch"][str(p)]}
+    edges = {str(p): {name: by_subset[name]["key_edge_by_pitch"][str(p)]
+                      for name in ("0+1 同侧(上)", "2+3 同侧(下)", "0+2 对角",
+                                   "0+1+2+3 四角")}
              for p in (60, 45, 25)}
+    wrong_45 = {name: by_subset[name]["wrong_key_rate_by_pitch"]["45"]
+                for name in ("0+1 同侧(上)", "2+3 同侧(下)", "0+2 对角", "0+1+2+3 四角")}
+    top_edge_same = edges["45"]["0+1 同侧(上)"]["键床上排"]
+    bottom_edge_same = edges["45"]["0+1 同侧(上)"]["键床下排"]
+    four_45 = crisp["four_mm"]
 
     return {
         "criterion": (f"键中心误差均值 < {USABLE_MM}mm 且 p95 < {USABLE_P95_MM}mm 视为可用；"
@@ -334,29 +369,44 @@ def build_conclusion(rows: list[dict], frames: dict) -> dict:
         },
         "usable_by_subset": by_subset,
         "ratios_by_pitch": ratios,
-        "front_half_support": {
-            "note": ("near/far 两半各取键中心误差均值；'只识别前半段'的提议要看 near，"
-                     "同侧两颗角标恰好位于近侧时 near 明显好于 far"),
-            "values": front,
+        "key_edge_support": {
+            "note": ("键床上排(y=73.5mm)离角标 0/1 所在行(27mm)46mm，下排(223.5mm)离 196mm。"
+                     "'只识别前半段琴键'的提议等价于只用上排，误差确实小得多，但一碰下排就崩"),
+            "values": edges,
         },
+        "wrong_key_rate_at_45deg": wrong_45,
         "answer_same_side_pairs": {
             "45deg": {"mean_mm": crisp["same_side_mm"], "vs_diagonal": crisp["same_side_vs_diagonal"],
                       "vs_triangle": crisp["same_side_vs_triangle"],
                       "vs_four": crisp["same_side_vs_four"],
+                      "top_edge_mm": top_edge_same, "bottom_edge_mm": bottom_edge_same,
                       "wrong_key_rate": round(max(
                           by_subset["0+1 同侧(上)"]["wrong_key_rate_by_pitch"]["45"],
                           by_subset["2+3 同侧(下)"]["wrong_key_rate_by_pitch"]["45"]), 3)},
             "25deg": {"mean_mm": shallow["same_side_mm"],
                       "vs_diagonal": shallow["same_side_vs_diagonal"],
                       "vs_four": shallow["same_side_vs_four"]},
-            "verdict": ("同侧两角在 45° 均值勉强过 3mm 线，但 p95 与错键率明显超线；"
-                        "对角两角几乎不额外要求（同一张纸的另外两颗），误差却接近三角/四角。"
-                        "所以结论不是'两角不能标定'，而是'别挑同侧的那一对'。"),
+            "verdict": (
+                f"同侧两角在 45° 键床误差均值 {crisp['same_side_mm']:.2f}mm"
+                f"（四角 {four_45:.2f}mm，差 {crisp['same_side_vs_four']:.1f} 倍），"
+                f"键床上排只有 {top_edge_same:.2f}mm、下排涨到 {bottom_edge_same:.2f}mm；"
+                f"错键率 {min(wrong_45['0+1 同侧(上)'], wrong_45['2+3 同侧(下)']) * 100:.1f}%"
+                f"~{max(wrong_45['0+1 同侧(上)'], wrong_45['2+3 同侧(下)']) * 100:.1f}%，"
+                f"四角只有 {wrong_45['0+1+2+3 四角'] * 100:.1f}%。换成对角两角是 "
+                f"{crisp['diagonal_mm']:.2f}mm（比同侧小 "
+                f"{crisp['same_side_vs_diagonal']:.1f} 倍），但比三角仍差 "
+                f"{crisp['diagonal_vs_triangle']:.1f} 倍、比四角差 {crisp['diagonal_vs_four']:.1f} 倍。"
+                "所以结论不是'两角不能标定'（几何上早就够），而是'别挑同侧的那一对'："
+                "同侧的代价全在离开角标行的方向上——键床上排还能用，越往下越不能信。"),
         },
         "traps": [
             "8 点拟合 8 自由度时自报残差恒为 0（无噪声时 1e-13），这个数不能用来判级",
             "calibration_from_marker_corners 的 reproj_err_px 实际是毫米域残差，不是像素",
             "2 个角标就已经超定；判级要看远离角标所在行的琴键，而不是拟合残差",
+            ("只用两颗角标时**没有任何外部验证手段**：留一验证要剩下一颗角标重新拟合，"
+             "等于又一次恰好定解（实测给出几百到几千毫米的无意义数字），所以 "
+             "leave_one_out_error 在不足 3 颗时返回 NaN。好与坏只能靠事先的几何判断"),
+            "真实镜头的畸变无法被单应性表示，会进一步惩罚把样本集中在一条长条上的子集；本实验未建模",
         ],
         "frames_all_in_frame": all(f["all_corners_in_frame"] for f in frames.values()),
     }
@@ -369,40 +419,45 @@ def build_conclusion(rows: list[dict], frames: dict) -> dict:
 
 def print_tables(result: dict) -> None:
     rows = result["rows"]
-    print("\n=== 1. 无噪声角点：键床误差对所有子集都是 0（几何陷阱） ===")
-    print(f"{'俯角':>5}{'子集':<14}{'角点数':>6}{'自报reproj':>13}"
-          f"{'键床mean/mm':>13}{'max/mm':>10}")
-    for row in rows:
-        if row["noise_px"] != 0.0:
-            continue
-        print(f"{row['pitch_deg']:>5}{row['subset']:<14}{row['n_points']:>6}"
-              f"{row['reproj_self_mm']:>13.2e}{row['mm_mean']:>13.2e}{row['mm_max']:>10.2e}")
+    print("\n=== 1. 无噪声角点（几何陷阱）：所有 7 种子集在琴键区的误差都是 0 ===")
+    print(f"{'俯角':>4}  {'子集数':<8}{'自报reproj(max)':>17}{'键床mean(max)':>16}"
+          f"{'键床max(max)':>15}   说明")
+    for pitch in PITCHES:
+        group = [r for r in rows if r["pitch_deg"] == pitch and r["noise_px"] == 0.0]
+        print(f"{pitch:>4}  {_pad(str(len(group)), 8)}"
+              f"{max(r['reproj_self_mm'] for r in group):>17.1e}"
+              f"{max(r['mm_mean'] for r in group):>16.1e}"
+              f"{max(r['mm_max'] for r in group):>15.1e}"
+              f"   2角/3角/4角完全相同")
+    print("  → 2 个角标 = 8 个角点 = 16 个方程 > 8 个自由度：几何上早就够了，"
+          "差距全部来自噪声放大")
 
-    print(f"\n=== 2. 角点噪声 {HEADLINE_NOISE}px × {TRIALS} 次：俯角 × 子集 ===")
-    print(f"{'俯角':>5}{'子集':<14}{'mean/mm':>9}{'p95/mm':>9}{'max/mm':>9}"
-          f"{'近半/mm':>9}{'远半/mm':>9}{'回投px':>8}{'错键率':>8}{'自报mm':>8}")
+    print(f"\n=== 2. 角点噪声 {HEADLINE_NOISE}px × {TRIALS} 次蒙特卡洛：俯角 × 子集 ===")
+    print(f"{'俯角':>4}  {_pad('子集', 14)}{'mean/mm':>9}{'p95/mm':>9}{'max/mm':>9}"
+          f"{'上排/mm':>9}{'下排/mm':>9}{'回投px':>8}{'错键率':>8}{'自报/mm':>9}")
     for pitch in PITCHES:
         for name, ids, _ in SUBSETS:
             row = next(r for r in rows if r["pitch_deg"] == pitch
                        and r["subset"] == name and r["noise_px"] == HEADLINE_NOISE)
-            print(f"{pitch:>5}{name:<14}{row['mm_mean']:>9.2f}{row['mm_p95']:>9.2f}"
-                  f"{row['mm_max']:>9.2f}{row['near_half_mm']:>9.2f}"
-                  f"{row['far_half_mm']:>9.2f}{row['backproj_px']:>8.2f}"
-                  f"{row['wrong_key_rate'] * 100:>7.1f}%{row['reproj_self_mm']:>8.2f}")
+            print(f"{pitch:>4}  {_pad(name, 14)}{row['mm_mean']:>9.2f}{row['mm_p95']:>9.2f}"
+                  f"{row['mm_max']:>9.2f}{row['top_edge_mm']:>9.2f}"
+                  f"{row['bottom_edge_mm']:>9.2f}{row['backproj_px']:>8.2f}"
+                  f"{row['wrong_key_rate'] * 100:>7.1f}%{row['reproj_self_mm']:>9.2f}")
         print()
 
-    print("=== 3. 角点噪声敏感度（45° 俯角，均值 mm）===")
+    print("=== 3. 角点噪声敏感度（45° 俯角，键床误差均值 mm）===")
     header = "".join(f"{f'{s}px':>9}" for s in NOISE_LEVELS)
-    print(f"{'子集':<14}{header}")
+    print(f"     {_pad('子集', 16)}{header}")
     for name, ids, _ in SUBSETS:
         cells = "".join(
-            f"{next(r['mm_mean'] for r in rows if r['subset'] == name and r['pitch_deg'] == 45 and r['noise_px'] == s):>9.2f}"
+            f"{next(r['mm_mean'] for r in rows if r['subset'] == name and r['pitch_deg'] == 45 and r['noise_px'] == s):>9.3f}"
             for s in NOISE_LEVELS)
-        print(f"{name:<14}{cells}")
+        print(f"     {_pad(name, 16)}{cells}")
+    print("  → 误差与角点噪声成正比：把 1px 换成分帧中值融合后的 0.2px，绝对值同比缩小")
 
-    print("\n=== 4. 估计器对照：partial.py 的 keybed_error_mm 能不能跟住真值 ===")
-    print(f"{'俯角':>5}{'子集':<14}{'估计mm':>9}{'真值mm':>9}{'估计/真值':>10}"
-          f"{'loo/mm':>9}{'loo/真值':>9}{'判级':>8}")
+    print("\n=== 4. 估计器对照：partial.py 的 keybed_error_mm 能否跟住真值 ===")
+    print(f"{'俯角':>4}  {_pad('子集', 14)}{'估计mm':>9}{'真值mm':>9}{'估计/真值':>10}"
+          f"{'loo/mm':>9}{'loo/真值':>9}{'判级':>9}")
     for pitch in PITCHES:
         for name, ids, _ in SUBSETS:
             group = [v for v in result["validation"]
@@ -411,21 +466,21 @@ def print_tables(result: dict) -> None:
             true = float(np.mean([v["true_mm"] for v in group]))
             loo = [v["loo_mm"] for v in group if v["loo_mm"] is not None]
             loo_mean = float(np.mean(loo)) if loo else float("nan")
-            print(f"{pitch:>5}{name:<14}{est:>9.2f}{true:>9.2f}{est / true:>10.2f}"
-                  f"{loo_mean:>9.2f}{loo_mean / true:>9.1f}{group[0]['quality']:>8}")
+            print(f"{pitch:>4}  {_pad(name, 14)}{est:>9.2f}{true:>9.2f}{est / true:>10.2f}"
+                  f"{loo_mean:>9.2f}{loo_mean / true:>9.1f}{group[0]['quality']:>9}")
         print()
 
     concl = result["conclusion"]
     print("=== 结论 ===")
     print(f"判据：{concl['criterion']}")
     for name, info in concl["usable_by_subset"].items():
-        print(f"  {name:<14} 可用俯角 {info['usable_pitches']}  "
-              f"（均值过线 {info['mean_lt_3mm_pitches']}，p95 过线 {info['p95_lt_5mm_pitches']}）")
+        print(f"  {_pad(name, 14)} 可用俯角 {str(info['usable_pitches']):<24} "
+              f"（均值<3mm: {info['mean_lt_3mm_pitches']}  p95<5mm: {info['p95_lt_5mm_pitches']}）")
     print()
     for pitch, r in concl["ratios_by_pitch"].items():
-        print(f"  {pitch:>3}°: 同侧 {r['same_side_mm']:>5.2f}mm | 对角 {r['diagonal_mm']:>5.2f}mm"
+        print(f"  {pitch:>3}°  同侧 {r['same_side_mm']:>6.2f}mm | 对角 {r['diagonal_mm']:>5.2f}mm"
               f" | 三角 {r['triangle_mm']:>5.2f}mm | 四角 {r['four_mm']:>5.2f}mm"
-              f"  同侧/对角 {r['same_side_vs_diagonal']:>4.1f}x"
+              f"   同侧/对角 {r['same_side_vs_diagonal']:>4.1f}x"
               f"  同侧/四角 {r['same_side_vs_four']:>5.1f}x")
     print()
     print(f"  {concl['answer_same_side_pairs']['verdict']}")

@@ -250,6 +250,44 @@ class CameraPlay:
             print(f"[camera] 线程退出：{exc}", flush=True)
             self.snapshot = CameraSnapshot(f"无法启动或继续演奏：{exc}", failed=True)
 
+    def _partial_calibration(self, samples, paper, layout, image_size, marker_error):
+        """缺角标时的兜底标定：把多帧里出现过的角标合起来解一次。
+
+        返回 (calibration | None, 可读消息)。质量判级来自 `partial.calibrate_partial`
+        的外部估计（留一 + 误差传播），**不是**标定自己算的残差——两角标子集上
+        自报残差恒为 0，那个数字没有意义。
+        """
+        from src.core.vision.aruco import merge_marker_corners
+        from src.core.vision.partial import calibrate_partial
+
+        ids = tuple(sorted({marker_id for sample in samples for marker_id in sample}))
+        merged = merge_marker_corners(samples, ids)
+        try:
+            result = calibrate_partial(merged, paper, layout)
+        except Exception as exc:  # noqa: BLE001 - 失败原因要可读
+            reason = marker_error or str(exc)
+            return None, f"标定失败：{reason}；请让尽量多的角标入镜、压平纸后重试"
+        if result.quality == "unusable":
+            detail = getattr(result, "detail", "") or "角标太少或分布太差"
+            return None, f"标定失败：{detail}；请让四个角标全部入镜后重试"
+        candidate = result.calibration
+        candidate.layout = layout
+        candidate.meta.setdefault("image_size", [int(image_size[0]), int(image_size[1])])
+        candidate.meta["paper"] = paper
+        candidate.meta["mirrored"] = False
+        candidate.meta["partial"] = {
+            "used_ids": list(result.used_ids),
+            "missing_ids": list(result.missing_ids),
+            "quality": result.quality,
+        }
+        missing = "、".join(str(i) for i in result.missing_ids) or "无"
+        hint = ("（同侧两角，键床下排误差偏大；建议只弹上排或再让第三个角标入镜）"
+                if result.quality == "risky" else "")
+        message = (f"已用 {len(result.used_ids)} 个角标标定（缺 {missing}；"
+                   f"估计键位误差 {result.keybed_error_mm:.1f}mm）{hint}；"
+                   "移动纸或相机后请重标")
+        return candidate, message
+
     def _frames(self, source, tracker, clock, sink):
         paper = self.config["keyboard_paper"]
         layout = load_layout(paper)
@@ -280,6 +318,7 @@ class CameraPlay:
         # 多帧标定：点“标定琴键”后连续采集若干帧再取中值，
         # 单帧标定只要角点抖 1~2px，整张纸的键位映射就会偏。
         calib_samples = None
+        partial_samples = []  # 只有 2~3 个角标的帧，留给部分角标标定
         marker_error = None  # 最近一次角标检测失败的可读原因
         calib_started = 0.0
         last_frame = monotonic()
@@ -324,6 +363,7 @@ class CameraPlay:
                     smoother.reset()
                     sink.stop_all()
                     calib_samples = []
+                    partial_samples = []
                     marker_error = None
                     calib_started = monotonic()
                     message = "正在多帧采集角标，请保持纸和手不动…"
@@ -342,42 +382,53 @@ class CameraPlay:
                     found = {}
                     marker_error = str(exc)
                 needed = tuple(int(k) for k in paper["marker_centers_mm"])
-                if all(k in found for k in needed):
-                    calib_samples.append(found)
+                known = {int(k): corners for k, corners in found.items() if int(k) in needed}
+                if all(k in known for k in needed):
+                    calib_samples.append(known)
+                elif len(known) >= 2:
+                    # 只看到 2~3 个角标：不再直接判失败，留作“部分角标标定”的样本。
+                    # 实验（tools/night/partial_calib_study.py）表明缺角标的代价是
+                    # 噪声放大而不是无解：三角标约 1.1mm，同侧两角约 4.8mm。
+                    partial_samples.append(known)
                 frames_needed = int(vision_cfg.get("calibrate_frames", 10))
                 timeout_s = float(vision_cfg.get("calibrate_timeout_s", 2.0))
                 if len(calib_samples) >= frames_needed or monotonic() - calib_started >= timeout_s:
                     samples = calib_samples
                     calib_samples = None
-                    if len(samples) < 3:
-                        reason = marker_error or "角标没看清"
-                        message = f"标定失败：{reason}；请让四个角标全部入镜、压平纸后重试"
-                        print(f"[标定] {message}", flush=True)
-                    else:
+                    partial = partial_samples
+                    partial_samples = []
+                    candidate = None
+                    if len(samples) >= 3:
                         try:
                             candidate = calibrate_paper_samples(
                                 samples, paper, layout, (width, height))
                             if not isfinite(candidate.reproj_err_px) or not candidate.is_healthy:
                                 raise ValueError(
-                                    f"角标定位误差过大（重投影 {candidate.reproj_err_px:.2f}px，需 <3px）"
+                                    f"角标定位残差过大（重投影 {candidate.reproj_err_px:.2f}mm，"
+                                    "需 <3mm）"
                                 )
-                            calibration = candidate
-                            focus.reset()
                             message = (
                                 f"已标定（{len(samples)} 帧平均，重投影 "
-                                f"{candidate.reproj_err_px:.2f}px），可以敲击琴键纸；"
+                                f"{candidate.reproj_err_px:.2f}mm），可以敲击琴键纸；"
                                 "移动纸或相机后请重标"
                             )
-                            print(f"[标定] {message}", flush=True)
                         except Exception as exc:  # noqa: BLE001 - 失败原因要可读地回显
+                            candidate = None
                             message = f"标定失败：{exc}；请压平纸、避免反光后重试"
-                            print(f"[标定] {message}", flush=True)
-
+                    if candidate is None and partial:
+                        candidate, message = self._partial_calibration(
+                            partial, paper, layout, (width, height), marker_error)
+                    if candidate is not None:
+                        calibration = candidate
+                        focus.reset()
+                    print(f"[标定] {message}", flush=True)
             elapsed, stats = 0.0, None
             hand_frame = None
             hover = None
             focus_tip = None
             triggered_finger = None
+            depth_mm = None
+            depth_channel = ""
             if calibration is not None:
                 if session is None:
                     session = PianoSession(self.config, sink, NoteTrack(), calibration)
@@ -409,6 +460,14 @@ class CameraPlay:
                     hover = picked[2]
                     focus_tip = picked[3]
                 elapsed = max(0.0, ts - session.epoch)
+                # 状态条用的“当前压得最深的那根指尖”的深度与口径：
+                # world 表示来自手部 3D 世界坐标（与机位角度无关），image 表示退回旧口径。
+                if session is not None:
+                    depth_channel = session.last_depth_channel
+                    values = [value for value in session.last_depths.values()
+                              if value is not None]
+                    if values:
+                        depth_mm = max(values)
                 if chart is not None:
                     if not finished:
                         if session.judge.expire(elapsed - RELEASE_GRACE):
@@ -442,7 +501,8 @@ class CameraPlay:
                 preview = _preview_notice(cv2, preview, message)
             self.snapshot = CameraSnapshot(message, preview, calibration is not None,
                                            tap, chart, elapsed, stats, feedback, finished, fps,
-                                           unmatched=unmatched, hover=hover)
+                                           unmatched=unmatched, hover=hover,
+                                           depth_mm=depth_mm, depth_channel=depth_channel)
             # 每秒一条链路健康日志：帧率、识别到的手/悬停键、时钟、已发声数。
             if self.debug and last_frame - last_log >= 1.0:
                 last_log = last_frame
