@@ -665,6 +665,10 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
     sound = PianoSound(renderer.names)
     view = GameView(renderer, sound, initial_page)
     view.debug_taps = bool(config.get("debug_taps", False))
+    # 视图模式可在 config 里一行回退：ui.view_mode = "split" 即恢复改动前的分屏样子。
+    view.view_mode = str((config.get("ui") or {}).get("view_mode", "merged"))
+    if view.view_mode not in ("merged", "split"):
+        view.view_mode = "merged"
     view.fullscreen = fullscreen
     root.attributes("-fullscreen", fullscreen)
     viewport = Viewport.fit(1, 1)

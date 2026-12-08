@@ -166,5 +166,8 @@
     "voice_cap": 64,
     "master_gain": 0.8,
     "release_ms": 15
+  },
+  "ui": {
+    "view_mode": "merged"
   }
 }
