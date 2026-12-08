@@ -415,6 +415,27 @@ class GameView:
         return (*MODE_BUTTONS, *[sidebar_song_bounds(i) for i in range(len(self.songs))],
                 VIEW_BUTTON)
 
+    def click_sidebar(self, point) -> str | None:
+        """处理侧边栏点击；返回动作名（方便测试），没点中返回 None。
+
+        只改界面状态（模式/曲目/视图），**不碰摄像头**——切换曲目或模式时
+        摄像头线程必须继续跑，这正是群里"回首页就关、重开又慢"的根因。
+        """
+        if self.page not in PLAY_PAGES or point is None:
+            return None
+        for bounds, (mode, _label) in zip(MODE_BUTTONS, MODE_LABELS):
+            if contains(bounds, point):
+                self.switch_mode(mode)
+                return f"mode:{mode}"
+        for index in range(len(self.songs)):
+            if contains(sidebar_song_bounds(index), point):
+                self.choose_song(index)
+                return f"song:{index}"
+        if contains(VIEW_BUTTON, point):
+            self.view_mode = "split" if self.view_mode == "merged" else "merged"
+            return f"view:{self.view_mode}"
+        return None
+
     def draw_sidebar(self, stage):
         """播放页右侧常驻侧边栏：模式、曲目、视图切换。"""
         if self.page not in PLAY_PAGES:
@@ -822,17 +843,9 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
                     break
             return
         if view.page in PLAY_PAGES:
-            # 侧边栏优先：它和其余按钮不重叠，先判它可以让逻辑更直白。
-            for bounds, (mode, _label) in zip(MODE_BUTTONS, MODE_LABELS):
-                if contains(bounds, view.pointer):
-                    view.switch_mode(mode)
-                    return
-            for index in range(len(view.songs)):
-                if contains(sidebar_song_bounds(index), view.pointer):
-                    view.choose_song(index)
-                    return
-            if contains(VIEW_BUTTON, view.pointer):
-                view.view_mode = "split" if view.view_mode == "merged" else "merged"
+            # 侧边栏优先：它和其余按钮不重叠。逻辑在 GameView.click_sidebar 里，
+            # 这样离屏测试能直接验证"点了侧边栏会发生什么"。
+            if view.click_sidebar(view.pointer) is not None:
                 return
         if view.page != "home":
             if contains(HOME_BUTTON, view.pointer):

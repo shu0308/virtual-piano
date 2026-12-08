@@ -158,6 +158,31 @@ class MergedViewTest(unittest.TestCase):
         self.assertIs(self.view.camera, camera, msg="切歌/切模式不应重建摄像头对象")
         self.assertFalse(self.view.camera.stop_event.is_set())
 
+    def test_sidebar_click_switches_mode_song_and_view(self) -> None:
+        """点侧边栏要真的生效，而且不能重建摄像头对象。"""
+        from src.app.game_window import MODE_BUTTONS, VIEW_BUTTON
+
+        camera = self.view.camera
+        center = lambda bounds: ((bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2)
+
+        action = self.view.click_sidebar(center(MODE_BUTTONS[0]))
+        self.assertEqual(action, "mode:teaching")
+        self.assertEqual(self.view.page, "teaching")
+        self.assertIs(self.view.camera, camera)
+
+        action = self.view.click_sidebar(center(sidebar_song_bounds(3)))
+        self.assertEqual(action, "song:3")
+        self.assertEqual(self.view.practice.song.title, self.view.songs[3].title)
+        self.assertIs(self.view.camera, camera)
+
+        before = self.view.view_mode
+        action = self.view.click_sidebar(center(VIEW_BUTTON))
+        self.assertEqual(action, f"view:{'split' if before == 'merged' else 'merged'}")
+        self.assertNotEqual(self.view.view_mode, before)
+
+        # 空白处不产生动作
+        self.assertIsNone(self.view.click_sidebar((1, 1)))
+
     def test_depth_ab_toggle_queues_command(self) -> None:
         # F2 现场 A/B：切口径不能重启摄像头，只往命令队列塞一条
         from queue import SimpleQueue
