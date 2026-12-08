@@ -18,6 +18,9 @@ runs/
 
 # MediaPipe 模型（用 scripts/fetch_models.py 下载）
 models/*.task
+models/*.h5
+models/contact_samples/
+models/contact_samples_*/
 
 # 采样库（用 scripts/fetch_samples.py 生成）
 assets/samples/*.wav

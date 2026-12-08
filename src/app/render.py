@@ -160,7 +160,8 @@ class PianoRenderer:
     def frame(self, played: int, total: int, active_key: int | None,
               hovered_key: int | None = None, tap_level: float = 1.0,
               mode: str = "自由练习", shortcuts: tuple[str, ...] = (),
-              target_key: int | None = None) -> np.ndarray:
+              target_key: int | None = None, *,
+              active_levels: dict[int, float] | None = None) -> np.ndarray:
         canvas = self.background.copy()
         put_text(canvas, mode, self.left, 74, 1.32, WHITE, serif=True)
         note = self.names[active_key] if active_key is not None else ""
@@ -169,7 +170,8 @@ class PianoRenderer:
         put_text(canvas, progress, self.right - width, 96, 0.7, TAP, 2)
 
         for key in (*self.layout.white_keys, *self.layout.black_keys):
-            press = tap_level if key.key_id == active_key else 0.0
+            press = (active_levels.get(key.key_id, 0.0) if active_levels is not None
+                     else tap_level if key.key_id == active_key else 0.0)
             shortcut = shortcuts[key.key_id] if shortcuts else ""
             self.draw_key(canvas, key, press, key.key_id == hovered_key, shortcut,
                           key.key_id == target_key)

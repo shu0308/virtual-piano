@@ -24,17 +24,19 @@ from src.app.sound import PianoSound
 from src.app.teaching import TeachingRound, teaching_frame
 from src.core.types import TapEvent
 
-STAGE_WIDTH, STAGE_HEIGHT = 1120, 820
-PANEL_X = (STAGE_WIDTH - WIDTH) // 2
+STAGE_WIDTH, STAGE_HEIGHT = 1280, 820
+PANEL_X = 170
+CAMERA_PREVIEW_X, CAMERA_PREVIEW_Y = 966, 263
+CAMERA_PREVIEW_WIDTH, CAMERA_PREVIEW_HEIGHT = 290, 330
 TEACH_BUTTON = (72, 294, 464, 376)
 PLAY_BUTTON = (72, 388, 464, 470)
 FREE_BUTTON = (72, 482, 464, 564)
-CAMERA_BUTTON = (965, 94, 1093, 141)
-CALIBRATE_BUTTON = (965, 149, 1093, 196)
-DEVICE_BUTTON = (965, 204, 1093, 251)
+CAMERA_BUTTON = (1047, 94, 1175, 141)
+CALIBRATE_BUTTON = (1047, 149, 1175, 196)
+DEVICE_BUTTON = (1047, 204, 1175, 251)
 PLAY_PAGES = ("free", "practice", "teaching")
 HOME_BUTTON = (20, 35, 148, 82)
-ROUND_BUTTON = (965, 35, 1093, 82)
+ROUND_BUTTON = (1047, 35, 1175, 82)
 SKIP_BUTTON = (20, 94, 148, 141)
 SONG_BUTTONS = tuple((72 + (i % 2) * 500, 260 + (i // 2) * 112,
                       548 + (i % 2) * 500, 357 + (i // 2) * 112) for i in range(len(SONGS)))
@@ -148,9 +150,10 @@ class GameView:
         self.score_at: float | None = None
         self.fullscreen = False
         self.camera = None
+        self.page_entered_at = 0.0
         self.camera_index = 0
         self.camera_error = ''
-        self.flash_at = 0.0
+        self.key_flashes: dict[int, float] = {}
         self.background = np.full((STAGE_HEIGHT, STAGE_WIDTH, 3), APP_BACKGROUND, dtype=np.uint8)
 
     def button_scale(self, bounds):
@@ -199,10 +202,14 @@ class GameView:
         return frame
 
     def enter(self, page):
+        self.page_entered_at = perf_counter()
+        if self.camera is not None and not self.camera.stop_event.is_set():
+            self.camera.commands.put(("input", page in PLAY_PAGES))
         self.page = page
         self.focus_index = None
         self.button_motion = None
         self.last_tap = None
+        self.key_flashes.clear()
         self.score_at = None
         self.practice = None
 
@@ -217,6 +224,7 @@ class GameView:
 
     def restart_practice(self):
         self.last_tap = None
+        self.key_flashes.clear()
         self.score_at = None
         self.practice.restart()
 
@@ -250,21 +258,34 @@ class GameView:
 
     def draw_camera(self, stage):
         snapshot = self.camera.snapshot if self.camera else None
+        status_y = 441
         self.draw_button(stage, CAMERA_BUTTON, "关闭纸键" if self.camera else "开启纸键",
                          primary=self.camera is None, accent=self.camera is None)
         if self.camera is None:
             self.draw_button(stage, DEVICE_BUTTON, f"摄像头 {self.camera_index}")
         elif snapshot.preview is not None:
-            self.draw_button(stage, CALIBRATE_BUTTON, "标定琴键")
+            self.draw_button(stage, CALIBRATE_BUTTON, "重新标定" if snapshot.calibrated else "标定琴键")
             frame = snapshot.preview
-            width = 145
-            height = max(1, round(frame.shape[0] * width / frame.shape[1]))
-            stage[263:263+height, 957:957+width] = cv2.resize(frame, (width, height))
+            frame_height, frame_width = frame.shape[:2]
+            scale = min(CAMERA_PREVIEW_WIDTH / frame_width, CAMERA_PREVIEW_HEIGHT / frame_height)
+            width = max(1, round(frame_width * scale))
+            height = max(1, round(frame_height * scale))
+            x = CAMERA_PREVIEW_X + (CAMERA_PREVIEW_WIDTH - width) // 2
+            y = CAMERA_PREVIEW_Y
+            interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+            stage[y:y + height, x:x + width] = cv2.resize(frame, (width, height), interpolation=interpolation)
+            status_y = y + height + 28
         text = snapshot.message if snapshot else self.camera_error or "A3琴键纸四角入镜"
         if self.camera and self.camera.stop_event.is_set():
             text = "正在关闭摄像头"
-        for index, line in enumerate(wrap(text, width=11)[:12]):
-            put_text(stage, line, 959, 441 + 22 * index, .44, MUTED)
+        elif snapshot and snapshot.calibrated:
+            if snapshot.held_keys:
+                text = "纸键：已敲击\n" + text
+            elif snapshot.hovered_key is not None:
+                text = "已定位琴键，未触发音符\n" + text
+        lines = [line for paragraph in text.splitlines() for line in wrap(paragraph, width=20)]
+        for index, line in enumerate(lines):
+            put_text(stage, line, CAMERA_PREVIEW_X, status_y + 22 * index, .52, MUTED)
 
     def move_song_focus(self, direction):
         if not self.songs:
@@ -306,7 +327,7 @@ class GameView:
             if score_before is not None and self.practice.score > score_before:
                 self.score_at = perf_counter()
         self.last_tap = event
-        self.flash_at = perf_counter()
+        self.key_flashes[event.key_id] = perf_counter()
         if not camera:
             if self.camera is None:
                 self.sound.play(event.key_id)
@@ -322,22 +343,31 @@ class GameView:
 
         panel_y = self.panel_y
         hover = self.key_under_pointer()
-        active, level = None, 0.0
-        if self.last_tap is not None:
-            age = now - self.flash_at
-            if 0 <= age < FLASH_SECONDS:
-                active = self.last_tap.key_id
-                level = (1 - age / FLASH_SECONDS) ** 1.4
+        self.key_flashes = {
+            key: stamp for key, stamp in self.key_flashes.items()
+            if 0 <= now - stamp < FLASH_SECONDS
+        }
+        active_levels = {
+            key: (1 - (now - stamp) / FLASH_SECONDS) ** 1.4
+            for key, stamp in self.key_flashes.items()
+        }
+        if self.camera is not None and not self.camera.stop_event.is_set():
+            active_levels.update(dict.fromkeys(self.camera.snapshot.held_keys, 1.0))
+        active = self.last_tap.key_id if self.last_tap else None
+        level = active_levels.get(active, 0.0)
+        if not level:
+            active = None
 
         if self.page == "practice":
             score_age = None if self.score_at is None else max(0, now - self.score_at)
             panel = practice_frame(self.renderer, self.practice, hover, active, level,
-                                   self.renderer.shortcuts, score_age)
+                                   self.renderer.shortcuts, score_age, active_levels=active_levels)
         elif self.page == "teaching":
-            panel = teaching_frame(self.renderer, self.practice, hover, active, level)
+            panel = teaching_frame(self.renderer, self.practice, hover, active, level,
+                                   active_levels=active_levels)
         else:
             panel = self.renderer.frame(0, 0, active, hover, level,
-                                        shortcuts=self.renderer.shortcuts)
+                                        shortcuts=self.renderer.shortcuts, active_levels=active_levels)
 
         stage = self.background.copy()
         height = panel.shape[0]
@@ -460,8 +490,6 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
         camera = view.camera
         if camera is None:
             return
-        if view.page not in PLAY_PAGES:
-            camera.stop_event.set()
         if not camera.thread.is_alive():
             view.camera_error = camera.snapshot.message if camera.snapshot.failed else ""
             view.camera = None
@@ -472,7 +500,8 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
                 event = camera.taps.get_nowait()
             except Empty:
                 break
-            if not camera.stop_event.is_set():
+            if (view.page in PLAY_PAGES and event.ts >= view.page_entered_at
+                    and not camera.stop_event.is_set()):
                 view.accept_tap(event, camera=True)
 
     def activate_at_pointer():
@@ -483,7 +512,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
             for index, bounds in enumerate(SONG_BUTTONS[:len(view.songs)]):
                 if contains(bounds, view.pointer):
                     view.choose_song(index)
-                    if messagebox.askyesno(
+                    if view.camera is None and messagebox.askyesno(
                         title="选择演奏方式",
                         message=f"《{view.practice.song.title}》\n\n是否开启摄像头，使用纸键演奏？",
                         detail="选「是」后，请让琴键纸四个角标入镜，再点击「标定琴键」。"

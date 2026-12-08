@@ -24,9 +24,15 @@ def test_camera_round_counts_hit_and_miss_and_restart(monkeypatch):
     song = Song("Test", (0, 7), (1.0, 1.0))
     player.commands.put(("calibrate", None))
     player.commands.put(("round", song))
-    monkeypatch.setattr(camera_play, "calibrate_paper", lambda _frame, _paper, geometry: Calibration(
-        np.eye(3), reproj_err_px=0.0, layout=geometry, meta={"image_size": [420, 297]}))
+    def calibrate(_frame, _paper, geometry):
+        nonlocal calibration_calls
+        calibration_calls += 1
+        return Calibration(np.eye(3), reproj_err_px=0.0, layout=geometry,
+                           meta={"image_size": [420, 297]})
+
+    monkeypatch.setattr(camera_play, "calibrate_paper", calibrate)
     snapshots = []
+    calibration_calls = 0
     blank = np.zeros((297, 420, 3), dtype=np.uint8)
 
     class Source:
@@ -34,8 +40,12 @@ def test_camera_round_counts_hit_and_miss_and_restart(monkeypatch):
             elapsed = synth.clock.now() - 1
             if elapsed >= 5.5 and not snapshots:
                 snapshots.append(player.snapshot)
+                player.commands.put(("input", False))
+            elif elapsed >= 5.6 and len(snapshots) == 1:
+                snapshots.append(player.snapshot)
+                player.commands.put(("input", True))
                 player.commands.put(("round", song))
-            elif elapsed >= 5.6:
+            elif elapsed >= 5.8:
                 player.stop_event.set()
             ts = synth.clock.now()
             synth.clock.tick(1470)
@@ -53,6 +63,8 @@ def test_camera_round_counts_hit_and_miss_and_restart(monkeypatch):
     player._frames(Source(), SimpleNamespace(detect=detect), synth)
     final = snapshots[0]
     assert final.finished
+    assert calibration_calls == 1
+    assert snapshots[1].calibrated and not snapshots[1].held_keys
     assert final.stats["perfect"] == 1
     assert final.stats["miss"] == 1
     assert player.snapshot.stats["judged"] == 0

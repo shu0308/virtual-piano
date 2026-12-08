@@ -135,6 +135,9 @@ class _Voice:
     position: int
     gain: float
     fading: bool = False
+    finger: tuple[str, str] | None = None
+    loop: bool = False
+    release_left: int | None = None
 
 
 @dataclass
@@ -177,7 +180,14 @@ class Synth:
             self.bank = SampleBank.from_config(self.config, self.samplerate)
             self.bank_source = "synthesised"
         self.clock = AudioClock(self.samplerate)
-        self.pending: deque[tuple[int, float]] = deque()
+        self.pending: deque[tuple[int | None, float, tuple[str, str] | None]] = deque()
+        self._sustain = []
+        for pitch in key_pitches(self.config):
+            period_count = 32
+            length = round(self.samplerate * period_count / midi_to_frequency(pitch))
+            phase = np.arange(length) * (2 * np.pi * period_count / length)
+            self._sustain.append((np.sin(phase) + .18 * np.sin(phase * 2)).astype(np.float32))
+        self._key_release_frames = max(1, round(self.samplerate * .045))
         self._voices: list[_Voice] = []
         self._release: _Release | None = None
         self._accompaniment: _Accompaniment | None = None
@@ -232,7 +242,16 @@ class Synth:
         if not 0 <= int(key_id) < len(self.bank.layers):
             self.rejected += 1
             return
-        self.pending.append((int(key_id), float(velocity)))
+        self.pending.append((int(key_id), float(velocity), None))
+
+    def note_on(self, key_id: int, velocity: float, finger: tuple[str, str]) -> None:
+        if 0 <= key_id < len(self.bank.layers):
+            self.pending.append((key_id, float(velocity), finger))
+        else:
+            self.rejected += 1
+
+    def note_off(self, finger: tuple[str, str]) -> None:
+        self.pending.append((None, 0.0, finger))
 
     def stop_all(self) -> None:
         """Fade the notes that exist now over ~15 ms, then drop them.
@@ -304,27 +323,51 @@ class Synth:
                 finished_release = True
                 self._release = None
 
-        while self.pending:
-            key_id, velocity = self.pending.popleft()
+        while True:
+            try:
+                key_id, velocity, finger = self.pending.popleft()
+            except IndexError:
+                break
+            if finger is not None:
+                for voice in self._voices:
+                    if voice.finger == finger and voice.release_left is None:
+                        voice.release_left = self._key_release_frames
+            if key_id is None:
+                continue
             soft, bright = self.bank.layers[key_id]
             weight = float(np.clip(velocity, 0.0, 1.0))
             gain = 0.25 + 0.75 * weight ** 1.5
             # Two voices per note: the velocity crossfade costs no allocation.
-            self._voices.append(_Voice(soft, 0, gain * (1.0 - weight)))
-            self._voices.append(_Voice(bright, 0, gain * weight))
+            self._voices.append(_Voice(soft, 0, gain * (1.0 - weight), finger=finger))
+            self._voices.append(_Voice(bright, 0, gain * weight, finger=finger))
+            if finger is not None:
+                self._voices.append(_Voice(self._sustain[key_id], 0, gain * .12, finger=finger, loop=True))
         if len(self._voices) > self.voice_cap:
             del self._voices[: len(self._voices) - self.voice_cap]
 
         tmp = self._tmp[:frames]
         for voice in self._voices:
-            available = min(frames, len(voice.buffer) - voice.position)
-            if available > 0:
+            offset = 0
+            while offset < frames:
+                if voice.loop and voice.position == len(voice.buffer):
+                    voice.position = 0
+                available = min(frames - offset, len(voice.buffer) - voice.position)
+                if voice.release_left is not None:
+                    available = min(available, voice.release_left)
+                if available <= 0:
+                    break
                 segment = voice.buffer[voice.position: voice.position + available]
-                np.multiply(segment, voice.gain, out=tmp[:available])
+                work = tmp[:available]
+                np.multiply(segment, voice.gain, out=work)
+                if voice.release_left is not None:
+                    fade = (voice.release_left - self._arange[:available]) / self._key_release_frames
+                    np.multiply(work, fade, out=work)
+                    voice.release_left -= available
                 if ramp is not None and voice.fading:
-                    np.multiply(tmp[:available], ramp[:available], out=tmp[:available])
-                np.add(out[:available], tmp[:available], out=out[:available])
+                    np.multiply(work, ramp[offset:offset + available], out=work)
+                np.add(out[offset:offset + available], work, out=out[offset:offset + available])
                 voice.position += available
+                offset += available
 
         # Reverse-order deletion keeps the list object identical. Only voices
         # that were fading when the release finished are removed; anything
@@ -332,7 +375,7 @@ class Synth:
         index = len(self._voices) - 1
         while index >= 0:
             voice = self._voices[index]
-            done = voice.position >= len(voice.buffer)
+            done = voice.release_left == 0 or (not voice.loop and voice.position >= len(voice.buffer))
             if done or (finished_release and voice.fading):
                 del self._voices[index]
             index -= 1

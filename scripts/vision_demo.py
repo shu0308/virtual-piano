@@ -70,15 +70,27 @@ def load_layout(paper: dict) -> KeyLayout:
 
 
 def calibrate_paper(frame, paper, layout):
+    import cv2
+
     centers = {int(key): value for key, value in paper["marker_centers_mm"].items()}
+    markers = detect_markers(frame, dictionary=paper["marker_dictionary"])
+    # The nearer row appears larger in perspective, regardless of paper orientation.
+    rows = {}
+    for marker_id, (_, y) in centers.items():
+        rows.setdefault(y, []).append(marker_id)
+    candidates = [tuple(row) for row in rows.values()
+                  if len(row) == 2 and all(marker_id in markers for marker_id in row)]
+    near_pair = max(candidates, default=(), key=lambda row: sum(
+        cv2.contourArea(markers[marker_id].astype(np.float32)) for marker_id in row))
     return calibration_from_marker_corners(
-        detect_markers(frame, dictionary=paper["marker_dictionary"]),
+        markers,
         paper_size_mm=paper["page_mm"],
         marker_size_mm=paper["marker_size_mm"],
         marker_ids=tuple(centers),
         marker_centers_mm=centers,
         layout=layout,
-        extra_meta={"image_size": list(frame.shape[1::-1]), "mirrored": False, "paper": paper},
+        extra_meta={"image_size": list(frame.shape[1::-1]), "mirrored": False,
+                    "paper": paper, "near_marker_ids": near_pair},
     )
 
 
@@ -96,12 +108,15 @@ def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats):
                         0.45, color, 1, cv2.LINE_AA)
 
     if hand_frame and hand_frame.hands:
+        red = (20, 35, 255)
+        line_width = max(2, round(w / 200))
         for hand in hand_frame.hands:
             pts = np.column_stack([hand.landmarks[:, 0] * w, hand.landmarks[:, 1] * h]).astype(int)
             for a, b in HAND_EDGES:
-                cv2.line(frame, tuple(pts[a]), tuple(pts[b]), (0, 160, 255), 1, cv2.LINE_AA)
+                cv2.line(frame, tuple(pts[a]), tuple(pts[b]), (12, 12, 12), line_width + 2, cv2.LINE_AA)
+                cv2.line(frame, tuple(pts[a]), tuple(pts[b]), red, line_width, cv2.LINE_AA)
             for x, y in pts:
-                cv2.circle(frame, (int(x), int(y)), 2, (0, 255, 120), -1, cv2.LINE_AA)
+                cv2.circle(frame, (int(x), int(y)), line_width, red, -1, cv2.LINE_AA)
             tip = pts[8]
             cv2.circle(frame, tuple(tip), 7, (0, 255, 255), 2, cv2.LINE_AA)
             cv2.putText(frame, hand.handedness, (int(tip[0]) + 8, int(tip[1]) - 8),

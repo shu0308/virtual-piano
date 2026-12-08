@@ -51,6 +51,7 @@ class _Press:  # 一次进行中的按压过程
     velocity_peak: float  # 按压过程中的最大下压速度
     frames: int  # 处于按下状态的帧数
     keys: list[int] = field(default_factory=list)  # 每一帧的键号样本，用于稳定性统计
+    contacted: bool = False
     vis_sum: float = 0.0  # 可见度累加，用于计算平均可见度
 
 
@@ -76,10 +77,11 @@ class _Tracker:  # 指尖跟踪状态
 class TapDetector:  # 敲击检测器：逐帧输入，事件输出
     """把连续手部帧转换成敲击事件序列。"""
 
-    def __init__(self, config: DetectorConfig = DETECTOR_CONFIG, layout: KeyboardLayout = DEFAULT_LAYOUT, *, calibrated: bool = False) -> None:  # 构造时注入参数
+    def __init__(self, config: DetectorConfig = DETECTOR_CONFIG, layout: KeyboardLayout = DEFAULT_LAYOUT, *, calibrated: bool = False, trigger_on_press: bool = False) -> None:  # 构造时注入参数
         self._config = config  # 保存检测参数
         self._layout = layout
-        self._calibrated = calibrated  # 保存键盘布局
+        self._calibrated = calibrated
+        self._trigger_on_press = trigger_on_press
         self._trackers: dict[tuple[str, str], _Tracker] = {}  # 每个 (手, 手指) 一个跟踪器
         self._last_tap_time: dict[int, float] = {}  # 每个琴键最近一次敲击的按下时刻，用于去抖
 
@@ -103,6 +105,9 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
                     events.append(event)  # 收集事件
         events.sort(key=lambda item: item.t_down)  # 按按下时刻排序，方便下游按时间处理
         return events  # 返回本帧事件
+
+    def held_fingers(self) -> set[tuple[str, str]]:
+        return {finger for finger, tracker in self._trackers.items() if tracker.press is not None and tracker.press.contacted}
 
     def process_many(self, frames: list[HandFrame]) -> list[TapEvent]:  # 批量处理多帧的便捷接口
         """批量处理帧序列，返回按时间排序的全部敲击事件。"""
@@ -150,6 +155,8 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
     def _expire_missing(self, now: float) -> None:  # 处理画面中消失的手
         """按压过程中如果手消失太久，就放弃这次按压。"""
         limit = self._config.max_missing_frames * self._config.frame_dt_hint  # 允许消失的最长时间
+        if self._trigger_on_press:
+            limit = max(limit, .18)
         for tracker in self._trackers.values():  # 遍历所有跟踪器
             if tracker.state is not _State.PRESSING:  # 只关心按压中的跟踪器
                 continue  # 空闲状态无需处理
@@ -165,6 +172,11 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
     def _update_tracker(self, tracker: _Tracker, now: float, tip: Landmark) -> TapEvent | None:  # 单指尖单帧更新
         """更新一个指尖的状态机，必要时返回敲击事件。"""
         cfg = self._config  # 缩短参数访问路径
+        if (self._trigger_on_press and tracker.last_seen is not None
+                and now - tracker.last_seen > 0.18):
+            tracker.rest_y = tracker.last_y = tracker.last_t = None
+            tracker.prev_depth = tracker.prev_t = None
+            tracker.smooth_v = 0.0
         tracker.last_seen = now  # 记录本帧“看到了”这个指尖
         valid = self._is_valid(tip)  # 判断指尖样本是否可信
         if valid and tracker.last_t is not None and now <= tracker.last_t:  # 时间没有前进（重复帧/乱序）
@@ -173,6 +185,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             tracker.rest_y = tip.y  # 用当前高度作为静止基线
         depth = tip.y - tracker.rest_y  # 当前深度：正值表示比静止位置更靠下（按下方向）
         velocity = self._velocity(tracker, now, tip.y, valid)  # 计算平滑后的纵向速度
+        was_pressed = tracker.press is not None
         if tracker.state is _State.IDLE:  # 空闲状态：寻找“按下开始”
             event = self._handle_idle(tracker, now, tip, depth, velocity, valid)  # 空闲态处理
         else:  # 按压中：寻找“回弹结束”或“判定为滑音”
@@ -182,6 +195,10 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             tracker.prev_depth = None  # 断开“连续两次观测”的证据链
             tracker.smooth_v = 0.0  # 速度清零，避免跨不可见帧累积
             return event  # 直接返回（可能为空）
+        if self._calibrated and (event is not None and not self._trigger_on_press
+                                 or was_pressed and tracker.press is None and self._trigger_on_press):
+            tracker.rest_y = tip.y
+            depth = 0.0
         tracker.prev_t = now  # 记录本帧时刻，供下次亚帧插值
         tracker.prev_depth = depth  # 记录本帧深度，供下次亚帧插值
         tracker.last_t = now  # 记录有效样本时刻
@@ -203,8 +220,15 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             return None  # 暂不接受新按压
         if tracker.prev_depth is None:  # 没有相邻的上一帧观测
             return None  # 无法证明这是“从键面上方压下来”的新动作
-        if tracker.prev_depth >= cfg.press_depth_enter:  # 上一帧已经处于按下深度
-            return None  # 说明手指一直按着，本次不是新的下压
+        if self._trigger_on_press:
+            # A residual smoothed velocity must not turn a hovering frame into a tap.
+            delta = tip.y - tracker.last_y
+            dt = now - tracker.last_t
+            if delta < max(cfg.press_depth_exit * 0.5, cfg.min_down_velocity * dt):
+                return None
+        if tracker.prev_depth >= cfg.press_depth_enter and (
+                not self._trigger_on_press or depth <= tracker.prev_depth):
+            return None
         if depth < cfg.press_depth_enter:  # 还没达到按下阈值
             return None  # 继续等待
         if velocity < cfg.min_down_velocity:  # 下压速度不够，可能只是缓慢下沉
@@ -227,7 +251,11 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             vis_sum=tip.visibility,  # 可见度累加
         )
         tracker.missing = 0  # 重置丢失计数
-        return None  # 按下瞬间不产生事件，等回弹后再输出
+        if self._trigger_on_press:
+            tracker.press.contacted = True
+            return TapEvent(key, t_start, t_start, tracker.hand, tracker.finger,
+                            depth, velocity, tip.visibility)
+        return None
 
     def _handle_pressing(self, tracker: _Tracker, now: float, tip: Landmark, depth: float, velocity: float, valid: bool) -> TapEvent | None:  # 按压态逻辑
         """按压态：累积证据，判断滑音/超时，或在回弹时输出事件。"""
@@ -236,7 +264,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         if press is None:  # 防御：状态不一致
             tracker.state = _State.IDLE  # 回到空闲
             return None  # 本帧不产生事件
-        if now - press.t_start > cfg.max_press_duration:  # 按压时间过长（与样本是否有效无关）
+        if not self._trigger_on_press and now - press.t_start > cfg.max_press_duration:  # 按压时间过长（与样本是否有效无关）
             self._abort(tracker, now)  # 判定为长按，丢弃
             return None  # 不产生事件
         if not valid:  # 无效样本
@@ -255,14 +283,19 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             press.depth_peak = max(press.depth_peak, depth)  # 更新最大深度
             press.velocity_peak = max(press.velocity_peak, velocity)  # 更新最大速度
             tracker.missing = 0  # 有有效样本就清空丢失计数
-        if depth > cfg.press_depth_exit:  # 还没回到抬起阈值
-            return None  # 继续等待回弹
-        t_end = self._crossing_time(tracker.prev_t, now, tracker.prev_depth, depth, cfg.press_depth_exit)  # 亚帧插值求回弹时刻
-        event = self._finish_press(tracker, t_end, now)  # 结算这次按压
+        release_depth = cfg.press_depth_exit
+        if self._calibrated:
+            # A player can lift enough to release without returning to the
+            # exact height from which the first paper tap started.
+            release_depth = max(release_depth, press.depth_peak - cfg.press_depth_enter * 0.65)
+        if depth > release_depth:
+            return None
+        t_end = self._crossing_time(tracker.prev_t, now, tracker.prev_depth, depth, release_depth)
+        event = None if self._trigger_on_press else self._finish_press(tracker, t_end, now)  # 结算这次按压
         tracker.state = _State.IDLE  # 回到空闲态
         tracker.press = None  # 清空按压记录
         tracker.missing = 0  # 清空丢失计数
-        tracker.cooldown_until = now + cfg.refractory_seconds  # 同一指尖短暂冷却，避免抖出第二次
+        tracker.cooldown_until = now if self._trigger_on_press else now + cfg.refractory_seconds  # 同一指尖短暂冷却，避免抖出第二次
         return event  # 返回可能为 None 的事件
 
     # ------------------------------------------------------------------

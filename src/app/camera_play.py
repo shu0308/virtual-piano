@@ -8,6 +8,7 @@ from threading import Event, Thread
 from time import monotonic
 
 import cv2
+import numpy as np
 
 from scripts.vision_demo import calibrate_paper, draw_overlay, load_layout
 from src.core.audio.midi import NoteTrack
@@ -15,12 +16,30 @@ from src.core.audio.synth import Synth
 from src.core.config import DETECTOR_CONFIG
 from src.core.session import PianoSession
 from src.core.types import Note, TapEvent
-from src.core.vision import CameraCapture, HandFrame, HandTracker, VisionSmoother
+from src.core.vision import CameraCapture, HandFrame, HandTracker, VisionSmoother, detect_markers
+from src.core.vision.paper_contact import MODEL_PATH, PaperContactClassifier
 
 BPM = 72
 LEAD_IN = 3.0
 # B confirms a press on release, but grades the original downstroke.
 RELEASE_GRACE = DETECTOR_CONFIG.max_press_duration + .1
+MARKER_CHECK_INTERVAL = .25
+MARKER_DRIFT_MM = 6.0
+
+
+def near_marker_status(frame, paper, calibration):
+    pair = calibration.meta.get("near_marker_ids", ())
+    if len(pair) != 2:
+        return ""
+    markers = detect_markers(frame, dictionary=paper["marker_dictionary"])
+    if any(marker_id not in markers for marker_id in pair):
+        return "近端角标暂不可见，沿用标定"
+    for marker_id in pair:
+        center = calibration.to_desk(markers[marker_id]).mean(axis=0)
+        expected = paper["marker_centers_mm"][str(marker_id)]
+        if np.linalg.norm(center - expected) > MARKER_DRIFT_MM:
+            return "角标位置变化，请重新标定"
+    return "近端角标 2/2"
 
 
 def song_track(song) -> NoteTrack:
@@ -47,6 +66,8 @@ class CameraSnapshot:
     fps: float = 0.0
     failed: bool = False
     unmatched: int = 0
+    held_keys: frozenset[int] = frozenset()
+    hovered_key: int | None = None
 
 
 class CameraPlay:
@@ -61,6 +82,18 @@ class CameraPlay:
 
     def _run(self):
         try:
+            contact_model = None
+            model_status = "规则触键（待训练 AI）"
+            weights = self.model.with_name(MODEL_PATH.name)
+            if not self.config.get("paper_contact_ai", True):
+                model_status = "规则触键"
+            elif weights.is_file():
+                try:
+                    contact_model = PaperContactClassifier.load(weights)
+                    model_status = "AI 触键"
+                except Exception as exc:
+                    print(f"Paper-Piano model unavailable: {exc}")
+                    model_status = "AI 加载失败，使用规则触键"
             with ExitStack() as resources:
                 synth = resources.enter_context(Synth(config=self.config))
                 camera = self.config["camera"]
@@ -68,12 +101,12 @@ class CameraPlay:
                     index=camera["index"], width=camera["width"], height=camera["height"],
                     fps=camera["target_fps"], mirror=False, now=synth.clock.now,
                 ))
-                tracker = resources.enter_context(HandTracker(model_path=self.model, mirror=False))
-                self._frames(source, tracker, synth)
+                tracker = resources.enter_context(HandTracker(model_path=self.model, num_hands=2, mirror=False))
+                self._frames(source, tracker, synth, contact_model, model_status)
         except Exception as exc:
             self.snapshot = CameraSnapshot(f"无法启动或继续演奏：{exc}", failed=True)
 
-    def _frames(self, source, tracker, synth):
+    def _frames(self, source, tracker, synth, contact_model=None, model_status=""):
         paper = self.config["keyboard_paper"]
         layout = load_layout(paper)
         smoother = VisionSmoother()
@@ -84,6 +117,9 @@ class CameraPlay:
         feedback = ""
         finished = False
         unmatched = 0
+        input_enabled = True
+        marker_status = ""
+        next_marker_check = 0.0
         while not self.stop_event.is_set():
             item = source.read(timeout=.05)
             if item is None:
@@ -98,7 +134,9 @@ class CameraPlay:
                 frame_count, interval_start = 0, last_frame
             height, width = frame.shape[:2]
             if calibration is not None and calibration.meta["image_size"] != [width, height]:
+                synth.stop_all()
                 calibration = session = chart = tap = None
+                marker_status = ""
                 finished = False
                 feedback = ""
                 message = "画面尺寸变化，请重新标定"
@@ -108,35 +146,49 @@ class CameraPlay:
                     command, song = self.commands.get_nowait()
                 except Empty:
                     break
-                if command == "play":
+                if command == "input":
+                    input_enabled = bool(song)
+                    # Reset held notes and stale motion, but keep the calibration.
+                    synth.stop_all()
+                    smoother.reset()
+                    session = chart = tap = None
+                    finished, feedback, unmatched = False, "", 0
+                elif command == "play":
                     synth.play(song)
                 elif command == "calibrate":
+                    synth.stop_all()
+                    smoother.reset()
                     calibration = session = chart = tap = None
+                    marker_status = ""
+                    next_marker_check = 0.0
                     finished = False
                     feedback = ""
-                    smoother.reset()
-                    synth.stop_all()
                     try:
                         candidate = calibrate_paper(frame, paper, layout)
                         if not isfinite(candidate.reproj_err_px) or not candidate.is_healthy:
                             raise ValueError("角标定位误差过大")
                         calibration = candidate
-                        message = "已标定，可以敲击琴键纸。移动纸或相机后请重标"
+                        message = "已标定，演奏时只检查近端两个角标"
                     except ValueError:
                         message = "标定失败。请展开琴键纸，让四个角标清晰入镜后再试"
                 elif command == "round" and calibration is not None and synth.clock.started:
                     chart = song_track(song) if song is not None else None
                     synth.stop_all()
-                    session = PianoSession(self.config, synth, chart or NoteTrack(), calibration)
+                    session = PianoSession(self.config, synth, chart or NoteTrack(), calibration,
+                                           live=True, contact_model=contact_model)
                     tap = None
                     finished, feedback, unmatched = False, "", 0
 
             elapsed, stats = 0.0, None
             hand_frame = None
             hover = None
-            if calibration is not None and synth.clock.started:
+            if input_enabled and calibration is not None and synth.clock.started:
+                if ts >= next_marker_check:
+                    marker_status = near_marker_status(frame, paper, calibration)
+                    next_marker_check = ts + MARKER_CHECK_INTERVAL
                 if session is None:
-                    session = PianoSession(self.config, synth, NoteTrack(), calibration)
+                    session = PianoSession(self.config, synth, NoteTrack(), calibration,
+                                           live=True, contact_model=contact_model)
                 raw_hands = tracker.detect(frame, ts)
                 hand_frame = smoother.process(raw_hands, ts)
                 tip = hand_frame.tip("index") if not hand_frame.interpolated else None
@@ -144,11 +196,11 @@ class CameraPlay:
                     hover = calibration.key_at((tip[0] * width, tip[1] * height))
                 # Smoothing helps the preview but attenuates B's downstroke velocity.
                 detection_frame = HandFrame(ts, raw_hands)
-                for event, judgement in session.process(detection_frame, width, height):
+                for event, judgement in session.process(detection_frame, width, height, image=frame):
                     shown_at = monotonic()
                     tap = (event.key_id, shown_at)
                     self.taps.put(TapEvent(
-                        shown_at - max(0.0, ts - session.epoch - event.ts),
+                        shown_at - max(0.0, synth.clock.now() - session.epoch - event.ts),
                         event.finger, event.key_id, event.velocity, event.confidence,
                     ))
                     if chart is not None and not finished and event.ts >= LEAD_IN - .2:
@@ -166,6 +218,10 @@ class CameraPlay:
                     else:
                         stats = session.judge.stats()
             preview = draw_overlay(cv2, frame.copy(), hand_frame, calibration, layout, hover, fps, source.stats())
-            self.snapshot = CameraSnapshot(message, preview, calibration is not None and synth.clock.started,
+            status = "\n".join(filter(None, (marker_status or message, model_status)))
+            self.snapshot = CameraSnapshot(status, preview,
+                                           calibration is not None and synth.clock.started,
                                            tap, chart, elapsed, stats, feedback, finished, fps,
-                                           unmatched=unmatched)
+                                           unmatched=unmatched,
+                                           held_keys=session.held_keys if session else frozenset(),
+                                           hovered_key=hover)
