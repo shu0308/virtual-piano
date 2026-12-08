@@ -1,0 +1,37 @@
+[
+  {
+    "ts": 0.5,
+    "finger": 1,
+    "key_id": 0,
+    "velocity": 0.58,
+    "confidence": 0.96
+  },
+  {
+    "ts": 1,
+    "finger": 1,
+    "key_id": 0,
+    "velocity": 0.62,
+    "confidence": 0.97
+  },
+  {
+    "ts": 1.5,
+    "finger": 1,
+    "key_id": 7,
+    "velocity": 0.57,
+    "confidence": 0.96
+  },
+  {
+    "ts": 2,
+    "finger": 1,
+    "key_id": 7,
+    "velocity": 0.61,
+    "confidence": 0.97
+  },
+  {
+    "ts": 2.5,
+    "finger": 1,
+    "key_id": 4,
+    "velocity": 0.56,
+    "confidence": 0.95
+  }
+]
