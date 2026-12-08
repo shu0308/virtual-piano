@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from tools.night.tilt_model import (
-    STYLE_CURL, Camera, HandPose, legacy_depth_mm, paper_calibration, world_depth_mm,
+    STYLE_CURL, Camera, HandPose, legacy_depth_mm, world_depth_mm,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,7 +27,6 @@ THRESHOLD_MM = 6.0                  # tap_detector 的 press_depth_enter
 
 
 def _pose(paper: dict, angles, *, pin_tip: bool) -> HandPose:
-    layout_key = (0.0, 0.0)
     from src.app.keyboard import KeyboardLayout
 
     layout = KeyboardLayout(paper)

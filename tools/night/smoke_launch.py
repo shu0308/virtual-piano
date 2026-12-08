@@ -28,7 +28,7 @@ def main() -> int:
     from PIL import Image, ImageTk
 
     from src.app.backdrop import PianoBackdrop
-    from src.app.game_window import STAGE_HEIGHT, STAGE_WIDTH, GameView, Viewport
+    from src.app.game_window import STAGE_WIDTH, GameView, Viewport
     from src.app.render import PianoRenderer
     from src.app.sound import PianoSound
 
