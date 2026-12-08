@@ -120,6 +120,9 @@ class HandPose:
     # 手在竖直方向怎么摆由它决定——否则“关节角变大”会把指尖压到纸面以下，
     # 单应性把负高度的点映射到隔壁键，测出来的键号就是错的。
     tip_height_mm: float = 45.0
+    # True：把整只手在竖直方向平移，使指尖恰好到 tip_height（"摆一个悬停姿态"用）；
+    # False：不平移，指节固定在 KNUCKLE_HEIGHT_MM（"手指在敲"用，位移全部来自关节角）。
+    pin_tip: bool = True
 
     def points(self) -> dict[str, np.ndarray]:
         """返回腕、四根 MCP、食指 PIP/DIP/TIP 的世界坐标（毫米）。"""
@@ -137,7 +140,8 @@ class HandPose:
         pip, dip, tip = joints
         mcp_index = base
         wrist = mcp_index + np.array([0.0, -PALM_LENGTH_MM, 2.0])
-        shift = np.array([0.0, 0.0, self.tip_height_mm - tip[2]])
+        shift = (np.array([0.0, 0.0, self.tip_height_mm - tip[2]]) if self.pin_tip
+                 else np.zeros(3))
         return {
             "wrist": wrist + shift,
             "mcp_index": mcp_index + shift,
