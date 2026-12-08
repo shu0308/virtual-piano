@@ -197,11 +197,16 @@ def main() -> int:
         camera = Camera.from_pitch(float(pitch), target=_paper_center(paper))
         legacy_hover = _run(paper, config, camera, hover=60, tap=False, with_world=False,
                             depth_source="image")
-        fixed_hover = _run(paper, config, camera, hover=60, tap=False, with_world=False)
+        # “几何校正”默认是关的（实测在俯视机位放大抖动），关着的时候它与旧口径完全一致，
+        # 不再重复跑一遍，免得表格里出现两列一样的数字。
+        correction = bool((config.get("detector") or {}).get("image_depth_correction", False))
+        fixed_hover = (_run(paper, config, camera, hover=60, tap=False, with_world=False)
+                       if correction else legacy_hover)
         world_hover = _run(paper, config, camera, hover=60, tap=False, with_world=True)
         legacy_tap = _run(paper, config, camera, hover=60, tap=True, with_world=False,
                           depth_source="image")
-        fixed_tap = _run(paper, config, camera, hover=60, tap=True, with_world=False)
+        fixed_tap = (_run(paper, config, camera, hover=60, tap=True, with_world=False)
+                     if correction else legacy_tap)
         world_tap = _run(paper, config, camera, hover=60, tap=True, with_world=True)
         rows.append({
             "pitch_deg": pitch,
