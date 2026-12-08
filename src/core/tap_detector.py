@@ -101,6 +101,9 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         self._active_fingers = tuple(finger for finger in FINGERS if finger in enabled)
         if not self._active_fingers:
             raise ValueError("detector.active_fingers 至少需要包含一根有效手指")
+        # 图像口径的几何增益：mm/单位乘上它（=tan(相机仰角)），用于把“纸面投影位移”
+        # 换算回垂直下落。1.0 表示不校正（改动前的行为）。
+        self.image_depth_gain: float = 1.0
         self._trackers: dict[tuple[str, str], _Tracker] = {}  # 每个 (手, 手指) 一个跟踪器
         self._last_tap_time: dict[int, float] = {}  # 每个琴键最近一次敲击的按下时刻，用于去抖
 
@@ -290,7 +293,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         scale = float(getattr(tip, "depth_scale_mm", 400.0) or 400.0)
         if not (50.0 <= scale <= 5000.0):
             scale = 400.0
-        return float(tip.y), scale, "image"
+        return float(tip.y), scale * float(self.image_depth_gain), "image"
 
     def _handle_idle(self, tracker: _Tracker, now: float, tip: Landmark, raw: float, depth: float, velocity: float, valid: bool, scale: float) -> TapEvent | None:  # 空闲态逻辑
         """空闲态：更新基线，并在满足条件时进入按压态。"""

@@ -91,7 +91,8 @@
     "refractory_seconds": 0.08,
     "velocity_smoothing": 0.45,
     "confidence_threshold": 0.3,
-    "depth_source": "auto"
+    "depth_source": "auto",
+    "image_depth_correction": false
   },
   "keyboard_paper": {
     "page_mm": [

@@ -1,4 +1,5 @@
 """Connect A's calibrated frames, B's detector and C's clock, synth and judge."""
+import math
 from dataclasses import fields, replace
 
 import numpy as np
@@ -44,9 +45,24 @@ class PianoSession:
             gap_reset_s=float(vision_cfg.get("world_depth_gap_s", 0.35)),
         )
         self.depth_source = str((config.get("detector") or {}).get("depth_source", "auto"))
+        # 没有 3D 世界坐标时的替代口径：把“纸面投影位移”按 tan(仰角) 换算回垂直下落。
+        # 仰角由标定单应性估计（正俯视 90°、与纸面平行 0°），误差实测 <1°。
+        # 增益钳到 [1, 4]：正俯视时 tan 发散，而那种机位下像素位移本身趋近 0。
+        try:
+            self.elevation_deg = float(calibration.plane_elevation_deg())
+        except Exception:  # noqa: BLE001 - 老标定对象没有这个方法时退回不校正
+            self.elevation_deg = 60.0
+        gain = max(1.0, min(4.0, math.tan(math.radians(self.elevation_deg))))
+        # 默认**不做**这项校正：实测（tools/night/measure_session.py）它在俯视机位会把
+        # 抖动一起放大（90° 悬停 2 秒从 0 次误触发涨到 6 次），得不偿失。
+        # 想复现这个实验时把 detector.image_depth_correction 打开即可。
+        correct = bool((config.get("detector") or {}).get("image_depth_correction", False))
+        # depth_source="image" 是“回到改动前”的开关，必须用未校正的原始口径。
+        self.image_depth_gain = gain if (correct and self.depth_source != "image") else 1.0
         # 最近一帧五指的下压深度（毫米）与所用口径，供界面状态条显示。
         self.last_depths: dict[tuple[str, str], float] = {}
         self.last_depth_channel = "image"
+        self.detector.image_depth_gain = self.image_depth_gain
         self.judge = Judge(track, offset_ms=config.get("offset_ms", 0))
         if not synth.clock.started:
             raise RuntimeError("Start the audio clock before opening a session")

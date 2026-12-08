@@ -233,6 +233,35 @@ def finger_chain_depth(world_mm: np.ndarray, finger: str = "index") -> float:
     return float(abs(np.dot(world_mm[tip] - world_mm[idx], normal)))
 
 
+def _key_center_mm(paper: dict) -> np.ndarray:
+    """键 12 的纸面中心（毫米），作为合成敲击的接触点。"""
+    from src.app.keyboard import KeyboardLayout
+
+    layout = KeyboardLayout(paper)
+    key = next(k for k in layout.white_keys if k.key_id == 12)
+    return np.array([(key.left + key.right) / 2.0,
+                     layout.top + (layout.bottom - layout.top) * 0.62])
+
+
+def _pinned(paper: dict, angles, target: np.ndarray, *, tip_height: float,
+            drop: float = 0.0, forward: float = 0.0) -> HandPose:
+    """摆一只手，使**这一姿态**的指尖落在 target 上（只有高度随姿态变化）。"""
+    pose = HandPose(angles_deg=angles, contact_xy=(float(target[0]), float(target[1])),
+                    tip_height_mm=tip_height, hand_drop_mm=drop, hand_forward_mm=forward)
+    tip = pose.world()[8]
+    shift = tip[:2] - target
+    return HandPose(angles_deg=angles,
+                    contact_xy=(float(target[0] - shift[0]), float(target[1] - shift[1])),
+                    tip_height_mm=tip_height, hand_drop_mm=drop,
+                    hand_forward_mm=forward)
+
+
+def _paper_center(paper: dict) -> tuple[float, float, float]:
+    """纸面中心（毫米）：合成相机对准它，避免纸偏在画面一角导致透视被极端放大。"""
+    width, height = paper["page_mm"]
+    return (float(width) / 2.0, float(height) / 2.0, 0.0)
+
+
 def palm_normal(points: dict[str, np.ndarray]) -> np.ndarray:
     """掌面法向（世界坐标，统一朝上）。"""
     a = points["mcp_index"] - points["wrist"]
@@ -290,18 +319,22 @@ def legacy_depth_mm(camera: Camera, paper: dict, rest: HandPose, pressed: HandPo
 def sweep(paper: dict, pitches=(90, 75, 60, 45, 35, 25, 15), verbose: bool = True):
     """按相机俯角扫描三种口径 × 两种敲击风格。"""
     rows = []
-    for style in (STYLE_CURL, STYLE_SWING):
-        rest = HandPose(angles_deg=tuple(style["rest"]), tip_height_mm=45.0)
-        pressed = HandPose(angles_deg=tuple(style["press"]), tip_height_mm=2.0,
-                           hand_drop_mm=style["drop_mm"],
-                           hand_forward_mm=style["forward_mm"])
+    # 只扫“蜷曲下压”：整手甩（STYLE_SWING）的位移在 3D 口径里本来就看不见
+    # （手相对自己没动），它的结论是一条独立的几何事实，不适合与蜷曲放同一张表比。
+    for style in (STYLE_CURL,):
+        # 指尖始终落在同一个键中心：真实敲击里指尖不会横向扫过键床，
+        # 早先的写法让指尖从 85mm 前伸扫到 8mm，测出来的是"划音"而不是"下压"。
+        target = _key_center_mm(paper)
+        rest = _pinned(paper, tuple(style["rest"]), target, tip_height=45.0)
+        pressed = _pinned(paper, tuple(style["press"]), target, tip_height=2.0,
+                          drop=style["drop_mm"], forward=style["forward_mm"])
         rest_pts, press_pts = rest.points(), pressed.points()
         depth_rest = world_depth_mm(rest_pts)
         depth_press = world_depth_mm(press_pts)
         truth = (KNUCKLE_HEIGHT_MM - rest_pts["tip_index"][2])  # 指尖实际下落的高度
         truth = float(rest_pts["tip_index"][2] - press_pts["tip_index"][2])
         for pitch in pitches:
-            camera = Camera.from_pitch(float(pitch))
+            camera = Camera.from_pitch(float(pitch), target=_paper_center(paper))
             legacy = legacy_depth_mm(camera, paper, rest, pressed)
             world = depth_press - depth_rest
             rows.append({

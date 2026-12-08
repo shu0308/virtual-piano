@@ -333,6 +333,31 @@ class Calibration:
         """标定残差（毫米）。`reproj_err_px` 是历史字段名，单位其实是毫米。"""
         return float(self.reproj_err_px)
 
+    def plane_elevation_deg(self, center_mm=None, span_mm: float = 6.0) -> float:
+        """相机相对纸面的**仰角**（度）：90° = 正俯视，0° = 与纸面平行。
+
+        为什么需要它：用“指尖在纸面上的投影位移”估计敲击深度时，这个位移正比于
+        `cot(仰角)`——机位越斜放大越多（`tools/night/sensitivity.py` 实测 90°→15° 放大 13 倍）。
+        乘回 `tan(仰角)` 就能还原成“真实的垂直下落”，这是不必依赖 3D 世界坐标的替代方案。
+
+        估计方法：在纸面中心取一个小邻域，比较“沿纸面 x 走 1mm 在图像上走多少像素”与
+        “沿纸面 y 走 1mm 走多少像素”。无翻滚时竖直方向的前缩短缩正好是 cos(仰角)，
+        所以 `仰角 = arccos(竖直像素尺度 / 水平像素尺度)`。
+        """
+        if center_mm is None:
+            center_mm = (self.paper_size_mm[0] / 2.0, self.paper_size_mm[1] / 2.0)
+        inverse = np.linalg.inv(np.asarray(self.homography, dtype=np.float64))
+        cx, cy = float(center_mm[0]), float(center_mm[1])
+        origin = apply_homography(inverse, [[cx, cy]])[0]
+        along_x = apply_homography(inverse, [[cx + span_mm, cy]])[0]
+        along_y = apply_homography(inverse, [[cx, cy + span_mm]])[0]
+        horizontal = float(np.linalg.norm(along_x - origin)) / span_mm
+        vertical = float(np.linalg.norm(along_y - origin)) / span_mm
+        if not (np.isfinite(horizontal) and np.isfinite(vertical)) or horizontal <= 1e-9:
+            return 60.0
+        ratio = float(np.clip(vertical / horizontal, 0.0, 1.0))
+        return float(math.degrees(math.asin(ratio)))
+
     @property
     def is_healthy(self) -> bool:
         """残差 < 3mm（约 1/8 键宽）才算标定成功，超过就提示重摆纸/重标。"""

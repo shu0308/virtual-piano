@@ -26,6 +26,13 @@ TRAVELS = (4.0, 8.0, 12.0, 20.0)   # 指尖相对静止位置实际下落多少�
 THRESHOLD_MM = 6.0                  # tap_detector 的 press_depth_enter
 
 
+def _paper_center(paper: dict) -> tuple[float, float, float]:
+    """纸面中心（毫米）。合成相机必须对准它，否则纸会偏在画面一角、
+    透视被极端放大，测出来的误差全是模型伪影（真实用户会把纸放在画面中间）。"""
+    width, height = paper["page_mm"]
+    return (float(width) / 2.0, float(height) / 2.0, 0.0)
+
+
 def _pose(paper: dict, angles, *, pin_tip: bool) -> HandPose:
     from src.app.keyboard import KeyboardLayout
 
@@ -76,7 +83,7 @@ def main() -> int:
         pressed = _pose(paper, angles, pin_tip=False)
         world = world_depth_mm(pressed.points()) - world_depth_mm(rest.points())
         for pitch in PITCHES:
-            camera = Camera.from_pitch(float(pitch))
+            camera = Camera.from_pitch(float(pitch), target=_paper_center(paper))
             legacy = legacy_depth_mm(camera, paper, rest, pressed)
             rows.append({
                 "travel_mm": travel,
