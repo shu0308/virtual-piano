@@ -339,6 +339,18 @@ class GameView:
                                           layout.right, layout.bottom]},
                            size=(width, height))
         panel[top:top + height, left:left + width] = crop
+        # 同侧两角标的临时标定只信任一半键床：把不可信的那一半压暗，
+        # 让"这里敲不响"变成看得见的事，而不是让人以为程序坏了。
+        band = snapshot.restricted_band
+        if band:
+            y0, y1 = band
+            span = max(1e-6, layout.bottom - layout.top)
+            trusted_top = top + (y0 - layout.top) / span * height
+            trusted_bottom = top + (y1 - layout.top) / span * height
+            if trusted_top > top + 1:
+                tint_region(panel, (left, top, right, trusted_top), (18, 18, 19), 0.58)
+            if trusted_bottom < bottom - 1:
+                tint_region(panel, (left, trusted_bottom, right, bottom), (18, 18, 19), 0.58)
         # 预览里的黄色键床外框是调试用的（draw_overlay 画的）；合并视图本来已经不画它，
         # 这里再压一圈 4px 深色边，把可能残留的亮边和界面分隔线统一起来。
         cv2.rectangle(panel, (left, top), (left + width - 1, top + height - 1),
@@ -380,6 +392,12 @@ class GameView:
                 detail.append(f"下压 {snapshot.depth_mm:.1f}mm（{channel}）")
             if snapshot.fps:
                 detail.append(f"{snapshot.fps:.0f}fps")
+            if snapshot.reproj_mm is not None:
+                detail.append(f"标定残差 {snapshot.reproj_mm:.2f}mm")
+            if snapshot.elevation_deg is not None:
+                detail.append(f"机位仰角 {snapshot.elevation_deg:.0f}°")
+            if snapshot.restricted_band:
+                detail.append("半键盘：只认靠角标的一半")
         if perf_counter() - self.depth_note_at < 4.0:
             ab = "图像口径（改动前）" if self.depth_ab == "image" else "3D 口径"
             label = f"F2 → {ab}"

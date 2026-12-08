@@ -14,6 +14,7 @@ from scripts.vision_demo import (
     FingertipFocus, calibrate_paper_samples, draw_overlay, load_layout,
 )
 from src.app.keyboard import KeyboardLayout
+from src.core.vision.half_keyboard import band_from_meta
 from src.app.render import put_text as draw_text
 from src.core.audio.midi import NoteTrack
 from src.core.config import DETECTOR_CONFIG
@@ -202,6 +203,11 @@ class CameraSnapshot:
     # 当前高亮指尖的下压深度（毫米）与所用口径（world/image），给状态条做诊断。
     depth_mm: float | None = None
     depth_channel: str = ""
+    # 同侧两角标临时标定：只信任这一段键床（毫米），其余区域界面上会变暗。
+    restricted_band: tuple[float, float] | None = None
+    # 标定质量读数：残差（毫米）与相机仰角（度），给状态带做诊断。
+    reproj_mm: float | None = None
+    elevation_deg: float | None = None
 
 
 class CameraPlay:
@@ -524,10 +530,15 @@ class CameraPlay:
             else:
                 preview = fit_preview(cv2, overlay)
                 preview = _preview_notice(cv2, preview, message)
-            self.snapshot = CameraSnapshot(message, preview, calibration is not None,
-                                           tap, chart, elapsed, stats, feedback, finished, fps,
-                                           unmatched=unmatched, hover=hover,
-                                           depth_mm=depth_mm, depth_channel=depth_channel)
+            self.snapshot = CameraSnapshot(
+                message, preview, calibration is not None,
+                tap, chart, elapsed, stats, feedback, finished, fps,
+                unmatched=unmatched, hover=hover,
+                depth_mm=depth_mm, depth_channel=depth_channel,
+                restricted_band=band_from_meta(calibration.meta) if calibration else None,
+                reproj_mm=(float(calibration.reproj_err_mm) if calibration else None),
+                elevation_deg=(float(calibration.plane_elevation_deg())
+                               if calibration else None))
             # 每秒一条链路健康日志：帧率、识别到的手/悬停键、时钟、已发声数。
             if self.debug and last_frame - last_log >= 1.0:
                 last_log = last_frame

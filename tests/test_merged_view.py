@@ -115,6 +115,28 @@ class MergedViewTest(unittest.TestCase):
         below = stage[bottom + STATUS_STRIP + 12:bottom + STATUS_STRIP + 200, left:right]
         self.assertLess(float(below.std()), 6.0, msg="键床下方仍有一大块画面（应为空背景）")
 
+    def test_restricted_band_dims_the_untrusted_half(self) -> None:
+        """同侧两角标的临时标定：不可信的一半键床要在画面上变暗。"""
+        paper = self.config["keyboard_paper"]
+        left, top, right, bottom = paper["keybed_mm"]
+        mid = (top + bottom) / 2.0
+        base = self.view.frame(0.0, None)
+        band_snapshot = CameraSnapshot(
+            "已标定", preview=self.preview, calibrated=True, hover=12,
+            restricted_band=(top, mid), reproj_mm=0.36, elevation_deg=42.0)
+        self.view.camera.snapshot = band_snapshot
+        dimmed = self.view.frame(0.0, None)
+        x0, y0, x1, y1 = self.view.keybed_rect()
+        # 可信的上半段：两张图应基本一致
+        upper_base = float(base[y0 + 10:y0 + 40, x0 + 10:x1 - 10].mean())
+        upper_dimmed = float(dimmed[y0 + 10:y0 + 40, x0 + 10:x1 - 10].mean())
+        self.assertLess(abs(upper_base - upper_dimmed), 25.0)
+        # 不可信的下半段：变暗后明显更暗
+        lower_base = float(base[y1 - 40:y1 - 10, x0 + 10:x1 - 10].mean())
+        lower_dimmed = float(dimmed[y1 - 40:y1 - 10, x0 + 10:x1 - 10].mean())
+        self.assertLess(lower_dimmed, lower_base - 20.0,
+                        msg=f"带外区域应明显变暗：{lower_base:.0f} → {lower_dimmed:.0f}")
+
     def test_sidebar_covers_modes_songs_and_view_toggle(self) -> None:
         controls = self.view.sidebar_controls()
         self.assertGreaterEqual(len(controls), 3 + len(self.view.songs) + 1)
