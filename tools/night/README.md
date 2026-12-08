@@ -105,3 +105,31 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
    声卡相关验证请看 `tests/test_game_pipeline.py`。
 9. **只读数据永远是只读**。本目录只新增加文件；导入 `src/` 会顺带刷新 `__pycache__` 字节码，
    不改任何源码。`_output/` 是产物目录，可以随时重跑覆盖。
+
+
+---
+
+# 其余夜间工具（同一目录，各自独立可跑）
+
+| 文件 | 作用 | 命令 |
+| --- | --- | --- |
+| 	ilt_model.py | 针孔相机 + 三段指骨手模型，扫描相机俯角，量“旧口径 vs 3D 口径”的读数 | python -m tools.night.tilt_model |
+| sensitivity.py | 按“指尖实际下落 4/8/12/20mm”分档，看两种口径各读多少 | python -m tools.night.sensitivity |
+| geometry_check.py | 只用一个点复核“投影位移 ∝ cot(俯角)”，不依赖手模型 | python -m tools.night.geometry_check |
+| measure_session.py | 端到端对照：悬停 2 秒的误触发 + 敲击是否命中（含平滑器） | python -m tools.night.measure_session |
+| partial_calib_study.py | 角标子集（同侧/对角/三角/四角）× 俯角的键中心误差实验 | python -m tools.night.partial_calib_study |
+| 
+eal_hand_check.py | 用录屏里的**真实相机画面**跑真 MediaPipe，查世界坐标可用性与掌长 | python -m tools.night.real_hand_check --video <mp4> --seconds 6,12,18 |
+| collect_taps.py | 真机敲击采集：敲的同时按空格标注，落盘 JSON | python -m tools.night.collect_taps --camera 0 --seconds 60 |
+| 	ap_metrics.py | 把采集结果算成 TP / 漏检 / 错键 / 误触 | python -m tools.night.tap_metrics --latest |
+| smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
+
+产物都在 _output/：	ilt_sweep.json、sensitivity.json、geometry_check.json、
+session_compare.json、partial_calib.json、
+eal_hand_check.json、pages/*.png、	aps_*.json。
+
+## 一条容易踩的坑（写在这里免得再踩）
+
+合成相机的 	arget 必须对准**纸面中心**。早先默认 target 在原点，纸偏在画面一角，
+透视被极端放大，测出来的“旧口径随俯角放大 13 倍”会虚高成 200 倍——结论方向对，数字全错。
+现在所有脚本都用 _paper_center(paper) 取中心。
