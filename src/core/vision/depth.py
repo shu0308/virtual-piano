@@ -82,7 +82,9 @@ class PalmDepthEstimator:
     """
 
     smoothing: float = 0.55
-    sign: float = 0.0
+    # 掌心方向按**每只手**分别记忆：两只手一只握拳一只伸开时，五指平均符号可能不同，
+    # 用一个全局符号会让另一只手的深度整体反号。
+    sign: dict[str, float] = field(default_factory=dict)
     _state: dict[tuple[str, str], float] = field(default_factory=dict)
     _last_t: dict[tuple[str, str], float] = field(default_factory=dict)
     gap_reset_s: float = 0.35
@@ -90,6 +92,7 @@ class PalmDepthEstimator:
     def reset(self) -> None:
         self._state.clear()
         self._last_t.clear()
+        self.sign.clear()
 
     def depths(self, world, side: str, ts: float) -> dict[str, float]:
         """返回 {手指: 深度毫米}。`world` 为 (21,3) 的米制坐标；不可用时返回 {}。"""
@@ -105,13 +108,16 @@ class PalmDepthEstimator:
         if not raw:
             return {}
         # 掌心方向：静止时五指同号。信号够强才更新符号，否则沿用上一次。
+        side_key = str(side)
         mean = float(np.mean(list(raw.values())))
-        if abs(mean) > 1.5 or self.sign == 0.0:
-            self.sign = -1.0 if mean < 0 else 1.0
+        current = self.sign.get(side_key, 0.0)
+        if abs(mean) > 1.5 or current == 0.0:
+            current = -1.0 if mean < 0 else 1.0
+            self.sign[side_key] = current
         out = {}
         for finger, value in raw.items():
             key = (str(side), finger)
-            depth = value * self.sign
+            depth = value * current
             previous = self._state.get(key)
             last_t = self._last_t.get(key)
             if previous is None or last_t is None or ts - last_t > self.gap_reset_s:

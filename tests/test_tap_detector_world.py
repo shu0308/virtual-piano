@@ -155,6 +155,38 @@ class DepthNoiseTest(unittest.TestCase):
             self.assertIn("index", depths)
 
 
+class PalmSignTest(unittest.TestCase):
+    """掌心方向是**每只手**各自记忆的：一只握拳不能把另一只手的深度整体翻号。"""
+
+    def test_sign_is_tracked_per_hand(self) -> None:
+        from src.core.vision.depth import PalmDepthEstimator
+
+        estimator = PalmDepthEstimator(smoothing=0.0)
+        relaxed = to_hand_local(HandPose(angles_deg=(10.0, 15.0, 10.0)).world())
+        curled = to_hand_local(HandPose(angles_deg=(85.0, 90.0, 60.0)).world())
+        right = estimator.depths(relaxed, "Right", 0.0)
+        left = estimator.depths(curled, "Left", 0.0)
+        self.assertGreater(right["index"], 20.0)
+        self.assertGreater(left["index"], 20.0)
+        # 两只手各记一个符号，互不覆盖
+        self.assertEqual(set(estimator.sign), {"Right", "Left"})
+        # 再喂一次右手，读数不应因左手握拳而翻号
+        again = estimator.depths(relaxed, "Right", 0.1)
+        self.assertAlmostEqual(again["index"], right["index"], delta=1.0)
+
+    def test_curl_increases_depth_monotonically(self) -> None:
+        from src.core.vision.depth import PalmDepthEstimator
+
+        estimator = PalmDepthEstimator(smoothing=0.0)
+        values = []
+        for angles in ((10.0, 15.0, 10.0), (20.0, 25.0, 18.0), (32.0, 32.0, 22.0),
+                       (45.0, 40.0, 25.0)):
+            world = to_hand_local(HandPose(angles_deg=angles).world())
+            values.append(estimator.depths(world, "Right", 0.0)["index"])
+        for earlier, later in zip(values, values[1:]):
+            self.assertGreater(later, earlier, msg=f"深度应随蜷曲单调增大：{values}")
+
+
 class SessionTiltTest(unittest.TestCase):
     """端到端：同一个合成敲击，在不同机位角度下跑完整判定链路。"""
 
