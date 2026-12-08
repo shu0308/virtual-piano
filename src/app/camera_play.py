@@ -67,6 +67,28 @@ def rectify_preview(cv2_module, frame, calibration, paper: dict,
     )
 
 
+def keybed_crop(cv2_module, preview, paper: dict, size=None):
+    """从俯视预览里裁出“键床”那一条，供合并视图直接当主键盘用。
+
+    `rectify_preview` 把键床左右铺满画布、上下各留一圈纸面（垂直居中）。这里按
+    同一套几何把中间那一条裁出来，再缩放到目标尺寸——缩放后每个琴键的横坐标与
+    上方矢量键盘逐列重合，所以合并视图里可以直接把高亮画在拍照画面上。
+    """
+    left, top, right, bottom = (float(v) for v in paper["keybed_mm"])
+    height, width = preview.shape[:2]
+    scale = width / max(1e-6, right - left)
+    keybed_h = scale * (bottom - top)
+    y0 = int(round((height - keybed_h) / 2.0))
+    y1 = int(round(y0 + keybed_h))
+    y0 = max(0, min(height - 1, y0))
+    y1 = max(y0 + 1, min(height, y1))
+    crop = preview[y0:y1, 0:width]
+    if size is not None and (crop.shape[1], crop.shape[0]) != tuple(size):
+        crop = cv2_module.resize(crop, (int(size[0]), int(size[1])),
+                                 interpolation=cv2_module.INTER_AREA)
+    return crop
+
+
 def fit_preview(cv2_module, frame, size=CAMERA_PREVIEW_SIZE):
     """未标定时把相机画面“铺满”预览框，而不是等比缩放后留黑边。
 
@@ -177,6 +199,9 @@ class CameraSnapshot:
     # 当前指尖悬停命中的键号；主界面键盘用它做高亮（旧版只有鼠标悬停，相机链路
     # 算出来的键根本没有传给主键盘，表现就是“标定成功了但键盘不亮”）。
     hover: int | None = None
+    # 当前高亮指尖的下压深度（毫米）与所用口径（world/image），给状态条做诊断。
+    depth_mm: float | None = None
+    depth_channel: str = ""
 
 
 class CameraPlay:

@@ -54,7 +54,8 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 & $py -X utf8 tools\night\render_pages.py --window 1440x900 --tilt 55 --out _output/pages_tilt55
 ```
 
-两个脚本都是一次跑通、退出码 0，合计约 10s（单次渲染 6~7s），远低于 90s。
+两个脚本都是一次跑通、退出码 0。实测（本机冷启动）：`fake_camera.py` 约 3.6s、
+`render_pages.py` 4.7~6.2s（首次字体缓存/机器有别的负载时偏慢），合计 ≤10s，远低于 90s。
 
 ## 产物
 
@@ -78,6 +79,8 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 本次实测（tilt=35°）：`reproj_err_px = 0.108`，4 个角标全检出，
 `preview_border_px.diff = [+1, -2] px`，与 `tests/test_camera_alignment.py`
 的 ±2px 容差一致；`min_std = 21.7`（远大于 5，非全黑）。
+换成 `--tilt 55` 复跑：`reproj_err_px = 0.452`、`min_std = 21.7`、
+`preview_border_px.diff = [+1, -2]`，倾斜变大后误差仍在 2px 以内。
 
 ## 已知限制
 

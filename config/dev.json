@@ -61,7 +61,9 @@
     "thumb_median_window": 1,
     "key_hysteresis_mm": 3.0,
     "calibrate_frames": 10,
-    "calibrate_timeout_s": 2.0
+    "calibrate_timeout_s": 2.0,
+    "world_depth_smoothing": 0.55,
+    "world_depth_gap_s": 0.35
   },
   "detector": {
     "active_fingers": [
@@ -88,7 +90,8 @@
     "key_stability_ratio": 0.65,
     "refractory_seconds": 0.08,
     "velocity_smoothing": 0.45,
-    "confidence_threshold": 0.3
+    "confidence_threshold": 0.3,
+    "depth_source": "auto"
   },
   "keyboard_paper": {
     "page_mm": [

@@ -318,7 +318,7 @@ def main(argv=None) -> int:
     size = (int(width), int(height))
 
     frame, calibration = synthetic_camera(size=size, tilt_deg=args.tilt)
-    preview = fake_snapshot(calibration, load_config()["keyboard_paper"], frame) .preview
+    preview = fake_snapshot(calibration, load_config()["keyboard_paper"], frame).preview
     out = args.out if args.out.is_absolute() else ROOT / args.out
     out.parent.mkdir(parents=True, exist_ok=True)
     ok, buffer = cv2.imencode(".png", frame)

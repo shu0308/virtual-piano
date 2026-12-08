@@ -114,11 +114,14 @@ class CameraAlignmentTest(unittest.TestCase):
             self.calibration.layout, None, 0.0, {},
         )
         preview = rectify_preview(cv2, overlay, self.calibration, self.paper)
-        # 走真实的 GameView.draw_camera 合成路径，而不是手工贴图
+        # 走真实的 GameView.draw_camera 合成路径，而不是手工贴图。
+        # 注意：默认视图已改为“合并视图”（摄像头纸键盘直接当主键盘），
+        # 这个用例验证的是**分屏视图**下的对齐，所以显式切到 split。
         view.camera = SimpleNamespace(
             snapshot=CameraSnapshot("已标定", preview=preview, calibrated=True, hover=12),
             stop_event=SimpleNamespace(is_set=lambda: False),
         )
+        view.view_mode = "split"
         stage = view.background.copy()
         view.draw_camera(stage)
         xs = _border_xs(stage)

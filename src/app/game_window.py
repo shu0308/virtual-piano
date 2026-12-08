@@ -15,10 +15,11 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from src.app.backdrop import PianoBackdrop
-from src.app.camera_play import CAMERA_PREVIEW_SIZE, CameraPlay
+from src.app.camera_play import CAMERA_PREVIEW_SIZE, CameraPlay, keybed_crop
 from src.app.practice import SCORE_HEIGHT, SONGS, PracticeRound, practice_frame
 from src.app.render import (
-    APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, WHITE, WIDTH, put_text,
+    APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, TOP, WHITE, WIDTH, put_text,
+    tint_region,
 )
 from src.app.sound import PianoSound
 from src.app.teaching import TeachingRound, teaching_frame
@@ -51,6 +52,25 @@ SPRING_DAMPING = 12
 SPRING_SETTLE_SECONDS = .80
 BUTTON_ACTIVATE_MS = 210
 MENU_SURFACE = (30, 30, 31)
+
+# --- 播放页右侧常驻侧边栏 ---------------------------------------------------
+# 群里提的两件事都由它解决：
+# 1) 选曲/模式不再需要“返回选曲 → 重选曲目 → 又被问一次要不要开摄像头”，
+#    摄像头线程常驻，切歌只是换一局；
+# 2) 侧边栏在播放页里，翻页不打断识别。
+SIDEBAR_LEFT, SIDEBAR_RIGHT = 956, 1104
+MODE_LABELS = (("teaching", "跟灯教学"), ("practice", "看谱练习"), ("free", "自由练习"))
+MODE_BUTTONS = tuple((SIDEBAR_LEFT, 300 + index * 42, SIDEBAR_RIGHT, 336 + index * 42)
+                     for index in range(len(MODE_LABELS)))
+SIDEBAR_SONG_TOP, SIDEBAR_SONG_STEP, SIDEBAR_SONG_HEIGHT = 470, 40, 34
+VIEW_BUTTON = (SIDEBAR_LEFT, 848, SIDEBAR_RIGHT, 884)
+# 合并视图下键盘下方只留一条状态带，不再重复显示一整块摄像头画面。
+STATUS_STRIP = 46
+
+
+def sidebar_song_bounds(index):
+    top = SIDEBAR_SONG_TOP + index * SIDEBAR_SONG_STEP
+    return SIDEBAR_LEFT, top, SIDEBAR_RIGHT, top + SIDEBAR_SONG_HEIGHT
 
 
 @dataclass
@@ -158,6 +178,9 @@ class GameView:
         self.camera_error = ''
         self.flash_at = 0.0
         self.debug_taps = False  # 由 run_game 按 config.debug_taps 打开链路日志
+        # 视图模式："merged" 把摄像头拍到的纸键盘直接当主键盘（不再画两套键盘）；
+        # "split" 是改动前的样子（矢量键盘 + 下方俯视画面），留给对照和排查。
+        self.view_mode = "merged"
         self.background = np.full((STAGE_HEIGHT, STAGE_WIDTH, 3), APP_BACKGROUND, dtype=np.uint8)
 
     def button_scale(self, bounds):
@@ -243,11 +266,12 @@ class GameView:
             return (TEACH_BUTTON, PLAY_BUTTON, FREE_BUTTON)
         if self.page == "library":
             return (HOME_BUTTON, *SONG_BUTTONS[:len(self.songs)])
-        if self.page == "practice" and not self.practice.finished:
-            return (HOME_BUTTON, SKIP_BUTTON, ROUND_BUTTON, *self.camera_controls())
+        sidebar = self.sidebar_controls()
+        if self.page == "practice" and self.practice is not None and not self.practice.finished:
+            return (HOME_BUTTON, SKIP_BUTTON, ROUND_BUTTON, *self.camera_controls(), *sidebar)
         if self.practice is not None:
-            return (HOME_BUTTON, ROUND_BUTTON, *self.camera_controls())
-        return (HOME_BUTTON, *self.camera_controls())
+            return (HOME_BUTTON, ROUND_BUTTON, *self.camera_controls(), *sidebar)
+        return (HOME_BUTTON, *self.camera_controls(), *sidebar)
 
     def camera_controls(self):
         if self.camera is None:
@@ -255,10 +279,138 @@ class GameView:
         snapshot = self.camera.snapshot
         return (CAMERA_BUTTON, CALIBRATE_BUTTON) if snapshot.preview is not None else (CAMERA_BUTTON,)
 
+    # ------------------------------------------------------------------
+    # 合并视图：摄像头拍到的纸键盘直接当主键盘
+    # ------------------------------------------------------------------
+
+    @property
+    def merged_active(self) -> bool:
+        """当前是否用“合并视图”渲染：已标定 + 有预览 + 在演奏页。"""
+        if self.view_mode != "merged" or self.camera is None:
+            return False
+        if self.page not in PLAY_PAGES:
+            return False
+        snapshot = getattr(self.camera, "snapshot", None)
+        # 必须已标定：未标定时 preview 是“原始相机画面铺满框”，把它塞进键床位置
+        # 会让人以为键盘就在那儿，反而误导。未标定继续走分屏视图。
+        return snapshot is not None and snapshot.preview is not None and snapshot.calibrated
+
+    def keybed_guide(self) -> int:
+        """键床在当前画布上的纵向偏移：练习页上方插了成绩带，键盘整体下移。"""
+        return SCORE_HEIGHT if self.page == "practice" else 0
+
+    def keybed_rect(self):
+        """键床在 stage 上的矩形 (left, top, right, bottom)，单位是 stage 像素。"""
+        guide = self.keybed_guide()
+        return (PANEL_X + self.renderer.left, self.panel_y + TOP + guide,
+                PANEL_X + self.renderer.right, self.panel_y + self.renderer.bottom + guide)
+
+    def target_key(self) -> int | None:
+        """当前这一局要求弹的键（教学/看谱），自由练习没有目标键。"""
+        if isinstance(self.practice, TeachingRound):
+            return self.practice.target_key
+        if isinstance(self.practice, PracticeRound) and not self.practice.finished:
+            return self.practice.song.pitches[self.practice.index]
+        return None
+
+    def merge_camera(self, panel, hover, active, level):
+        """把俯视纸键盘贴进键床位置，并在上面画敲击/目标/悬停反馈。"""
+        snapshot = self.camera.snapshot
+        left, top, right, bottom = self.keybed_rect()
+        width, height = right - left, bottom - top
+        layout = self.renderer.layout
+        crop = keybed_crop(cv2, snapshot.preview,
+                           {"keybed_mm": [layout.left, layout.top,
+                                          layout.right, layout.bottom]},
+                           size=(width, height))
+        panel[top:top + height, left:left + width] = crop
+        target = self.target_key()
+        guide = self.keybed_guide()
+        for key in (*layout.white_keys, *layout.black_keys):
+            x0, y0, x1, y1 = self.renderer.key_rect(key, guide)
+            bounds = (x0 + PANEL_X, y0 + self.panel_y, x1 + PANEL_X, y1 + self.panel_y)
+            if active is not None and key.key_id == active:
+                tint_region(panel, bounds, TAP, 0.30 + 0.40 * level, TAP, 2)
+            elif target is not None and key.key_id == target:
+                tint_region(panel, bounds, (166, 233, 112), 0.38, (166, 233, 112), 3)
+            elif hover is not None and key.key_id == hover:
+                tint_region(panel, bounds, HOVER, 0.16, HOVER, 2)
+        return panel
+
+    def draw_status_strip(self, stage):
+        """合并视图下键盘下方的一条状态带（替代整块摄像头画面）。"""
+        left, top, right, bottom = self.keybed_rect()
+        y = bottom + 8
+        snapshot = self.camera.snapshot if self.camera else None
+        cv2.rectangle(stage, (left, y), (right, y + STATUS_STRIP - 8), SURFACE, cv2.FILLED)
+        cv2.rectangle(stage, (left, y), (right, y + STATUS_STRIP - 8), DIVIDER, 1)
+        label = "纸键运行中"
+        detail = []
+        if snapshot is None:
+            label = "纸键未开启"
+        elif snapshot.preview is None:
+            # 未标定/标定失败：把可读原因直接写在状态带里，别再让用户去右侧找小字。
+            label = "等待角标入镜"
+            message = (self.camera_error or snapshot.message or "").split("；")[0][:36]
+            detail.append(message)
+        else:
+            key_name = self.renderer.names[snapshot.hover] if snapshot.hover is not None else "—"
+            detail.append(f"落键 {key_name}")
+            if snapshot.depth_mm is not None:
+                channel = "3D" if snapshot.depth_channel == "world" else "图像"
+                detail.append(f"下压 {snapshot.depth_mm:.1f}mm（{channel}）")
+            if snapshot.fps:
+                detail.append(f"{snapshot.fps:.0f}fps")
+        put_text(stage, label, left + 12, y + 25, .50, TAP if snapshot else MUTED)
+        put_text(stage, "   ".join(detail), left + 130, y + 25, .48, MUTED)
+
+    def sidebar_song_bounds(self, index):
+        return sidebar_song_bounds(index)
+
+    def sidebar_controls(self):
+        """侧边栏里所有可点的矩形（模式 + 曲目 + 视图切换）。"""
+        if self.page not in PLAY_PAGES:
+            return ()
+        return (*MODE_BUTTONS, *[sidebar_song_bounds(i) for i in range(len(self.songs))],
+                VIEW_BUTTON)
+
+    def draw_sidebar(self, stage):
+        """播放页右侧常驻侧边栏：模式、曲目、视图切换。"""
+        if self.page not in PLAY_PAGES:
+            return
+        put_text(stage, "模式", SIDEBAR_LEFT + 2, 292, .56, MUTED)
+        for bounds, (mode, label) in zip(MODE_BUTTONS, MODE_LABELS):
+            current = (mode == self.page) or (mode == self.lesson_mode and self.page != "free")
+            hovered = contains(bounds, self.pointer)
+            x0, y0, x1, y1 = bounds
+            fill = (48, 47, 47) if hovered else (41, 40, 39) if current else SURFACE
+            rounded_fill(stage, bounds, 6, DIVIDER)
+            rounded_fill(stage, (x0 + 1, y0 + 1, x1 - 1, y1 - 1), 5, fill)
+            put_text(stage, label, x0 + 10, y0 + 24, .48, TAP if current else WHITE)
+        put_text(stage, "曲目", SIDEBAR_LEFT + 2, 458, .56, MUTED)
+        active_title = self.practice.song.title if self.practice is not None else ""
+        for index, song in enumerate(self.songs):
+            bounds = sidebar_song_bounds(index)
+            hovered = contains(bounds, self.pointer)
+            current = song.title == active_title
+            x0, y0, x1, y1 = bounds
+            if hovered or current:
+                rounded_fill(stage, bounds, 6, HOVER if hovered else SURFACE)
+            put_text(stage, song.title, x0 + 10, y0 + 22, .44,
+                     TAP if current else WHITE if hovered else MUTED)
+        hovered = contains(VIEW_BUTTON, self.pointer)
+        rounded_fill(stage, VIEW_BUTTON, 6, DIVIDER)
+        rounded_fill(stage, (VIEW_BUTTON[0] + 1, VIEW_BUTTON[1] + 1,
+                            VIEW_BUTTON[2] - 1, VIEW_BUTTON[3] - 1), 5,
+                     (48, 47, 47) if hovered else SURFACE)
+        label = "视图：合并" if self.view_mode == "merged" else "视图：分屏"
+        put_text(stage, label, VIEW_BUTTON[0] + 10, VIEW_BUTTON[1] + 25, .46,
+                 TAP if hovered else WHITE)
+
     def camera_preview_rect(self):
         """摄像头预览在 stage 上的目标矩形 (left, top, width, height)。
 
-        左边界和宽度与上方键盘图形完全一致。CameraPlay 输出的预览已把键床
+        左边界和宽度与键盘图形完全一致。CameraPlay 输出的预览已把键床
         重投影到画布左右边缘，所以两幅图的左右边框、同列琴键的横向位置都会重合。
         """
         left = PANEL_X + self.renderer.left
@@ -276,30 +428,67 @@ class GameView:
         elif snapshot.preview is not None:
             self.draw_button(stage, CALIBRATE_BUTTON, "标定琴键")
         # 练习/教学结束时会显示成绩表或节拍分析，内容可能延伸到面板下半部，
-        # 这时不画预览，避免把结果遮挡住。
+        # 这时不画预览也不画状态带，避免把结果遮挡住。
         show_result = (self.page in ("practice", "teaching") and self.practice is not None
                        and self.practice.finished)
-        if not show_result:
-            left, top, width, height = self.camera_preview_rect()
-            if snapshot is not None and snapshot.preview is not None:
-                # 摄像头画面铺满预留框，宽度与键盘一致
-                preview = cv2.resize(snapshot.preview, (width, height),
-                                     interpolation=cv2.INTER_AREA)
-                stage[top:top+height, left:left+width] = preview
-                cv2.rectangle(stage, (left - 1, top - 1), (left + width, top + height),
-                              DIVIDER, 1, cv2.LINE_AA)
-            else:
-                # 未开启纸键时也保留这块位置（占位框），页面布局不会忽高忽低。
-                rounded_fill(stage, (left, top, left + width, top + height), 10, (28, 28, 29))
-                cv2.rectangle(stage, (left, top), (left + width, top + height),
-                              DIVIDER, 1, cv2.LINE_AA)
-                put_text(stage, "开启纸键后，这里实时显示琴键纸画面",
-                         left + 18, top + 30, .58, MUTED)
+        if show_result:
+            return
+        if self.merged_active:
+            # 合并视图下键盘本身就是摄像头画面，下方只留一条状态带。
+            self.draw_status_strip(stage)
+            return
+        left, top, width, height = self.camera_preview_rect()
+        if snapshot is not None and snapshot.preview is not None:
+            # 摄像头画面铺满预留框，宽度与键盘一致
+            preview = cv2.resize(snapshot.preview, (width, height),
+                                 interpolation=cv2.INTER_AREA)
+            stage[top:top+height, left:left+width] = preview
+            cv2.rectangle(stage, (left - 1, top - 1), (left + width, top + height),
+                          DIVIDER, 1, cv2.LINE_AA)
+        else:
+            # 未开启纸键时也保留这块位置（占位框），页面布局不会忽高忽低。
+            rounded_fill(stage, (left, top, left + width, top + height), 10, (28, 28, 29))
+            cv2.rectangle(stage, (left, top), (left + width, top + height),
+                          DIVIDER, 1, cv2.LINE_AA)
+            put_text(stage, "开启纸键后，这里实时显示琴键纸画面",
+                     left + 18, top + 30, .58, MUTED)
         text = snapshot.message if snapshot else self.camera_error or "A3琴键纸四角入镜"
         if self.camera and self.camera.stop_event.is_set():
             text = "正在关闭摄像头"
-        for index, line in enumerate(wrap(text, width=11)[:12]):
-            put_text(stage, line, 959, 441 + 22 * index, .44, MUTED)
+        # 提示文字挪到预览下方：右侧那一列现在是常驻侧边栏，不能再往那儿写字。
+        for index, line in enumerate(wrap(text, width=28)[:2]):
+            put_text(stage, line, left + 2, top + height + 26 + 22 * index, .46, MUTED)
+
+    def poll_camera(self):
+        """取出摄像头线程产出的敲击；页面切换不停线程。"""
+        camera = self.camera
+        if camera is None:
+            return
+        if not camera.thread.is_alive():
+            self.camera_error = camera.snapshot.message if camera.snapshot.failed else ""
+            self.camera = None
+            return
+        while True:
+            try:
+                event = camera.taps.get_nowait()
+            except Empty:
+                break
+            if not camera.stop_event.is_set():
+                self.accept_tap(event, camera=True)
+
+    def switch_mode(self, mode):
+        """侧边栏切模式：不离开播放页，也不重启摄像头。"""
+        self.lesson_mode = mode
+        if mode == "free":
+            self.enter("free")
+            return
+        if self.page == mode and self.practice is not None:
+            return
+        index = 0
+        if self.practice is not None:
+            index = next((i for i, song in enumerate(self.songs)
+                          if song.title == self.practice.song.title), 0)
+        self.choose_song(index)
 
     def move_song_focus(self, direction):
         if not self.songs:
@@ -319,13 +508,17 @@ class GameView:
         self.focus_index = index + 1
 
     def _content_bottom(self) -> int:
-        """键盘面板里“真正有内容”的底部，用来决定预览贴多近。
+        """键盘面板里“真正有内容”的底部，用来决定下方还能放什么。
 
         renderer.bottom 只是琴键下沿；下面还有进度线/提示文字：
         - 练习页成绩条把键盘整体下移 SCORE_HEIGHT，且提示文字已关闭；
         - 教学页在琴键下方还有一行“弹亮起的 xx”的指引用文字；
         - 自由页只有一行快捷键提示。
+        合并视图下键盘下方只留一条状态带，所以内容底部就是键床下沿 + 状态带。
         """
+        guide = self.keybed_guide()
+        if self.merged_active:
+            return self.renderer.bottom + guide + STATUS_STRIP
         if self.page == "practice":
             return self.renderer.bottom + SCORE_HEIGHT
         if self.page == "teaching":
@@ -339,7 +532,9 @@ class GameView:
         上下留白对称，避免上半太空、下半挤成一团；预览始终紧贴面板内容
         下方，不再在键盘和画面之间留出一条莫名其妙的空白带。
         """
-        visible = self._content_bottom() + CAMERA_PREVIEW_GAP + CAMERA_PREVIEW_HEIGHT
+        visible = self._content_bottom()
+        if not self.merged_active:
+            visible += CAMERA_PREVIEW_GAP + CAMERA_PREVIEW_HEIGHT
         return max(0, (STAGE_HEIGHT - visible) // 2)
 
     def key_under_pointer(self):
@@ -415,14 +610,22 @@ class GameView:
             panel = practice_frame(self.renderer, self.practice, hover, active, level,
                                    self.renderer.shortcuts, score_age)
         elif self.page == "teaching":
-            panel = teaching_frame(self.renderer, self.practice, hover, active, level)
+            panel = teaching_frame(self.renderer, self.practice, hover, active, level,
+                                   hint=not self.merged_active)
         else:
             panel = self.renderer.frame(0, 0, active, hover, level,
-                                        shortcuts=self.renderer.shortcuts)
+                                        shortcuts=self.renderer.shortcuts,
+                                        footer=not self.merged_active)
 
         stage = self.background.copy()
         height = panel.shape[0]
         stage[panel_y:panel_y + height, PANEL_X:PANEL_X + WIDTH] = panel
+        show_result = (self.page in ("practice", "teaching") and self.practice is not None
+                       and self.practice.finished)
+        # 合并视图：把摄像头拍到的纸键盘贴进键床位置，并在上面画反馈。
+        # 这样屏幕上只有一套键盘（拍照的那套），不再“上面矢量、下面照片”并排两套。
+        if self.merged_active and not show_result:
+            self.merge_camera(stage, hover, active, level)
         back_label = "返回选曲" if self.practice is not None else "返回主页"
         self.draw_button(stage, HOME_BUTTON, back_label)
         if self.page == "practice":
@@ -434,6 +637,7 @@ class GameView:
             title = "再学一次" if self.practice.finished else "从头练习"
             self.draw_button(stage, ROUND_BUTTON, title, primary=True)
         self.draw_camera(stage)
+        self.draw_sidebar(stage)
         if self.camera is None and self.sound.error:
             put_text(stage, "音频输出不可用", 20, 777, .52, TAP)
         return stage
@@ -545,25 +749,6 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
                                  on_note=view.play_camera_note)
         view.camera.thread.start()
 
-    def poll_camera():
-        camera = view.camera
-        if camera is None:
-            return
-        if view.page not in PLAY_PAGES:
-            camera.stop_event.set()
-        if not camera.thread.is_alive():
-            view.camera_error = camera.snapshot.message if camera.snapshot.failed else ""
-            view.camera = None
-            # 界面音频流从未关闭，摄像头退出时不需要重建。
-            return
-        while True:
-            try:
-                event = camera.taps.get_nowait()
-            except Empty:
-                break
-            if not camera.stop_event.is_set():
-                view.accept_tap(event, camera=True)
-
     def activate_at_pointer():
         now = perf_counter()
         if view.page == "library":
@@ -572,7 +757,8 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
             for index, bounds in enumerate(SONG_BUTTONS[:len(view.songs)]):
                 if contains(bounds, view.pointer):
                     view.choose_song(index)
-                    if messagebox.askyesno(
+                    # 摄像头已经在跑就别再问一次：直接接着用，省掉重开与重识别的等待。
+                    if view.camera is None and messagebox.askyesno(
                         title="选择演奏方式",
                         message=f"《{view.practice.song.title}》\n\n是否开启摄像头，使用纸键演奏？",
                         detail="选「是」后，请让琴键纸四个角标入镜，再点击「标定琴键」。"
@@ -583,6 +769,19 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
                         toggle_camera()
                     break
             return
+        if view.page in PLAY_PAGES:
+            # 侧边栏优先：它和其余按钮不重叠，先判它可以让逻辑更直白。
+            for bounds, (mode, _label) in zip(MODE_BUTTONS, MODE_LABELS):
+                if contains(bounds, view.pointer):
+                    view.switch_mode(mode)
+                    return
+            for index in range(len(view.songs)):
+                if contains(sidebar_song_bounds(index), view.pointer):
+                    view.choose_song(index)
+                    return
+            if contains(VIEW_BUTTON, view.pointer):
+                view.view_mode = "split" if view.view_mode == "merged" else "merged"
+                return
         if view.page != "home":
             if contains(HOME_BUTTON, view.pointer):
                 view.enter("library" if view.practice is not None else "home")
@@ -665,7 +864,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
 
     def tick():
         nonlocal viewport, image, next_frame, backdrop_image, backdrop_size
-        poll_camera()
+        view.poll_camera()
         size = canvas.winfo_width(), canvas.winfo_height()
         if min(size) < 32:
             next_frame = root.after(24, tick)

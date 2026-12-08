@@ -35,7 +35,7 @@ class TeachingRound:
             attempt.wrong_count += 1
 
 
-def teaching_frame(renderer, lesson, hovered_key, active_key, tap_level):
+def teaching_frame(renderer, lesson, hovered_key, active_key, tap_level, *, hint=True):
     if lesson.finished:
         return rhythm_frame(renderer, lesson)
 
@@ -45,7 +45,11 @@ def teaching_frame(renderer, lesson, hovered_key, active_key, tap_level):
         mode=f"跟灯教学 · {lesson.song.title}",
         shortcuts=renderer.shortcuts,
         target_key=target,
+        footer=hint,
     )
+    if not hint:
+        # 合并视图里目标键直接在纸键盘上高亮，不再占用键盘下方那一条（那里是状态带）。
+        return frame
     if lesson.index > 0 and lesson.song.pitches[lesson.index - 1] == target:
         instruction = f"再弹一次亮起的 {renderer.names[target]}"
     else:

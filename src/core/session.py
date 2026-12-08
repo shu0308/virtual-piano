@@ -44,6 +44,9 @@ class PianoSession:
             gap_reset_s=float(vision_cfg.get("world_depth_gap_s", 0.35)),
         )
         self.depth_source = str((config.get("detector") or {}).get("depth_source", "auto"))
+        # 最近一帧五指的下压深度（毫米）与所用口径，供界面状态条显示。
+        self.last_depths: dict[tuple[str, str], float] = {}
+        self.last_depth_channel = "image"
         self.judge = Judge(track, offset_ms=config.get("offset_ms", 0))
         if not synth.clock.started:
             raise RuntimeError("Start the audio clock before opening a session")
@@ -58,6 +61,7 @@ class PianoSession:
         if frame.ts < self.epoch:
             return []
         hands = []
+        self.last_depths = {}
         for hand in frame.hands:
             # 一次性把 21 个点做单应性，比逐点调用快得多。
             xs = (1.0 - hand.landmarks[:, 0]) if mirrored else hand.landmarks[:, 0]
@@ -70,6 +74,9 @@ class PianoSession:
             depths = {}
             if self.depth_source != "image" and score >= 0.35:
                 depths = self._depth.depths(getattr(hand, "world", None), side, frame.ts)
+            self.last_depths.update({(side.lower(), finger): value
+                                     for finger, value in depths.items()})
+            self.last_depth_channel = "world" if depths else "image"
             points = []
             for idx, ((x, y, z), confidence, desk_pt) in enumerate(
                 zip(hand.landmarks, hand.visibility, desk)

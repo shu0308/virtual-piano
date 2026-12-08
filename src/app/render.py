@@ -76,6 +76,24 @@ def blend(color, accent, amount):
     return tuple(round(base + (target - base) * amount) for base, target in zip(color, accent))
 
 
+def tint_region(canvas, bounds, color, alpha, border=None, thickness=2):
+    """把一块矩形区域按 alpha 混色，可选描边。
+
+    “合并视图”里把摄像头拍到的纸键盘直接当主键盘用，敲击/目标/悬停的反馈就靠
+    在对应琴键上盖这层半透明色——不再另画一套矢量键盘。
+    """
+    x0, y0, x1, y1 = (int(round(v)) for v in bounds)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(canvas.shape[1], x1), min(canvas.shape[0], y1)
+    if x1 <= x0 or y1 <= y0:
+        return
+    region = canvas[y0:y1, x0:x1]
+    mix = np.rint(region * (1.0 - alpha) + np.asarray(color, dtype=np.float64) * alpha)
+    canvas[y0:y1, x0:x1] = np.clip(mix, 0, 255).astype(np.uint8)
+    if border is not None:
+        cv2.rectangle(canvas, (x0, y0), (x1 - 1, y1 - 1), border, thickness)
+
+
 def gradient(top, bottom, height):
     return np.linspace(top, bottom, height).astype(np.uint8)[:, None, :]
 
@@ -107,6 +125,18 @@ class PianoRenderer:
             self.layout.top + (y - TOP) / self.scale,
         )
         return self.layout.key_at(point)
+
+    def key_rect(self, key: KeyRegion, guide: int = 0):
+        """某个琴键在当前画布上的矩形 (left, top, right, bottom)。
+
+        guide：练习页在键盘上方插了一条成绩带，键盘整体下移 SCORE_HEIGHT。
+        合并视图要靠这个矩形把摄像头画面裁到与琴键完全重合的位置。
+        """
+        left = self.left + round((key.left - self.layout.left) * self.scale)
+        right = self.left + round((key.right - self.layout.left) * self.scale) - 2
+        top = TOP + guide + round((self.layout.top - self.layout.top) * self.scale)
+        bottom = TOP + guide + round((key.bottom - self.layout.top) * self.scale)
+        return left, top, right, bottom
 
     def draw_key(self, canvas, key: KeyRegion, press: float, hovered: bool, shortcut: str,
                  target: bool):
