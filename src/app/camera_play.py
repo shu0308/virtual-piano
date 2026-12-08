@@ -352,7 +352,8 @@ class CameraPlay:
                 fps = frame_count / (last_frame - interval_start)
                 frame_count, interval_start = 0, last_frame
             height, width = frame.shape[:2]
-            if calibration is not None and calibration.meta["image_size"] != [width, height]:
+            if (calibration is not None and "image_size" in calibration.meta
+                    and calibration.meta["image_size"] != [width, height]):
                 calibration = session = chart = tap = None
                 focus.reset()
                 finished = False
@@ -383,7 +384,10 @@ class CameraPlay:
                     self.depth_source = str(song or "auto")
                     if session is not None:
                         session.depth_source = self.depth_source
-                        session.image_depth_gain = 1.0 if self.depth_source == "image" else self.image_gain
+                        # 真正生效的是检测器上的增益（session 只在构造时同步一次）
+                        gain = 1.0 if self.depth_source == "image" else self.image_gain
+                        session.image_depth_gain = gain
+                        session.detector.image_depth_gain = gain
                     print(f"[depth] 切换到 {self.depth_source} 口径", flush=True)
                 elif command == "round" and calibration is not None:
                     chart = song_track(song) if song is not None else None
