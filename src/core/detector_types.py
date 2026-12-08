@@ -26,6 +26,9 @@ class Landmark:
     # 该点处“图像归一化 y 的 1 个单位”等于多少毫米（由单应性给出）。
     # 检测器用它把像素深度换算成毫米，避免近处/远处灵敏度不一致。
     depth_scale_mm: float = 400.0
+    # 与机位角度无关的下压深度（毫米，来自手部 3D 世界坐标的掌面法向投影）。
+    # 为 None 时检测器退回上面的“图像纵坐标 × depth_scale_mm”口径。
+    press_mm: float | None = None
 
     @property
     def is_trustworthy(self) -> bool:

@@ -1,0 +1,294 @@
+"""无头渲染各页面到 _output/pages/：不开窗口、不开声卡、不接摄像头。
+
+页面状态全部靠改 GameView 的属性驱动（page / practice / camera / focus_index），
+不需要真的起 tkinter 或摄像头线程。渲染路径与 App 的 tick() 一致：
+GameView.frame() 出图 → 需要时缩放到 Viewport 尺寸 → cv2.imwrite。
+
+用法（仓库根目录，PYTHONPATH 已指向仓库根）::
+
+    & $py -X utf8 tools\\night\\render_pages.py
+    & $py -X utf8 tools\\night\\render_pages.py --window 1440x900 --tilt 35 --out _output/pages
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from queue import SimpleQueue
+import sys
+from time import perf_counter
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+for _entry in (str(ROOT), str(Path(__file__).resolve().parent)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+import fake_camera  # noqa: E402 - 同目录模块，路径要先就位
+from src.app.game_window import (  # noqa: E402
+    PANEL_X, STAGE_HEIGHT, STAGE_WIDTH, GameView, Viewport,
+)
+from src.app.practice import SCORE_HEIGHT  # noqa: E402
+from src.app.render import TOP as KEYBED_TOP, PianoRenderer  # noqa: E402
+from src.core.types import TapEvent  # noqa: E402
+
+DEFAULT_WINDOW = (1440, 900)
+DEFAULT_OUT = ROOT / "_output" / "pages"
+CAMERA_FRAME_SIZE = (1280, 720)
+DEFAULT_TILT = 35.0
+BORDER_BGR = (60, 200, 255)  # draw_overlay 画键床外框的颜色，量对齐就靠它
+UNINITIALISED = "让纸上四个角标全部入镜，再点击「标定琴键」"
+
+
+# --------------------------------------------------------------------------
+# 假对象：声卡 / 摄像头线程
+# --------------------------------------------------------------------------
+
+
+class StubSound:
+    """PianoSound 的最小替身：不打开声卡，只记录被弹了哪些键。"""
+
+    def __init__(self) -> None:
+        self.stream = None
+        self.error = False
+        self.played: list[int] = []
+
+    def play(self, key_id: int, *_args, **_kwargs) -> None:
+        self.played.append(int(key_id))
+
+    def close(self) -> None:
+        self.stream = None
+
+
+def fake_camera_state(snapshot, *, alive: bool = True, stopping: bool = False):
+    """GameView.draw_camera 用到的字段都齐了：snapshot / stop_event / commands / thread。"""
+    return SimpleNamespace(
+        snapshot=snapshot,
+        stop_event=SimpleNamespace(is_set=lambda: stopping),
+        commands=SimpleQueue(),
+        thread=SimpleNamespace(is_alive=lambda: alive),
+    )
+
+
+# --------------------------------------------------------------------------
+# 渲染与量测
+# --------------------------------------------------------------------------
+
+
+def render_page(view: GameView, viewport: Viewport, now: float):
+    """渲染整页，返回 (贴到 viewport 尺寸的成图, 缩放前的原生舞台)。
+
+    GameView.frame() 只有 home 页会按 viewport 出图；library 与各演奏页返回的是
+    1120×1024 的舞台，缩放这一步在 App 里由 tick() 做，这里照抄。
+    """
+    stage = view.frame(now=now, viewport=viewport)
+    native = stage
+    if stage.shape[:2] != (viewport.height, viewport.width):
+        interpolation = cv2.INTER_AREA if viewport.width < STAGE_WIDTH else cv2.INTER_CUBIC
+        stage = cv2.resize(stage, (viewport.width, viewport.height),
+                           interpolation=interpolation)
+    return stage, native
+
+
+def border_columns(image: np.ndarray):
+    """图里键床外框颜色的像素横坐标范围（draw_overlay 画的黄色外框）。"""
+    blue = image[:, :, 0].astype(np.int16)
+    green = image[:, :, 1].astype(np.int16)
+    red = image[:, :, 2].astype(np.int16)
+    mask = ((np.abs(blue - BORDER_BGR[0]) <= 25)
+            & (np.abs(green - BORDER_BGR[1]) <= 25) & (red >= 230))
+    columns = np.nonzero(mask)[1]
+    if columns.size == 0:
+        return None
+    return int(columns.min()), int(columns.max())
+
+
+def save_png(path: Path, image: np.ndarray) -> None:
+    ok, buffer = cv2.imencode(".png", image)
+    if not ok:
+        raise RuntimeError(f"PNG 编码失败：{path}")
+    buffer.tofile(str(path))  # tofile 走 Python 文件接口，中文路径没问题
+
+
+def page_metrics(name: str, path: Path, view: GameView, renderer: PianoRenderer,
+                 image: np.ndarray, native: np.ndarray, *, drawn: bool) -> dict:
+    height, width = image.shape[:2]
+    left, top, rect_width, rect_height = view.camera_preview_rect()
+    snapshot = view.camera.snapshot if view.camera is not None else None
+    keyboard = [PANEL_X + renderer.left, PANEL_X + renderer.right]
+    detected = border_columns(native)
+    return {
+        "file": str(path),
+        "page": view.page,
+        "size": [int(width), int(height)],
+        "std": round(float(image.std()), 2),
+        "non_blank": bool(image.std() > 5),
+        "camera": view.camera is not None,
+        "calibrated": None if snapshot is None else bool(snapshot.calibrated),
+        "camera_preview_drawn": bool(drawn),
+        "camera_preview_rect": [int(left), int(top), int(rect_width), int(rect_height)],
+        "renderer_box": {
+            "left": int(renderer.left), "right": int(renderer.right),
+            "top": int(KEYBED_TOP), "bottom": int(renderer.bottom),
+        },
+        # 预览矩形与键盘左右边界（按相机预览矩形的定义直接算，恒为 0）
+        "rect_vs_keyboard_px": [int(left - keyboard[0]), int(left + rect_width - keyboard[1])],
+        # 真正的像素量测：图里黄框的实际列范围 vs 键盘左右边界
+        "preview_border_px": {
+            "detected": list(detected) if detected else None,
+            "keyboard": keyboard,
+            "diff": ([detected[0] - keyboard[0], detected[1] - keyboard[1]]
+                     if detected else None),
+        },
+    }
+
+
+# --------------------------------------------------------------------------
+# 各页面状态
+# --------------------------------------------------------------------------
+
+
+def home_page(renderer, sound):
+    view = GameView(renderer, sound, "home")
+    view.focus_index = 0  # 键盘 Tab 焦点停在“跟灯教学”，和刚启动时一致
+    return view, perf_counter(), False
+
+
+def library_page(renderer, sound, mode: str):
+    view = GameView(renderer, sound, "home")
+    view.open_library(mode)  # lesson_mode = mode; page = "library"
+    return view, perf_counter(), False
+
+
+def free_page(renderer, sound, snapshot, *, drawn: bool = True):
+    view = GameView(renderer, sound, "free")
+    view.camera = fake_camera_state(snapshot)
+    return view, perf_counter(), drawn
+
+
+def practice_page(renderer, sound, snapshot):
+    view = GameView(renderer, sound, "home")
+    view.open_library("practice")
+    view.choose_song(0)  # 小星星：page="practice"，practice=PracticeRound
+    view.camera = fake_camera_state(snapshot)
+    # 真弹对 3 个音，成绩条与乐谱进度都是真状态；最后一音留在“按下中”，
+    # now 取 flash_at+0.06 让高亮定在可复现的亮度上（FLASH_SECONDS=0.26）。
+    for index in range(3):
+        view.accept_tap(TapEvent(0.0, 1, view.practice.song.pitches[index], .8, 1.0))
+    return view, view.flash_at + 0.06, True
+
+
+def teaching_page(renderer, sound, snapshot):
+    view = GameView(renderer, sound, "home")
+    view.open_library("teaching")
+    view.choose_song(0)
+    view.camera = fake_camera_state(snapshot)
+    # 弹对第 1 个音 → index=1，目标音与前一个相同，页面会显示“再弹一次亮起的 C4”
+    view.accept_tap(TapEvent(0.0, 1, view.practice.song.pitches[0], .8, 1.0))
+    return view, view.flash_at + 1.0, True  # 1s > FLASH_SECONDS，画面里不留闪光
+
+
+# --------------------------------------------------------------------------
+# 主流程
+# --------------------------------------------------------------------------
+
+
+def parse_window(value: str) -> tuple[int, int]:
+    width, _, height = value.lower().partition("x")
+    return int(width), int(height)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="无头渲染虚拟钢琴各页面")
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--window", default=f"{DEFAULT_WINDOW[0]}x{DEFAULT_WINDOW[1]}",
+                        help="窗口尺寸，决定 Viewport（默认 1440x900）")
+    parser.add_argument("--tilt", type=float, default=DEFAULT_TILT, help="合成纸面倾斜角")
+    args = parser.parse_args(argv)
+
+    started = perf_counter()
+    out = args.out if args.out.is_absolute() else ROOT / args.out
+    out.mkdir(parents=True, exist_ok=True)
+
+    config = fake_camera.load_config()
+    paper = config["keyboard_paper"]
+    renderer = PianoRenderer(config)
+    sound = StubSound()
+    viewport = Viewport.fit(*parse_window(args.window))
+
+    # 合成相机 + 真实检测标定（reproj_err_px 不达标会在 synthetic_camera 里断言失败）
+    frame, calibration = fake_camera.synthetic_camera(
+        size=CAMERA_FRAME_SIZE, tilt_deg=args.tilt)
+    error = float(calibration.reproj_err_px)
+    print(f"[calib] 合成相机 tilt={args.tilt}° 重投影={error:.3f}px "
+          f"markers={len(calibration.meta['marker_ids'])}", flush=True)
+
+    calibrated_snapshot = fake_camera.fake_snapshot(
+        calibration, paper, frame, calibrated=True, hover=12,
+        message=f"已标定（重投影 {error:.2f}px），可以敲击琴键纸",
+    )
+    raw_snapshot = fake_camera.fake_snapshot(
+        calibration, paper, frame, calibrated=False, hover=None, message=UNINITIALISED,
+    )
+
+    jobs = (
+        ("01_home", lambda: home_page(renderer, sound)),
+        ("02_library_practice", lambda: library_page(renderer, sound, "practice")),
+        ("03_library_teaching", lambda: library_page(renderer, sound, "teaching")),
+        ("04_free_未标定", lambda: free_page(renderer, sound, raw_snapshot)),
+        ("05_free_已标定", lambda: free_page(renderer, sound, calibrated_snapshot)),
+        ("06_practice", lambda: practice_page(renderer, sound, calibrated_snapshot)),
+        ("07_teaching", lambda: teaching_page(renderer, sound, calibrated_snapshot)),
+    )
+
+    records = []
+    for name, build in jobs:
+        view, now, drawn = build()
+        image, native = render_page(view, viewport, now)
+        path = out / f"{name}.png"
+        save_png(path, image)
+        records.append(page_metrics(name, path, view, renderer, image, native, drawn=drawn))
+        print(f"[page] {name}.png {image.shape[1]}x{image.shape[0]} "
+              f"std={records[-1]['std']:.1f} camera={records[-1]['camera']}", flush=True)
+
+    summary = {
+        "python": sys.executable,
+        "viewport": {"x": viewport.x, "y": viewport.y,
+                     "width": viewport.width, "height": viewport.height},
+        "stage": {"width": STAGE_WIDTH, "height": STAGE_HEIGHT},
+        "resize_scale": round(viewport.width / STAGE_WIDTH, 4),
+        "score_band_height": SCORE_HEIGHT,
+        "camera": {
+            "frame_size": list(CAMERA_FRAME_SIZE),
+            "tilt_deg": float(args.tilt),
+            "reproj_err_px": round(error, 4),
+            "markers": sorted(int(k) for k in calibration.meta["marker_ids"]),
+            "healthy": bool(calibration.is_healthy),
+            "message_calibrated": calibrated_snapshot.message,
+            "message_raw": raw_snapshot.message,
+        },
+        "checks": {
+            "images": len(records),
+            "all_viewport_sized": all(
+                tuple(record["size"]) == (viewport.width, viewport.height)
+                for record in records),
+            "min_std": min(record["std"] for record in records),
+            "reproj_err_px": round(error, 4),
+            "reproj_ok": bool(error < fake_camera.MAX_REPROJ_ERR_PX),
+        },
+        "images": records,
+        "elapsed_s": round(perf_counter() - started, 2),
+    }
+    (out / "summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+    print(f"[done] {len(records)} 张图 → {out}  ({summary['elapsed_s']}s)", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -21,6 +21,7 @@ from __future__ import annotations  # 延迟解析类型注解
 from collections import Counter  # 统计按下期间指尖落在各个键上的帧数
 from dataclasses import dataclass, field  # 数据类，描述按压过程与跟踪器
 from enum import Enum  # 跟踪器状态用枚举
+from math import isfinite  # 判断 3D 深度是否有效
 
 from .config import DETECTOR_CONFIG, NUM_KEYS, DetectorConfig  # 检测参数与键数
 from .keyboard import DEFAULT_LAYOUT, KeyboardLayout  # 25 键布局
@@ -75,7 +76,10 @@ class _Tracker:  # 指尖跟踪状态
     last_seen: float | None = None  # 最近一次出现在画面中的时刻
     cooldown_until: float = -1e9  # 冷却截止时刻，丢弃后短时间内不再触发
     warmup: int = 0  # 还剩多少帧用于建立静止基线
-    warmup_min_y: float | None = None  # 预热期间见过的最高指尖位置（y 最小）
+    warmup_min_y: float | None = None  # 预热期间见过的最小“深度原值”（=最抬起）
+    # 深度口径：world（3D 世界坐标掌面法向投影）或 image（图像纵坐标）。
+    # 两者单位不同，切换时必须重置基线与速度，否则会凭空造出一次下压。
+    channel: str = "image"
 
 
 class TapDetector:  # 敲击检测器：逐帧输入，事件输出
@@ -233,17 +237,28 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         valid = self._is_valid(tip)  # 判断指尖样本是否可信
         if valid and tracker.last_t is not None and now <= tracker.last_t:  # 时间没有前进（重复帧/乱序）
             return None  # 忽略该样本，避免除零与状态错乱
-        if tracker.rest_y is None:  # 首次看到这个指尖 / 断流后重建
-            tracker.rest_y = tip.y  # 先用当前高度占位，预热期会继续修正
-        # 深度换算成毫米：同一个归一化深度，在画面近处和远处对应的真实位移差很多。
-        # depth_scale_mm 由单应性按指尖像素位置给出；缺失时用 400mm/单位兜底。
-        scale = float(getattr(tip, "depth_scale_mm", 400.0) or 400.0)
-        if not (50.0 <= scale <= 5000.0):
-            scale = 400.0
-        depth = (tip.y - tracker.rest_y) * scale  # 正值表示比静止位置更靠下（按下方向）
+        raw, scale, channel = self._depth_channel(tip)  # 本次使用哪个深度口径
+        if tracker.channel != channel:  # 口径切换（例如 3D 世界坐标时有时无）
+            # 两套口径的单位不可比，旧基线/旧速度/未闭合按压全部作废。
+            tracker.channel = channel
+            tracker.rest_y = None
+            tracker.warmup = cfg.baseline_warmup_frames
+            tracker.warmup_min_y = None
+            tracker.prev_t = None
+            tracker.prev_depth = None
+            tracker.last_t = None
+            tracker.last_depth = None
+            tracker.smooth_v = 0.0
+            tracker.state = _State.IDLE
+            tracker.press = None
+        if tracker.rest_y is None:  # 首次看到这个指尖 / 断流后重建 / 刚换口径
+            tracker.rest_y = raw  # 先用当前值占位，预热期会继续修正
+        # 深度换算成毫米：world 口径已经是毫米（scale=1）；image 口径要按指尖
+        # 所在位置把归一化 y 换算成毫米（近处/远处灵敏度不同）。
+        depth = (raw - tracker.rest_y) * scale  # 正值表示比静止位置更靠下（按下方向）
         velocity = self._velocity(tracker, now, depth, valid)  # 计算平滑后的纵向速度
         if tracker.state is _State.IDLE:  # 空闲状态：寻找“按下开始”
-            event = self._handle_idle(tracker, now, tip, depth, velocity, valid, scale)  # 空闲态处理
+            event = self._handle_idle(tracker, now, tip, raw, depth, velocity, valid, scale)  # 空闲态处理
         else:  # 按压中：寻找“回弹结束”或“判定为滑音”
             event = self._handle_pressing(tracker, now, tip, depth, velocity, valid)  # 按压态处理
         if not valid:  # 无效样本不更新插值/速度历史
@@ -258,18 +273,37 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         tracker.smooth_v = velocity  # 保存平滑速度
         return event  # 返回事件
 
-    def _handle_idle(self, tracker: _Tracker, now: float, tip: Landmark, depth: float, velocity: float, valid: bool, scale: float) -> TapEvent | None:  # 空闲态逻辑
+    def _depth_channel(self, tip: Landmark) -> tuple[float, float, str]:  # 选择深度口径
+        """返回 (深度原值, 每单位多少毫米, 口径名)。
+
+        - ``world``：`Landmark.press_mm` 由 session 用 MediaPipe 手部世界坐标
+          （掌面法向投影）算好，单位已经是毫米，**与相机摆放角度无关**；
+        - ``image``：退回改动前的口径——归一化图像 y × `depth_scale_mm`。
+          它在斜机位下测的其实是“指尖在纸面上的投影位移”，灵敏度随俯角漂移
+          （量化结果见 `tools/night/tilt_model.py`）。
+        """
+        press = getattr(tip, "press_mm", None)
+        if press is not None:
+            value = float(press)
+            if isfinite(value):
+                return value, 1.0, "world"
+        scale = float(getattr(tip, "depth_scale_mm", 400.0) or 400.0)
+        if not (50.0 <= scale <= 5000.0):
+            scale = 400.0
+        return float(tip.y), scale, "image"
+
+    def _handle_idle(self, tracker: _Tracker, now: float, tip: Landmark, raw: float, depth: float, velocity: float, valid: bool, scale: float) -> TapEvent | None:  # 空闲态逻辑
         """空闲态：更新基线，并在满足条件时进入按压态。"""
         cfg = self._config  # 参数别名
         if tracker.rest_y is None:  # 理论防御：基线还没建立
             return None  # 本帧无法判断
         # 预热：刚看到指尖时，用户可能已经把手指按在纸上。
         # 如果直接把第一帧当“静止高度”，之后永远压不到阈值（基线太低）。
-        # 先观察几帧，取最高点（y 最小）作为悬停基线，再开始判定。
+        # 先观察几帧，取最抬起的那一帧作为悬停基线，再开始判定。
         if tracker.warmup > 0:
             if valid:
-                if tracker.warmup_min_y is None or tip.y < tracker.warmup_min_y:
-                    tracker.warmup_min_y = tip.y
+                if tracker.warmup_min_y is None or raw < tracker.warmup_min_y:
+                    tracker.warmup_min_y = raw
                 tracker.rest_y = tracker.warmup_min_y
                 tracker.warmup -= 1
             return None
@@ -278,12 +312,12 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         # 基线要能跟手整体上下移动，但必须“上快下慢”：
         # - 手指抬得比基线还高（> baseline_lift_mm）：说明基线估计偏低，快速跟上去；
         # - 手指在基线附近/略低：慢慢跟，避免把真正的下压当成基线漂移吃掉。
-        lift_mm = (tracker.rest_y - tip.y) * scale
+        lift_mm = (tracker.rest_y - raw) * scale
         if lift_mm > cfg.baseline_lift_mm:
-            tracker.rest_y += cfg.baseline_fast_alpha * (tip.y - tracker.rest_y)
+            tracker.rest_y += cfg.baseline_fast_alpha * (raw - tracker.rest_y)
         elif depth < cfg.press_depth_enter * 0.5:
-            tracker.rest_y += cfg.baseline_alpha * (tip.y - tracker.rest_y)
-        depth = (tip.y - tracker.rest_y) * scale  # 基线变化后按毫米重算深度
+            tracker.rest_y += cfg.baseline_alpha * (raw - tracker.rest_y)
+        depth = (raw - tracker.rest_y) * scale  # 基线变化后按毫米重算深度
         if now < tracker.cooldown_until:  # 仍处于丢弃后的冷却期
             return None  # 暂不接受新按压
         if tracker.prev_depth is None:  # 没有相邻的上一帧观测

@@ -127,7 +127,9 @@ class HandTracker:
 
         result = self._landmarker.detect_for_video(mp_image, ms)
         hands: list[Hand] = []
-        for landmarks, categories in zip(result.hand_landmarks, result.handedness):
+        world_hands = list(getattr(result, "hand_world_landmarks", []) or [])
+        for index, (landmarks, categories) in enumerate(zip(result.hand_landmarks,
+                                                            result.handedness)):
             arr = np.array(
                 [[lm.x, lm.y, getattr(lm, "z", 0.0) or 0.0] for lm in landmarks],
                 dtype=np.float32,
@@ -158,7 +160,14 @@ class HandTracker:
                 ],
                 dtype=np.float32,
             )
-            hands.append(Hand(landmarks=arr, handedness=label, visibility=vis, score=score))
+            # 世界坐标（以手为中心的米制 3D）：敲击深度靠它才不受机位角度影响。
+            # 拿不到时保持 None，下游会自动退回图像口径。
+            world = None
+            if index < len(world_hands) and world_hands[index]:
+                world = np.array(
+                    [[lm.x, lm.y, lm.z] for lm in world_hands[index]], dtype=np.float32)
+            hands.append(Hand(landmarks=arr, handedness=label, visibility=vis,
+                              score=score, world=world))
         return hands
 
     def detect_frame(self, bgr, ts: float = 0.0):

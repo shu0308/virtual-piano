@@ -9,6 +9,7 @@ from src.core.detector_types import FINGERS, TIP_INDEX, Hand, HandFrame, Landmar
 from src.core.judge.rules import Judge
 from src.core.tap_detector import TapDetector
 from src.core.types import TapEvent
+from src.core.vision.depth import PalmDepthEstimator
 
 # 指尖下标 → 手指名，用于给每个指尖单独维护“上一次命中的键”
 _TIP_NAMES = {index: finger for finger, index in TIP_INDEX.items()}
@@ -35,6 +36,14 @@ class PianoSession:
                                     verbose=self.verbose)
         # 每个 (手, 手指) 记住上一帧命中的键，供键位滞回使用。
         self._last_tip_key: dict[tuple[str, str], int] = {}
+        # 手部 3D 世界坐标 → 下压深度。拿不到世界坐标时它会返回空，
+        # 检测器随即退回原来的“图像纵坐标 × 毫米缩放”口径。
+        vision_cfg = config.get("vision") or {}
+        self._depth = PalmDepthEstimator(
+            smoothing=float(vision_cfg.get("world_depth_smoothing", 0.55)),
+            gap_reset_s=float(vision_cfg.get("world_depth_gap_s", 0.35)),
+        )
+        self.depth_source = str((config.get("detector") or {}).get("depth_source", "auto"))
         self.judge = Judge(track, offset_ms=config.get("offset_ms", 0))
         if not synth.clock.started:
             raise RuntimeError("Start the audio clock before opening a session")
@@ -56,6 +65,11 @@ class PianoSession:
             desk = self.calibration.to_desk(pixels)
             side = str(hand.handedness)
             score = float(getattr(hand, "score", 1.0) or 1.0)
+            # 3D 世界坐标 → 五指下压深度（毫米）。与机位角度无关，是主口径；
+            # 拿不到（老模型/异常帧/手别置信度过低）时给出空字典，逐点退回图像口径。
+            depths = {}
+            if self.depth_source != "image" and score >= 0.35:
+                depths = self._depth.depths(getattr(hand, "world", None), side, frame.ts)
             points = []
             for idx, ((x, y, z), confidence, desk_pt) in enumerate(
                 zip(hand.landmarks, hand.visibility, desk)
@@ -63,6 +77,7 @@ class PianoSession:
                 finger = _TIP_NAMES.get(idx)
                 key_id = None
                 depth_scale = 1.0
+                press_mm = None
                 if finger is not None:
                     tracker_key = (side.lower(), finger)
                     last_key = self._last_tip_key.get(tracker_key)
@@ -73,6 +88,7 @@ class PianoSession:
                         self._last_tip_key[tracker_key] = key_id
                     # 该指尖处的“归一化 y → 毫米”比例，用于把下压深度换算成毫米。
                     depth_scale = self.calibration.depth_scale_mm(pixels[idx], height)
+                    press_mm = depths.get(finger)
                 points.append(
                     Landmark(
                         float(x),
@@ -83,6 +99,7 @@ class PianoSession:
                         False,
                         key_id,
                         depth_scale,
+                        press_mm,
                     )
                 )
             hands.append(Hand(points, side, score=score))

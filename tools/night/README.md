@@ -1,0 +1,104 @@
+# tools/night · 无头渲染 / 截图验证台
+
+不接摄像头、不开窗口、不开声卡，就能把 App 的各页面连摄像头预览一起渲成 PNG，
+用来做夜间改造的可视化证据与回归对照。
+
+只读 `src/`、`config/`，不修改、不写回任何已有文件。
+
+## 文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `fake_camera.py` | 合成“手机拍到的 A3 键盘纸”画面；用**真实检测链路**标定回来；按 App 同路径生成 `CameraSnapshot` |
+| `render_pages.py` | 用 `GameView` 无头渲染 7 个页面到 `_output/pages/`，并打印一张 JSON 汇总 |
+| `README.md` | 本文件 |
+
+`fake_camera.py` 对外三个入口：
+
+- `paper_frame(size=(1280,720), tilt=35.0, noise=4.0, seed=7)` → BGR 图。
+  深色桌面 + 透视梯形白纸（`getPerspectiveTransform`+`warpPerspective`）+ 四个 ArUco 角标
+  + 按 `keybed_mm` / `white_key_ids` / `black_key_ids_by_gap` / `black_key_width_ratio` /
+  `black_key_height_ratio` 画的黑白琴键 + 失焦/暗角/噪声。`seed` 固定 ⇒ 截图可复现。
+- `synthetic_camera(size=(1280,720), tilt_deg=35.0)` → `(frame, Calibration)`。
+  标定走 `detect_markers` + `calibration_from_marker_corners`（参数全取 `config/dev.json`
+  的 `keyboard_paper`），`reproj_err_px ≥ 2.0` 直接断言失败。
+- `fake_snapshot(calibration, paper, frame, calibrated=True, hover=12, message="已标定")`
+  → `CameraSnapshot`。已标定走 `draw_overlay` → `rectify_preview`；未标定走
+  `draw_overlay` → `fit_preview` → `_preview_notice`，与 `CameraPlay._frames` 一致。
+
+## 三条命令
+
+先设解释器与路径（PowerShell）：
+
+```powershell
+$py = "E:\大二上\pyhton小组作业\_v7_extract\V2_261202VirtualPiano-Windows-x64-TapFix\VirtualPiano\runtime\python.exe"
+$env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
+Set-Location "E:\大二上\pyhton小组作业\vp-night"
+```
+
+1）合成相机自检（重投影误差 / 角标数 / 预览尺寸，顺带存一张 `_output/fake_camera_probe.png`）：
+
+```powershell
+& $py -X utf8 tools\night\fake_camera.py
+```
+
+2）渲染全部 7 页到 `_output/pages/`（同时写 `summary.json`）：
+
+```powershell
+& $py -X utf8 tools\night\render_pages.py
+```
+
+3）换角度/换画幅再渲一套（对照 `tilt` 是否真的影响成像）：
+
+```powershell
+& $py -X utf8 tools\night\render_pages.py --window 1440x900 --tilt 55 --out _output/pages_tilt55
+```
+
+两个脚本都是一次跑通、退出码 0，合计约 10s（单次渲染 6~7s），远低于 90s。
+
+## 产物
+
+`_output/pages/` 下 7 张图，命名 `NN_页面.png`，尺寸 = `Viewport.fit(1440, 900)` = **984×900**：
+
+| 文件 | 页面 | 相机 |
+| --- | --- | --- |
+| `01_home.png` | `home`（主页，Tab 焦点在“跟灯教学”） | 无 |
+| `02_library_practice.png` | `library` + `lesson_mode="practice"` | 无 |
+| `03_library_teaching.png` | `library` + `lesson_mode="teaching"` | 无 |
+| `04_free_未标定.png` | `free` | 有，未标定（`fit_preview` + 顶部提示条） |
+| `05_free_已标定.png` | `free` | 有，已标定（`rectify_preview`，悬停 C5） |
+| `06_practice.png` | `practice`（小星星，已弹对 3 音，第 4 音按下中） | 有，已标定 |
+| `07_teaching.png` | `teaching`（小星星，目标 C4 亮起） | 有，已标定 |
+
+`summary.json` 每张图都带：尺寸、`std`、`camera_preview_rect()`、`renderer_box`
+（`left/right/top/bottom`，其中 `top` 取 `src.app.render.TOP`，因为 `PianoRenderer`
+本身没有 `top` 属性）、`rect_vs_keyboard_px`（按预览矩形定义算，恒 0）、
+`preview_border_px`（图里黄框的**实际像素列** vs 键盘左右边界）。
+
+本次实测（tilt=35°）：`reproj_err_px = 0.108`，4 个角标全检出，
+`preview_border_px.diff = [+1, -2] px`，与 `tests/test_camera_alignment.py`
+的 ±2px 容差一致；`min_std = 21.7`（远大于 5，非全黑）。
+
+## 已知限制
+
+1. **画面里没有手**。合成图只有纸和桌面，`draw_overlay` 不会画 MediaPipe 骨架，也不会画
+   黄色指尖光圈。主键盘上的“相机悬停高亮”是把 `snapshot.hover`（固定 12 = C5）直接喂给
+   `hover_key()` 得到的——它验证的是“hover 能从预览传到主键盘”这条接线，不是从像素里检测出来的。
+2. **重投影误差只代表几何自洽**。0.1~0.5px 说明合成投影与标定模型一致，不代表真机现场的误差；
+   真实设备还要看反光、纸张翘曲、角标被手指遮挡。
+3. **`tilt` 是建模参数，不是某台相机的真实姿态**。用的是“针孔 + 纸绕水平轴倾斜”的简化模型
+   （焦距 900、物距 900mm），只保证“纸的远边更窄更靠上”这个定性事实；`noise`/暗角/暖白平衡
+   同样是经验值。
+4. **只认 `config/dev.json`**。改 `keyboard_paper` 的参数后重跑即可，脚本不写回配置；
+   换别的 config 需要自己调 `fake_camera.load_config(path)`。
+5. **渲染依赖系统中文字体**。`src/app/render.py` 找 `C:\Windows\Fonts\msyh.ttc` 等，缺字体直接抛错；
+   这是 App 本身的既有依赖，不是本工具引入的。
+6. **`GameView.frame()` 只有 home 页按 viewport 出图**，其余页面返回 1120×1024 的舞台；
+   缩放到 Viewport 是 App 里 `tick()` 干的活，`render_pages.py` 里自己补了这一步
+   （INTER_AREA / INTER_CUBIC，与 `tick()` 同规则）。
+7. **未标定预览的顶部提示条是重画的**。`draw_overlay` 的 banner 用 `cv2.putText` 画，中文会变成
+   `???`；App 的做法是传 `banner=""` 再用 `_preview_notice` 按预览尺寸重画一遍，本工具照抄。
+8. **不验证音频链路**。`StubSound` 只是接口替身（`error=False`、`play()` 只记录、`stream=None`），
+   声卡相关验证请看 `tests/test_game_pipeline.py`。
+9. **只读数据永远是只读**。本目录只新增加文件；导入 `src/` 会顺带刷新 `__pycache__` 字节码，
+   不改任何源码。`_output/` 是产物目录，可以随时重跑覆盖。
