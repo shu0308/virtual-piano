@@ -667,7 +667,8 @@ class GameView:
         return stage
 
 
-def run_game(renderer, initial_page="home", fullscreen=False, *, config):
+def run_game(renderer, initial_page="home", fullscreen=False, *, config,
+             headless: bool = False, frames: int | None = None):
     if sys.platform == "win32":
         from ctypes import c_void_p, windll
 
@@ -676,6 +677,9 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
         if set_dpi_context is not None:
             set_dpi_context(c_void_p(-4))
     root = tk.Tk()
+    if headless:
+        # 无头自检：窗口不显示，只把真实的 Tk 渲染/贴图/事件循环跑一遍。
+        root.withdraw()
     root.title("虚拟钢琴")
     initial = Viewport.fit(min(STAGE_WIDTH, root.winfo_screenwidth() - 80),
                            min(STAGE_HEIGHT, root.winfo_screenheight() - 100))
@@ -892,8 +896,15 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
         pressed_keys.clear()
         view.button_motion = None
 
+    tick_count = 0
+
     def tick():
-        nonlocal viewport, image, next_frame, backdrop_image, backdrop_size
+        nonlocal viewport, image, next_frame, backdrop_image, backdrop_size, tick_count
+        if frames is not None:
+            tick_count += 1
+            if tick_count > frames:
+                root.destroy()
+                return
         view.poll_camera()
         size = canvas.winfo_width(), canvas.winfo_height()
         if min(size) < 32:
