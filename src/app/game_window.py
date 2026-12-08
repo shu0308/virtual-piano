@@ -312,7 +312,7 @@ class GameView:
         """F2：在 3D 口径与旧口径之间切换（现场体感对比用）。
 
         切换不需要重启摄像头、也不需要重新标定：检测器在口径变化时会自动重置基线
-        （见 	ap_detector._update_tracker 的 channel 分支）。
+        （见 tap_detector._update_tracker 的 channel 分支）。
         """
         self.depth_ab = "image" if self.depth_ab != "image" else "auto"
         if self.camera is not None:
@@ -339,8 +339,8 @@ class GameView:
                                           layout.right, layout.bottom]},
                            size=(width, height))
         panel[top:top + height, left:left + width] = crop
-        # 预览里的黄色键床外框是调试用的（draw_overlay 画的），合并视图里换成
-        # 和界面一致的 1px 分隔线，否则纸键盘顶着一圈亮黄边，像没做完。
+        # 预览里的黄色键床外框是调试用的（draw_overlay 画的）；合并视图本来已经不画它，
+        # 这里再压一圈 4px 深色边，把可能残留的亮边和界面分隔线统一起来。
         cv2.rectangle(panel, (left, top), (left + width - 1, top + height - 1),
                       DIVIDER, 4)
         target = self.target_key()
