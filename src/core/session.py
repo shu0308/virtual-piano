@@ -75,6 +75,15 @@ class PianoSession:
         """Read at frame capture, before hand inference."""
         return self.synth.clock.now()
 
+    @property
+    def depth_stats(self) -> dict[str, int]:
+        """3D 深度门控计数（`calls/used/各拒绝原因`），给界面算 3D 口径使用率。
+
+        3D 口径被门控拒掉时检测器会**静默**退回图像口径，现场只看 `last_depth_channel`
+        分不出“本来就没世界坐标”和“有世界坐标但被门控拒了”，这里直接把原因摆出来。
+        """
+        return self._depth.stats
+
     def process(self, frame, width, height, *, mirrored=False):
         """Consume A's frame stamped with capture_timestamp()."""
         if frame.ts < self.epoch:

@@ -210,6 +210,9 @@ class CameraSnapshot:
     # 标定质量读数：残差（毫米）与相机仰角（度），给状态带做诊断。
     reproj_mm: float | None = None
     elevation_deg: float | None = None
+    # 3D 深度口径的实际使用率（used/calls）。None 表示还没有手进入过门控，
+    # 与 0% 要分开：前者是“没有数据”，后者是“有数据但全被拒了”。
+    world_use_rate: float | None = None
 
 
 class CameraPlay:
@@ -490,6 +493,7 @@ class CameraPlay:
             triggered_finger = None
             depth_mm = None
             depth_channel = ""
+            world_use_rate = None
             if calibration is not None:
                 if session is None:
                     session = PianoSession(self.config, sink, NoteTrack(), calibration)
@@ -525,6 +529,11 @@ class CameraPlay:
                 # world 表示来自手部 3D 世界坐标（与机位角度无关），image 表示退回旧口径。
                 if session is not None:
                     depth_channel = session.last_depth_channel
+                    # 3D 口径使用率 = 门控放行数 / 门控调用数（累计，跨整局）。
+                    # 一次调用都还没发生时保持 None，别把“没有数据”显示成 0%。
+                    gate = session.depth_stats
+                    if gate["calls"] > 0:
+                        world_use_rate = gate["used"] / gate["calls"]
                     values = [value for value in session.last_depths.values()
                               if value is not None]
                     if values:
@@ -569,7 +578,8 @@ class CameraPlay:
                 restricted_band=band_from_meta(calibration.meta) if calibration else None,
                 reproj_mm=(float(calibration.reproj_err_mm) if calibration else None),
                 elevation_deg=(float(calibration.plane_elevation_deg())
-                               if calibration else None))
+                               if calibration else None),
+                world_use_rate=world_use_rate)
             # 每秒一条链路健康日志：帧率、识别到的手/悬停键、时钟、已发声数。
             if self.debug and last_frame - last_log >= 1.0:
                 last_log = last_frame

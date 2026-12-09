@@ -19,7 +19,7 @@ from src.app.camera_play import CAMERA_PREVIEW_SIZE, CameraPlay, keybed_crop
 from src.app.practice import SCORE_HEIGHT, SONGS, PracticeRound, practice_frame
 from src.app.render import (
     APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, TOP, WHITE, WIDTH, put_text,
-    tint_region,
+    text_width, tint_region,
 )
 from src.app.sound import PianoSound
 from src.app.teaching import TeachingRound, teaching_frame
@@ -376,6 +376,7 @@ class GameView:
         cv2.rectangle(stage, (left, y), (right, y + STATUS_STRIP - 8), SURFACE, cv2.FILLED)
         cv2.rectangle(stage, (left, y), (right, y + STATUS_STRIP - 8), DIVIDER, 1)
         label = "纸键运行中"
+        # 每项是 (文本, 颜色)；颜色 None 表示默认的 MUTED。
         detail = []
         if snapshot is None:
             label = "纸键未开启"
@@ -383,27 +384,42 @@ class GameView:
             # 未标定/标定失败：把可读原因直接写在状态带里，别再让用户去右侧找小字。
             label = "等待角标入镜"
             message = (self.camera_error or snapshot.message or "").split("；")[0][:36]
-            detail.append(message)
+            detail.append((message, None))
         else:
             key_name = self.renderer.names[snapshot.hover] if snapshot.hover is not None else "—"
-            detail.append(f"落键 {key_name}")
+            detail.append((f"落键 {key_name}", None))
             if snapshot.depth_mm is not None:
                 channel = "3D" if snapshot.depth_channel == "world" else "图像"
-                detail.append(f"下压 {snapshot.depth_mm:.1f}mm（{channel}）")
+                detail.append((f"下压 {snapshot.depth_mm:.1f}mm（{channel}）", None))
             if snapshot.fps:
-                detail.append(f"{snapshot.fps:.0f}fps")
+                detail.append((f"{snapshot.fps:.0f}fps", None))
             if snapshot.reproj_mm is not None:
-                detail.append(f"标定残差 {snapshot.reproj_mm:.2f}mm")
-            if snapshot.elevation_deg is not None:
-                detail.append(f"机位仰角 {snapshot.elevation_deg:.0f}°")
+                detail.append((f"标定残差 {snapshot.reproj_mm:.2f}mm", None))
+            # 3D 深度口径的**实际**使用率：门控拒掉就用不上世界坐标，会静默退回图像口径。
+            # 低于 60% 说明这局大半时间在走图像口径，用 HOVER 色提醒（不是故障灯，是黄灯）。
+            # 状态带总宽 684px，正文从 left+130 起、右侧留 12px，可用约 542px；
+            # 机位仰角是一次性的标定事实，让位给这条实时诊断，不再占位。
+            if snapshot.world_use_rate is not None:
+                rate = snapshot.world_use_rate
+                detail.append((f"3D {rate:.0%}", HOVER if rate < 0.60 else None))
             if snapshot.restricted_band:
-                detail.append("半键盘：只认靠角标的一半")
+                # 宽度预算紧（含 3D 使用率后最坏情况只剩几 px），这里只留短标签：
+                # “只认靠角标的一半”的完整解释由标定提示语给出（camera_play 的 message）。
+                detail.append(("半键盘", None))
         if perf_counter() - self.depth_note_at < 4.0:
             ab = "图像口径（改动前）" if self.depth_ab == "image" else "3D 口径"
             label = f"F2 → {ab}"
         put_text(stage, label, left + 12, y + 25, .50, HOVER if snapshot and
                  perf_counter() - self.depth_note_at < 4.0 else TAP if snapshot else MUTED)
-        put_text(stage, "   ".join(detail), left + 130, y + 25, .48, MUTED)
+        # 逐项画（而不是先 join 成一条），这样 3D 使用率偏低时能单独用 HOVER 色提醒。
+        x = left + 130
+        separator = "   "
+        for index, (text, color) in enumerate(detail):
+            if index:
+                put_text(stage, separator, x, y + 25, .48, MUTED)
+                x += text_width(separator, .48)
+            put_text(stage, text, x, y + 25, .48, color or MUTED)
+            x += text_width(text, .48)
 
     def sidebar_song_bounds(self, index):
         return sidebar_song_bounds(index)

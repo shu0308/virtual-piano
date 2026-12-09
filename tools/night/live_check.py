@@ -20,7 +20,8 @@
   覆盖，所以它明显低于 `camera.target_fps` 就说明瓶颈在“检测 → 平滑”这一段。
 - `hand_rate`：真的检出至少一只手的帧 / 总帧数。掉点“保持”出来的帧**不算**检出。
 - `world_rate`：检出手里带 MediaPipe 世界坐标（`Hand.world`）的占比。
-- `depth_rate`：世界坐标能算出五指下压深度的手占比（掌长须落在 45~130mm、深度不过界）。
+- `depth_rate`：世界坐标能算出五指下压深度的手占比（掌长须落在 MIN_PALM_MM~MAX_PALM_MM
+  内、深度不过界）。区间本身在 `src/core/vision/depth.py`，这里不重复写死数字。
 - `ms_detect / ms_smooth`：每帧均值；`ms_depth`：**只统计有手的帧**的均值。
 
 两种数据源
