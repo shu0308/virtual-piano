@@ -10,7 +10,7 @@ from src.core.detector_types import FINGERS, TIP_INDEX, Hand, HandFrame, Landmar
 from src.core.judge.rules import Judge
 from src.core.tap_detector import TapDetector
 from src.core.types import TapEvent
-from src.core.vision.depth import PalmDepthEstimator
+from src.core.vision.depth import MAX_PALM_JUMP, STALE_AFTER_S, PalmDepthEstimator
 from src.core.vision.half_keyboard import band_from_meta
 
 # 指尖下标 → 手指名，用于给每个指尖单独维护“上一次命中的键”
@@ -45,6 +45,8 @@ class PianoSession:
             smoothing=float(vision_cfg.get("world_depth_smoothing", 0.55)),
             gap_reset_s=float(vision_cfg.get("world_depth_gap_s", 0.35)),
             stats_window=int(vision_cfg.get("world_depth_stats_window", 240)),
+            max_palm_jump=float(vision_cfg.get("world_depth_max_jump", MAX_PALM_JUMP)),
+            stale_after_s=float(vision_cfg.get("world_depth_stale_s", STALE_AFTER_S)),
         )
         self.depth_source = str((config.get("detector") or {}).get("depth_source", "auto"))
         # 没有 3D 世界坐标时的替代口径：把“纸面投影位移”按 tan(仰角) 换算回垂直下落。
@@ -88,13 +90,20 @@ class PianoSession:
 
     @property
     def world_use_rate(self) -> float | None:
-        """`used / world_present`：有世界坐标时用上了多少（没有世界坐标时返回 None）。"""
+        """`used / world_present`：有世界坐标时用上了多少。
+
+        没有世界坐标、或读数已过期（手离开画面超过 `stale_after_s`）时返回 None，
+        界面据此显示“—”而不是旧百分比。
+        """
         return self._depth.world_use_rate
 
     def process(self, frame, width, height, *, mirrored=False):
         """Consume A's frame stamped with capture_timestamp()."""
         if frame.ts < self.epoch:
             return []
+        # 每帧推进一次“现在”（哪怕这一帧没有手）：手离开画面时 `depths()` 不会被调用，
+        # 不推进的话状态带上的 3D 使用率会一直显示几秒前的读数。
+        self._depth.advance(frame.ts)
         hands = []
         self.last_depths = {}
         for hand in frame.hands:

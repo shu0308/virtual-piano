@@ -210,8 +210,9 @@ class CameraSnapshot:
     # 标定质量读数：残差（毫米）与相机仰角（度），给状态带做诊断。
     reproj_mm: float | None = None
     elevation_deg: float | None = None
-    # 3D 深度口径的实际使用率（used/calls）。None 表示还没有手进入过门控，
-    # 与 0% 要分开：前者是“没有数据”，后者是“有数据但全被拒了”。
+    # 3D 深度口径的实际使用率（used/world_present）。None 表示“没有可显示的读数”：
+    # 还没有手进入过门控、或读数已过期（手离开画面超过 stale_after_s）。界面显示“3D —”，
+    # 与 0%（有数据但全被拒了）分开。
     world_use_rate: float | None = None
 
 
@@ -531,8 +532,8 @@ class CameraPlay:
                     depth_channel = session.last_depth_channel
                     # 3D 口径使用率 = 门控放行数 / **有世界坐标的**门控调用数（滑窗）。
                     # 分母不用 calls：拿不到世界坐标的帧（老模型/置信度过低）本来就用不了
-                    # 3D，算进去会把使用率显得比实际乐观。没有世界坐标时保持 None，
-                    # 别把“没有数据”显示成 0%。
+                    # 3D，算进去会把使用率显得比实际乐观。没有世界坐标、或读数已过期
+                    # （手离开画面超过 stale_after_s）时保持 None，界面显示“3D —”。
                     world_use_rate = session.world_use_rate
                     values = [value for value in session.last_depths.values()
                               if value is not None]

@@ -30,6 +30,14 @@ MediaPipe 除了图像归一化的 21 点，还会给出 `hand_world_landmarks`�
 整局累计的计数会把开局几帧的误判一直挂在状态带上，让人误以为现在还在走图像口径。
 两个分母要分开看——`calls` 是门控被调用了几次，`world_present` 才是“这一帧真的有
 世界坐标”的次数；`world_use_rate = used / world_present` 才回答“有 3D 时用上了多少”。
+
+读数的时效
+---------
+只有滑窗还不够：手离开画面（或手别置信度 < 0.35）时 `depths()` **不会被调用**，
+窗口会停在旧数据上，状态带上的百分比会长期显示几秒前的读数。因此：
+每帧（哪怕没有手）调用一次 `advance(ts)` 推进“现在”，`world_use_rate` 距最近一次
+world_present 超过 `stale_after_s`（默认 1.5s）时返回 None（界面显示“—”）；断流超过
+同样时长后 `advance()` 还会丢掉滑窗里的过期计数，旧帧不会再被当成新帧计入。
 """
 
 from __future__ import annotations
@@ -53,12 +61,27 @@ TIPS = {"thumb": 4, "index": 8, "middle": 12, "ring": 16, "pinky": 20}
 MIN_PALM_MM = 45.0
 MAX_PALM_MM = 160.0
 # 掌长门控的滞回带：**首次**接受仍要落在 [MIN, MAX]，但一旦接受，后续只要还在
-# [MIN*0.85, MAX*1.15] 就继续接受。没有滞回时，真手停在 160mm 附近会让“用 3D /
+# [MIN*0.90, MAX*1.15] 就继续接受。没有滞回时，真手停在 160mm 附近会让“用 3D /
 # 退回图像”逐帧翻脸，灵敏度跟着抖（3D 口径的下压阈值是毫米，图像口径的阈值不是同一把尺）。
 # 上界 160*1.15=184mm 只比主区间宽 24mm：够压住“手稍微离近一点”，又不至于把
 # “3D 估计整体崩了”的手也放进来。
-PALM_HYSTERESIS_SHRINK = 0.85
+# 下界从 0.85 收到 0.90（45*0.90=40.5mm）：3D 估计崩坏时掌长按**同一比例**整体缩水，
+# 0.85 给出的 38.25mm 距离“0.4× 崩坏手”（90mm→36mm）只有 2mm 余量，一旦这只手被接受过，
+# 崩掉的 3D 仍会继续放行；40.5mm 把这个口子收掉一半。
+PALM_HYSTERESIS_SHRINK = 0.90
 PALM_HYSTERESIS_GROW = 1.15
+# 同一只手相邻两次调用（间隔 ≤ `gap_reset_s`）的掌长变化率上限。超限的帧按 `bad_shape`
+# 拒掉——3D 估计整体崩坏时掌长会在几帧内整体缩/放几十个百分比，真人做手势不会这样跳。
+# 数值不是猜的：真机录放实测（tools/night/live_check.py --video，885 个相邻帧）
+# p50=2.5% / p90=23.3% / p95=26.8% / p99=34.8%，取 30% 时该录屏深度可用率 100%→97.1%，
+# 被拒的 26 只**全部**落在两段“一帧内 90mm→125~136mm”的突变里（见 docs/NIGHT_SHIFT 第 5 轮）。
+# 现场若发现 3D 反复退回图像口径，把配置 `vision.world_depth_max_jump` 放到 0.40
+# （同一录屏 99.4%）——但别超过 0.44，否则“90mm 崩到 50mm”这种典型崩坏就漏过去了。
+MAX_PALM_JUMP = 0.30
+# 读数过期时间：这么久没有新的世界坐标，`world_use_rate` 就返回 None（界面显示“—”）。
+# 手离开画面、或手别置信度 < 0.35 时 `depths()` 根本不会被调用，滑窗会冻结在旧数据上，
+# 状态带上的百分比会长期显示几秒前的读数，现场看着像“此刻还在用 3D”。
+STALE_AFTER_S = 1.5
 # 单根手指相对掌面的深度不该超过这个量级（成年人手指总长 < 120mm）。
 # 超出的多半是 3D 估计崩了，只排掉**那一根**，别连坐其他手指。
 MAX_FINGER_DEPTH_MM = 150.0
@@ -114,6 +137,8 @@ class PalmDepthEstimator:
     - `smoothing`：对深度做一阶低通，压掉 3D 估计的帧间抖动（0 表示不滤波）；
     - `sign`：掌心方向，按五指平均符号自适应，弱信号时沿用上一次结果，避免翻来覆去。
     - `stats_window`：门控计数的滑窗长度（最近多少次调用）。
+    - `max_palm_jump`：掌长帧间变化率上限，超了按 `bad_shape` 拒掉并重来。
+    - `stale_after_s`：多久没有 world_present 就把 `world_use_rate` 判为过期（None）。
 
     另带一组**只读计数**（`stats`）：最近 `stats_window` 次 `depths()` 里，`calls` 是调用
     次数、`world_present` 是其中真的拿到世界坐标的次数、`used` 是门控放行的次数，返回空
@@ -127,6 +152,8 @@ class PalmDepthEstimator:
     _state: dict[tuple[str, str], float] = field(default_factory=dict)
     _last_t: dict[tuple[str, str], float] = field(default_factory=dict)
     gap_reset_s: float = 0.35
+    max_palm_jump: float = MAX_PALM_JUMP
+    stale_after_s: float = STALE_AFTER_S
     stats_window: int = STATS_WINDOW
     _calls: int = field(default=0, init=False, repr=False)
     _used: int = field(default=0, init=False, repr=False)
@@ -138,6 +165,12 @@ class PalmDepthEstimator:
     # 掌长门控的滞回状态：按**每只手**各自记忆，换手/断流后必须重来。
     _palm_ok: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
     _seen_at: dict[str, float] = field(default_factory=dict, init=False, repr=False)
+    # 最近一次**被接受**的掌长（帧间跳变的基准）。只认可信的尺度：被拒的帧不更新它，
+    # 否则一次越界读数会把基准带偏，下一帧反而把正常手判成跳变。
+    _last_palm: dict[str, float] = field(default_factory=dict, init=False, repr=False)
+    # “现在”与“最近一次拿到世界坐标”的时刻，都用调用方传入的 ts（不用 time.time()）
+    _now: float | None = field(default=None, init=False, repr=False)
+    _last_world_ts: float | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.stats_window = max(1, int(self.stats_window))
@@ -149,6 +182,7 @@ class PalmDepthEstimator:
         self.sign.clear()
         self._palm_ok.clear()
         self._seen_at.clear()
+        self._last_palm.clear()
 
     @property
     def stats(self) -> dict[str, int]:
@@ -165,18 +199,43 @@ class PalmDepthEstimator:
 
     @property
     def world_use_rate(self) -> float | None:
-        """`used / world_present`：**有世界坐标时**用上了多少。
+        """`used / world_present`：**有世界坐标时**用上了多少；读数过期时返回 None。
 
         分母不用 `calls`——拿不到世界坐标的帧（老模型、手别置信度过低）本来就用不了 3D，
         算进分母会把使用率显得比实际乐观。一次有世界坐标的调用都没有时返回 None，
         让界面显示“没有数据”而不是 0%。
+        时效：距最近一次 world_present 超过 `stale_after_s` 也返回 None——手已经离开画面
+        时滑窗里的旧读数不能继续冒充“此刻”。边界取**严格大于**：恰好 `stale_after_s`
+        仍算新鲜（时钟抖动落在边界上时宁可多显示一帧，也不要闪一下“—”）。
         """
         if self._world_present <= 0:
             return None
+        now, last = self._now, self._last_world_ts
+        if now is None or last is None or now - last > self.stale_after_s:
+            return None
         return self._used / self._world_present
+
+    def advance(self, ts: float) -> None:
+        """推进“现在”的时刻。**每帧都要调**，哪怕这一帧没有手。
+
+        手离开画面或置信度不够时 `depths()` 不会被调用，滑窗会冻结在旧数据上。这里在
+        断流超过 `stale_after_s` 后把过期计数一起丢掉：窗口里剩下的只会是“这段时间”
+        的帧，旧帧不会被当成新帧继续算。
+        """
+        now = float(ts)
+        last = self._now
+        if last is not None and now - last > self.stale_after_s:
+            self._drop_window()
+        self._now = now
 
     def reset_stats(self) -> None:
         """清零门控计数（平滑状态、掌心符号与滞回状态不受影响）。"""
+        self._drop_window()
+        self._now = None
+        self._last_world_ts = None
+
+    def _drop_window(self) -> None:
+        """丢掉滑窗里的全部计数（保留窗口大小与“现在”的时刻）。"""
         self._calls = 0
         self._used = 0
         self._world_present = 0
@@ -199,25 +258,40 @@ class PalmDepthEstimator:
         self._world_present += int(bool(world_present))
         for reason in reasons:
             self._rejections[reason] = self._rejections.get(reason, 0) + 1
+        if world_present:
+            # 这一帧真的拿到了世界坐标：记住时刻，供 `world_use_rate` 判时效。
+            self._last_world_ts = self._now
 
     def _reject(self, reason: str, *, world_present: bool) -> dict[str, float]:
         self._record(world_present, False, reason)
         return {}
 
     def _palm_gate(self, side_key: str, palm: float, ts: float) -> str | None:
-        """掌长门控（带滞回）。放行返回 None，否则返回拒绝原因。
+        """掌长门控（滞回 + 帧间跳变）。放行返回 None，否则返回拒绝原因。
 
-        断流（`gap_reset_s` 内没有这只手）或换手时，滞回状态清掉：上一只手在宽区间里
-        被接受的事实不能让下一只手掌长 175mm 也直接过关。
+        断流（`gap_reset_s` 内没有这只手）或换手时，滞回状态与跳变基准一起清掉：上一只手
+        在宽区间里被接受的事实不能让下一只手掌长 175mm 也直接过关；断流之后的第一帧也没有
+        “上一帧”可比。
         """
         seen_at = self._seen_at.get(side_key)
         if seen_at is None or float(ts) - seen_at > self.gap_reset_s:
             self._palm_ok[side_key] = False
+            self._last_palm.pop(side_key, None)
         self._seen_at[side_key] = float(ts)
+        previous = self._last_palm.get(side_key)
+        if (previous is not None and previous > 0.0
+                and abs(palm - previous) / previous > self.max_palm_jump):
+            # 同一只手的掌长一帧之内跳了 30% 以上：这是 3D 估计整体崩了（真人做手势不会
+            # 让掌长这样跳）。这一帧按 `bad_shape` 拒掉，并把滞回状态连同跳变基准一起清掉：
+            # 下一帧必须重新落在首次区间，不能借滞回宽区间把这个坏掉的尺度蒙过去。
+            self._palm_ok[side_key] = False
+            self._last_palm.pop(side_key, None)
+            return "bad_shape"
         if self._palm_ok.get(side_key, False):
             low = MIN_PALM_MM * PALM_HYSTERESIS_SHRINK
             high = MAX_PALM_MM * PALM_HYSTERESIS_GROW
             if low <= palm <= high:
+                self._last_palm[side_key] = palm
                 return None
             self._palm_ok[side_key] = False  # 跳出宽区间，回到“未接受”
         if palm < MIN_PALM_MM:
@@ -225,10 +299,12 @@ class PalmDepthEstimator:
         if palm > MAX_PALM_MM:
             return "palm_large"
         self._palm_ok[side_key] = True
+        self._last_palm[side_key] = palm
         return None
 
     def depths(self, world, side: str, ts: float) -> dict[str, float]:
         """返回 {手指: 深度毫米}。`world` 为 (21,3) 的米制坐标；不可用时返回 {}。"""
+        self.advance(ts)
         if world is None:
             return self._reject("no_world", world_present=False)
         arr = np.asarray(world, dtype=np.float64)

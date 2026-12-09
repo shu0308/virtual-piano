@@ -368,6 +368,44 @@ class GameView:
                 tint_region(panel, bounds, HOVER, 0.16, HOVER, 2)
         return panel
 
+    def status_detail(self, snapshot):
+        """状态带右侧的分项读数：`[(文本, 颜色)]`，颜色 None 表示默认的 MUTED。
+
+        单独成方法是为了能脱离渲染断言文案——无头像素里读不出字，而这条诊断恰恰是
+        最容易被“看起来一直在用 3D”误导的地方。
+        """
+        if snapshot is None:
+            return []
+        if snapshot.preview is None:
+            # 未标定/标定失败：把可读原因直接写在状态带里，别再让用户去右侧找小字。
+            message = (self.camera_error or snapshot.message or "").split("；")[0][:36]
+            return [(message, None)]
+        key_name = self.renderer.names[snapshot.hover] if snapshot.hover is not None else "—"
+        detail = [(f"落键 {key_name}", None)]
+        if snapshot.depth_mm is not None:
+            channel = "3D" if snapshot.depth_channel == "world" else "图像"
+            detail.append((f"下压 {snapshot.depth_mm:.1f}mm（{channel}）", None))
+        if snapshot.fps:
+            detail.append((f"{snapshot.fps:.0f}fps", None))
+        if snapshot.reproj_mm is not None:
+            detail.append((f"标定残差 {snapshot.reproj_mm:.2f}mm", None))
+        # 3D 深度口径的**实际**使用率：门控拒掉就用不上世界坐标，会静默退回图像口径。
+        # 低于 60% 说明这局大半时间在走图像口径，用 HOVER 色提醒（不是故障灯，是黄灯）。
+        # 状态带总宽 684px，正文从 left+130 起、右侧留 12px，可用约 542px；
+        # 机位仰角是一次性的标定事实，让位给这条实时诊断，不再占位。
+        rate = snapshot.world_use_rate
+        if rate is None:
+            # 没有世界坐标，或读数已过期（手离开画面后滑窗停在旧数据上）：
+            # 显示“—”而不是旧百分比，否则现场会把几秒前的读数当成此刻的状态。
+            detail.append(("3D —", None))
+        else:
+            detail.append((f"3D {rate:.0%}", HOVER if rate < 0.60 else None))
+        if snapshot.restricted_band:
+            # 宽度预算紧（含 3D 使用率后最坏情况只剩几 px），这里只留短标签：
+            # “只认靠角标的一半”的完整解释由标定提示语给出（camera_play 的 message）。
+            detail.append(("半键盘", None))
+        return detail
+
     def draw_status_strip(self, stage):
         """合并视图下键盘下方的一条状态带（替代整块摄像头画面）。"""
         left, top, right, bottom = self.keybed_rect()
@@ -376,36 +414,11 @@ class GameView:
         cv2.rectangle(stage, (left, y), (right, y + STATUS_STRIP - 8), SURFACE, cv2.FILLED)
         cv2.rectangle(stage, (left, y), (right, y + STATUS_STRIP - 8), DIVIDER, 1)
         label = "纸键运行中"
-        # 每项是 (文本, 颜色)；颜色 None 表示默认的 MUTED。
-        detail = []
         if snapshot is None:
             label = "纸键未开启"
         elif snapshot.preview is None:
-            # 未标定/标定失败：把可读原因直接写在状态带里，别再让用户去右侧找小字。
             label = "等待角标入镜"
-            message = (self.camera_error or snapshot.message or "").split("；")[0][:36]
-            detail.append((message, None))
-        else:
-            key_name = self.renderer.names[snapshot.hover] if snapshot.hover is not None else "—"
-            detail.append((f"落键 {key_name}", None))
-            if snapshot.depth_mm is not None:
-                channel = "3D" if snapshot.depth_channel == "world" else "图像"
-                detail.append((f"下压 {snapshot.depth_mm:.1f}mm（{channel}）", None))
-            if snapshot.fps:
-                detail.append((f"{snapshot.fps:.0f}fps", None))
-            if snapshot.reproj_mm is not None:
-                detail.append((f"标定残差 {snapshot.reproj_mm:.2f}mm", None))
-            # 3D 深度口径的**实际**使用率：门控拒掉就用不上世界坐标，会静默退回图像口径。
-            # 低于 60% 说明这局大半时间在走图像口径，用 HOVER 色提醒（不是故障灯，是黄灯）。
-            # 状态带总宽 684px，正文从 left+130 起、右侧留 12px，可用约 542px；
-            # 机位仰角是一次性的标定事实，让位给这条实时诊断，不再占位。
-            if snapshot.world_use_rate is not None:
-                rate = snapshot.world_use_rate
-                detail.append((f"3D {rate:.0%}", HOVER if rate < 0.60 else None))
-            if snapshot.restricted_band:
-                # 宽度预算紧（含 3D 使用率后最坏情况只剩几 px），这里只留短标签：
-                # “只认靠角标的一半”的完整解释由标定提示语给出（camera_play 的 message）。
-                detail.append(("半键盘", None))
+        detail = self.status_detail(snapshot)
         if perf_counter() - self.depth_note_at < 4.0:
             ab = "图像口径（改动前）" if self.depth_ab == "image" else "3D 口径"
             label = f"F2 → {ab}"

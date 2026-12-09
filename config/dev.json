@@ -64,7 +64,9 @@
     "calibrate_timeout_s": 2.0,
     "world_depth_smoothing": 0.55,
     "world_depth_gap_s": 0.35,
-    "world_depth_stats_window": 240
+    "world_depth_stats_window": 240,
+    "world_depth_max_jump": 0.3,
+    "world_depth_stale_s": 1.5
   },
   "detector": {
     "active_fingers": [

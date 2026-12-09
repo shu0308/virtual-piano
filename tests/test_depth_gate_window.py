@@ -141,7 +141,8 @@ class PalmHysteresisTest(unittest.TestCase):
     """掌长门控要滞回：进主区间才算接受，出去要出宽区间才算拒绝。"""
 
     def test_band_constants_match_the_spec(self) -> None:
-        self.assertAlmostEqual(MIN_PALM_MM * PALM_HYSTERESIS_SHRINK, 45.0 * 0.85)
+        # 第 5 轮把下界从 0.85 收到 0.90：45*0.90=40.5mm，仍然宽于 3D 崩坏手（0.4×≈36mm）
+        self.assertAlmostEqual(MIN_PALM_MM * PALM_HYSTERESIS_SHRINK, 45.0 * 0.90)
         self.assertAlmostEqual(MAX_PALM_MM * PALM_HYSTERESIS_GROW, 160.0 * 1.15)
         # 主区间上界 160mm，宽区间上界 184mm：175mm 在带内、200mm 在带外
         self.assertGreater(MAX_PALM_MM * PALM_HYSTERESIS_GROW, 175.0)

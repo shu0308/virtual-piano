@@ -56,7 +56,8 @@ from src.core.vision.capture import (  # noqa: E402
     CameraCapture, CameraOpenError, VideoFileCapture,
 )
 from src.core.vision.depth import (  # noqa: E402
-    MAX_PALM_MM, MIN_PALM_MM, PalmDepthEstimator, palm_size_mm,
+    MAX_PALM_JUMP, MAX_PALM_MM, MIN_PALM_MM, STALE_AFTER_S, PalmDepthEstimator,
+    palm_size_mm,
 )
 from src.core.vision.hands import HandTracker  # noqa: E402
 from src.core.vision.smooth import VisionSmoother  # noqa: E402
@@ -537,6 +538,8 @@ def main(argv=None) -> int:
                 smoothing=float(vision_cfg.get("world_depth_smoothing", 0.55)),
                 gap_reset_s=float(vision_cfg.get("world_depth_gap_s", 0.35)),
                 stats_window=int(vision_cfg.get("world_depth_stats_window", 240)),
+                max_palm_jump=float(vision_cfg.get("world_depth_max_jump", MAX_PALM_JUMP)),
+                stale_after_s=float(vision_cfg.get("world_depth_stale_s", STALE_AFTER_S)),
             )
             print(f"开始测量 {seconds:g} 秒（不开窗口、不存帧，手请留在画面内）…", flush=True)
             elapsed, frame_size = measure(
