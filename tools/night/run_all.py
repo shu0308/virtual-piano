@@ -1,16 +1,27 @@
-"""一键复跑夜间所有验证，并把关键数字打印成一张摘要。
+"""一键复跑夜间所有验证，并把关键数字打印成一张可核对的摘要。
 
 给"想自己核对一遍"的人（老师/队友/明早的自己）用：
 
     python -m tools.night.run_all
 
-它会依次跑：单元测试 → 机位扫描 → 灵敏度分档 → 纯几何复核 → 新旧口径端到端对照
-→ 角标子集实验 → 7 页无头渲染，最后打印摘要。全程不开窗口、不接摄像头、不出声。
+依次跑：全部单元测试 → 机位扫描 → 灵敏度分档 → 纯几何复核 → 新旧口径端到端对照
+→ 角标子集实验 → 真实画面体检（有录屏才跑）→ 10 页无头渲染 → 发布物组装自检，
+最后打印摘要。全程不开窗口、不接摄像头、不出声。
+
+为什么每个实验都在子进程里跑：
+    这些工具各自 import cv2/mediapipe、各自建 MediaPipe graph，同进程连跑会互相
+    污染（图对象没释放、全局日志句柄被改）。子进程也保证"某一个实验炸了"不会把
+    后面的实验和摘要一起带走——失败的实验单独红，其余数字照样能看。
+
+为什么摘要要单独"从 JSON 读回来"：
+    摘要里每个数字都能指回 `_output/` 下的某个文件，别人（或换台机器）跑完之后
+    可以直接打开那个 JSON 对账。所以摘要不缓存中间值，一律现读现算。
 """
 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -18,93 +29,179 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "_output"
+RELEASE_CHECK = OUT / "release_check"
+
+# `Ran 12 tests in 0.34s` —— unittest 把统计写进 stderr，两个流都要看。
+RAN_RE = re.compile(r"^Ran (\d+) tests?", re.MULTILINE)
 
 
-def _run(title: str, args: list[str]) -> tuple[bool, float]:
+def _run(title: str, args: list[str]) -> tuple[bool, str, float]:
+    """跑一个子进程步骤，返回 (是否成功, 合并后的输出, 耗时秒数)。"""
     started = time.perf_counter()
     print(f"\n=== {title} ===", flush=True)
-    result = subprocess.run([sys.executable, "-X", "utf8", *args], cwd=str(ROOT),
-                            capture_output=True, text=True, encoding="utf-8",
-                            errors="replace")
+    done = subprocess.run([sys.executable, "-X", "utf8", *args], cwd=str(ROOT),
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace")
     elapsed = time.perf_counter() - started
-    tail = (result.stdout or "").strip().splitlines()[-3:]
+    combined = (done.stdout or "") + (done.stderr or "")
+    tail = combined.strip().splitlines()[-4:]
     for line in tail:
         print("   ", line)
-    if result.returncode != 0:
-        print("   [stderr]", (result.stderr or "").strip().splitlines()[-3:])
-    return result.returncode == 0, elapsed
+    return done.returncode == 0, combined, elapsed
 
 
-def _tests() -> tuple[int, int]:
-    passed = failed = 0
+def _tests() -> tuple[int, int, int]:
+    """逐文件跑测试，返回 (文件数通过, 文件数失败, 断言总数)。
+
+    `unittest discover` 在 tests/ 没有 `__init__.py` 时根本发现不了用例，
+    所以这里按 `test_*.py` 逐文件跑。
+    """
+    passed = failed = total = 0
     for path in sorted((ROOT / "tests").glob("test_*.py")):
-        ok, _ = _run(f"测试 {path.name}", [str(path)])
+        ok, output, _ = _run(f"测试 {path.name}", [str(path)])
+        match = RAN_RE.search(output)
+        count = int(match.group(1)) if match else 0
+        total += count
         if ok:
             passed += 1
         else:
             failed += 1
-    return passed, failed
+            print(f"   [失败] {path.name}（{count} 项）")
+    return passed, failed, total
 
 
-def _summary() -> None:
-    print("\n" + "=" * 66)
-    print("摘要（数字来自 _output/ 下的 JSON，可直接核对）")
-    print("=" * 66)
+def _video_for_replay() -> Path | None:
+    """找一段录屏给 live_check 用。
+
+    夜间没有真人配合，真实画面只能来自之前录下的文件。约定放 `_output/taps_*.mp4`
+    （`collect_taps --save-video` 的产物）；有多份时取最大的一份——文件越大覆盖的
+    帧越多，统计越有意义。找不到就跳过这一步，而不是硬失败：没录屏不代表代码坏了。
+    """
+    videos = sorted(OUT.glob("taps_*.mp4"), key=lambda p: p.stat().st_size, reverse=True)
+    return videos[0] if videos else None
+
+
+def _release_build_info() -> tuple[Path, dict] | None:
+    """找 `--no-runtime` 组装出来的 `build_info.json`。
+
+    `make_release` 会在 `--out` 下面再套一层 `VirtualPiano-<version>-<platform>/`，
+    所以不能直接读 `RELEASE_CHECK / "build_info.json"`。多份时取最新的那份，
+    免得比对到上一次组装的旧数字。
+    """
+    found = sorted(RELEASE_CHECK.glob("*/build_info.json"),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    for path in found:
+        try:
+            return path, json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _summary(test_total: int, video: Path | None) -> None:
+    """从 `_output/` 的 JSON 现读现算，打印一张能逐项对账的摘要。"""
+    print("\n" + "=" * 70)
+    print("摘要（每个数字都能在 _output/ 下找到对应文件）")
+    print("=" * 70)
+    print(f"单元测试：{test_total} 项")
+
     sweeps = json.loads((OUT / "tilt_sweep.json").read_text(encoding="utf-8"))
     legacy = {row["pitch_deg"]: row["legacy_mm"] for row in sweeps}
     world = {row["pitch_deg"]: row["world_mm"] for row in sweeps}
     print(f"机位扫描（同一次 43mm 下落）：旧口径 90°={legacy[90]}mm / 15°={legacy[15]}mm；"
-          f"3D 口径 各角度={world[90]}mm")
+          f"3D 口径 15°/90° 都={world[15]}mm")
+
     sens = json.loads((OUT / "sensitivity.json").read_text(encoding="utf-8"))
     heavy = [row for row in sens if abs(row["travel_mm"] - 20.0) < 1e-6]
-    print("灵敏度（20mm 下落）：" + "  ".join(
-        f"{row['pitch_deg']}°旧={row['legacy_mm']}mm" for row in heavy))
+    print("灵敏度（20mm 下落，旧口径读数）：" + "  ".join(
+        f"{row['pitch_deg']}°={row['legacy_mm']}mm" for row in heavy))
+
     geo = json.loads((OUT / "geometry_check.json").read_text(encoding="utf-8"))
     picks = [row for row in geo if abs(row["height_mm"] - 5.0) < 1e-6]
-    print("几何复核（h=5mm 的偏移/高度 vs cot）：" + "  ".join(
+    print("几何复核（h=5mm 的投影偏移 vs cot）：" + "  ".join(
         f"{row['pitch_deg']}°={row['offset_per_mm']:.2f}/{row['cot']:.2f}" for row in picks))
+
+    compare = json.loads((OUT / "session_compare.json").read_text(encoding="utf-8"))
+    world_ok = sum(1 for row in compare if row["world_tap_ok"])
+    legacy_ok = sum(1 for row in compare if row["legacy_tap_ok"])
+    hover = sum(row["world_hover_taps"] for row in compare)
+    print(f"端到端对照（{len(compare)} 个机位）：3D 口径敲响 {world_ok}/{len(compare)}、"
+          f"旧口径 {legacy_ok}/{len(compare)}；悬停误触发 3D 口径共 {hover} 次")
+
     partial = json.loads((OUT / "partial_calib.json").read_text(encoding="utf-8"))
     usable = partial["conclusion"]["usable_by_subset"]
     at45 = {name: info["mm_mean_by_pitch"]["45"] for name, info in usable.items()}
     print("角标子集（45° 键中心误差 mm）：" + "  ".join(
         f"{name}={value:.2f}" for name, value in at45.items()))
-    real = json.loads((OUT / "real_hand_check.json").read_text(encoding="utf-8"))
-    with_world = sum(1 for row in real if row.get("has_world"))
-    palms = [row["palm_mm"] for row in real
-             if isinstance(row.get("palm_mm"), (int, float))
-             and row["palm_mm"] == row["palm_mm"]]
-    if palms:
-        print(f"真实画面：{with_world}/{len(real)} 帧有世界坐标，掌长 "
-              f"{min(palms):.1f}–{max(palms):.1f}mm")
-    pages = sorted((OUT / "pages").glob("*.png"))
-    print(f"渲染图：{len(pages)} 张 → {OUT / 'pages'}")
+
+    if video is not None and (OUT / "live_check.json").is_file():
+        live = json.loads((OUT / "live_check.json").read_text(encoding="utf-8"))
+        palm = live.get("palm_mm") or {}
+        jump = live.get("palm_jump") or {}
+        print(f"真实画面体检（{video.name}）：{live['frame_size'][0]}×{live['frame_size'][1]} "
+              f"@ {live['fps']:.1f}fps，{live['frames']} 帧；world_rate {live['world_rate']:.2%}、"
+              f"depth_rate {live['depth_rate']:.2%}；掌长 p50={palm.get('p50')}mm、"
+              f"帧间跳变 p99={jump.get('p99')}%")
+        print(f"   单帧耗时：检测 {live['ms_detect']:.1f}ms / 平滑 {live['ms_smooth']:.2f}ms"
+              f" / 深度 {live['ms_depth']:.2f}ms")
+    else:
+        print("真实画面体检：跳过（_output/ 下没有 taps_*.mp4 录屏）")
+
+    pages = OUT / "pages" / "summary.json"
+    if pages.is_file():
+        page = json.loads(pages.read_text(encoding="utf-8"))
+        checks = page["checks"]
+        print(f"无头渲染：{checks['images']} 张，尺寸全部 {page['viewport']['width']}×"
+              f"{page['viewport']['height']}={checks['all_viewport_sized']}，"
+              f"最暗一张 std={checks['min_std']:.2f}，重投影 {checks['reproj_err_px']}px")
+
+    release = _release_build_info()
+    if release is not None:
+        info_path, info = release
+        folder = info_path.parent
+        total = sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
+        count = sum(1 for path in folder.rglob("*") if path.is_file())
+        print(f"发布物组装（--no-runtime）：{info['file_count']} 个文件 / {info['bytes']:,} 字节；"
+              f"目录合计 {count} 个 / {total:,} 字节"
+              f"（含 build_info.json {total - info['bytes']} 字节）")
 
 
 def main() -> int:
-    print("一键复跑：单元测试 → 四组实验 → 渲染")
+    print("一键复跑：单元测试 → 六组实验 → 渲染 → 发布物组装")
     started = time.perf_counter()
-    passed, failed = _tests()
-    ok_steps = 0
-    for title, args in (
+    passed, failed, test_total = _tests()
+
+    video = _video_for_replay()
+    steps: list[tuple[str, list[str]]] = [
         ("机位扫描", ["-m", "tools.night.tilt_model"]),
         ("灵敏度分档", ["-m", "tools.night.sensitivity"]),
         ("纯几何复核", ["-m", "tools.night.geometry_check"]),
         ("新旧口径对照", ["-m", "tools.night.measure_session"]),
         ("角标子集实验", ["-m", "tools.night.partial_calib_study"]),
         ("无头渲染", ["-m", "tools.night.render_pages"]),
-    ):
-        ok, _ = _run(title, args)
+        ("发布物组装", ["-m", "tools.night.make_release", "--no-runtime",
+                        "--out", str(RELEASE_CHECK), "--force"]),
+    ]
+    if video is not None:
+        steps.insert(6, ("真实画面体检", ["-m", "tools.night.live_check",
+                                          "--video", str(video)]))
+
+    ok_steps = 0
+    for title, args in steps:
+        ok, _, _ = _run(title, args)
         ok_steps += 1 if ok else 0
+
     try:
-        _summary()
-    except Exception as exc:  # noqa: BLE001 - 摘要失败不影响前面的结论
-        print(f"\n[摘要] 读不到某些产物：{exc}")
+        _summary(test_total, video)
+    except Exception as exc:  # noqa: BLE001 - 摘要读不到产物不该盖掉前面的结论
+        print(f"\n[摘要] 读不到某些产物：{type(exc).__name__}: {exc}")
+
     elapsed = time.perf_counter() - started
-    print("\n" + "=" * 66)
-    print(f"测试文件 {passed} 通过 / {failed} 失败；实验 {ok_steps}/6 通过；"
-          f"总耗时 {elapsed:.1f}s")
-    print("=" * 66)
-    return 0 if failed == 0 and ok_steps == 6 else 1
+    print("\n" + "=" * 70)
+    print(f"测试文件 {passed} 通过 / {failed} 失败（共 {test_total} 项）；"
+          f"步骤 {ok_steps}/{len(steps)} 通过；总耗时 {elapsed:.1f}s")
+    print("=" * 70)
+    return 0 if failed == 0 and ok_steps == len(steps) else 1
 
 
 if __name__ == "__main__":

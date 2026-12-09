@@ -10,7 +10,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `fake_camera.py` | 合成“手机拍到的 A3 键盘纸”画面；用**真实检测链路**标定回来；按 App 同路径生成 `CameraSnapshot` |
-| `render_pages.py` | 用 `GameView` 无头渲染 7 个页面到 `_output/pages/`，并打印一张 JSON 汇总 |
+| `render_pages.py` | 用 `GameView` 无头渲染 10 个页面到 `_output/pages/`，并打印一张 JSON 汇总（`--only 08,09` 只重渲指定前缀的几页，不覆盖 `summary.json`） |
 | `README.md` | 本文件 |
 
 `fake_camera.py` 对外三个入口：
@@ -42,7 +42,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 & $py -X utf8 tools\night\fake_camera.py
 ```
 
-2）渲染全部 7 页到 `_output/pages/`（同时写 `summary.json`）：
+2）渲染全部 10 页到 `_output/pages/`（同时写 `summary.json`）：
 
 ```powershell
 & $py -X utf8 tools\night\render_pages.py
@@ -59,7 +59,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 
 ## 产物
 
-`_output/pages/` 下 7 张图，命名 `NN_页面.png`，尺寸 = `Viewport.fit(1440, 900)` = **984×900**：
+`_output/pages/` 下 10 张图，命名 `NN_页面.png`，尺寸 = `Viewport.fit(1440, 900)` = **984×900**：
 
 | 文件 | 页面 | 相机 |
 | --- | --- | --- |
@@ -70,6 +70,9 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `05_free_已标定.png` | `free` | 有，已标定（`rectify_preview`，悬停 C5） |
 | `06_practice.png` | `practice`（小星星，已弹对 3 音，第 4 音按下中） | 有，已标定 |
 | `07_teaching.png` | `teaching`（小星星，目标 C4 亮起） | 有，已标定 |
+| `08_hint_nohand.png` | `free` + 教练提示「手还没进画面」 | 有，已标定 |
+| `09_hint_handlost.png` | `practice` + 教练提示「手离开画面了」 | 有，已标定 |
+| `10_hint_low3d.png` | `free` + 教练提示「3D 跟踪不稳」 | 有，已标定（`world_use_rate` 调低） |
 
 `summary.json` 每张图都带：尺寸、`std`、`camera_preview_rect()`、`renderer_box`
 （`left/right/top/bottom`，其中 `top` 取 `src.app.render.TOP`，因为 `PianoRenderer`
@@ -113,24 +116,24 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 
 | 文件 | 作用 | 命令 |
 | --- | --- | --- |
-| 	ilt_model.py | 针孔相机 + 三段指骨手模型，扫描相机俯角，量“旧口径 vs 3D 口径”的读数 | python -m tools.night.tilt_model |
+| `tilt_model.py` | 针孔相机 + 三段指骨手模型，扫描相机俯角，量“旧口径 vs 3D 口径”的读数 | python -m tools.night.tilt_model |
 | sensitivity.py | 按“指尖实际下落 4/8/12/20mm”分档，看两种口径各读多少 | python -m tools.night.sensitivity |
 | geometry_check.py | 只用一个点复核“投影位移 ∝ cot(俯角)”，不依赖手模型 | python -m tools.night.geometry_check |
 | measure_session.py | 端到端对照：悬停 2 秒的误触发 + 敲击是否命中（含平滑器） | python -m tools.night.measure_session |
 | partial_calib_study.py | 角标子集（同侧/对角/三角/四角）× 俯角的键中心误差实验 | python -m tools.night.partial_calib_study |
-| 
-eal_hand_check.py | 用录屏里的**真实相机画面**跑真 MediaPipe，查世界坐标可用性与掌长 | python -m tools.night.real_hand_check --video <mp4> --seconds 6,12,18 |
+| `real_hand_check.py` | 用录屏里的**真实相机画面**跑真 MediaPipe，查世界坐标可用性与掌长 | python -m tools.night.real_hand_check --video <mp4> --seconds 6,12,18 |
 | collect_taps.py | 真机敲击采集：敲的同时按空格标注，落盘 JSON；--save-video 可同时录原始帧供离线复算 | python -m tools.night.collect_taps --camera 0 --seconds 60 --save-video |
-| 	ap_metrics.py | 把采集结果算成 TP / 漏检 / 错键 / 误触 | python -m tools.night.tap_metrics --latest |
+| `tap_metrics.py` | 把采集结果算成 TP / 漏检 / 错键 / 误触 | python -m tools.night.tap_metrics --latest |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
+| `run_all.py` | 一键复跑：22 个测试文件 + 6 组实验 + 真实画面体检 + 渲染 + 发布物组装，最后打印可对账的摘要 | python -m tools.night.run_all |
 
-产物都在 _output/：	ilt_sweep.json、sensitivity.json、geometry_check.json、
-session_compare.json、partial_calib.json、
-eal_hand_check.json、pages/*.png、	aps_*.json、release/VirtualPiano-<版本>-win64/（发布目录）。
+产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
+`session_compare.json`、`partial_calib.json`、`real_hand_check.json`、`live_check.json`、
+`pages/*.png`、`taps_*.json`、`release/VirtualPiano-<版本>-win64/`（发布目录）。
 
 ## 一条容易踩的坑（写在这里免得再踩）
 
-合成相机的 	arget 必须对准**纸面中心**。早先默认 target 在原点，纸偏在画面一角，
+合成相机的 target 参数必须对准**纸面中心**。早先默认 target 在原点，纸偏在画面一角，
 透视被极端放大，测出来的“旧口径随俯角放大 13 倍”会虚高成 200 倍——结论方向对，数字全错。
 现在所有脚本都用 _paper_center(paper) 取中心。
