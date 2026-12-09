@@ -131,6 +131,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `real_hand_check.py` | 用录屏里的**真实相机画面**跑真 MediaPipe，查世界坐标可用性与掌长 | python -m tools.night.real_hand_check --video <mp4> --seconds 6,12,18 |
 | collect_taps.py | 真机敲击采集：敲的同时按空格标注，落盘 JSON；--save-video 可同时录原始帧供离线复算 | python -m tools.night.collect_taps --camera 0 --seconds 60 --save-video |
 | `tap_metrics.py` | 把采集结果算成 TP / 漏检 / 错键 / 误触 | python -m tools.night.tap_metrics --latest |
+| `tap_protocol.py` | 悬停/敲击**分段**采集协议：按秒自动分段（hover 5s → 敲 10 下 20s → hover 5s → 敲 10 下 20s），标签由程序生成、不用手按键；不存帧、不落视频、不出声；出每段事件率与峰值/速度分位数。**FP 能被证明（hover 段内的事件就是误响），TPR 不能**（没有逐次真值，只报“最多能命中几成”）。`--video` 走 `offline_eval` 的会话管线离线重放，`--json-only` / `--no-window` 供批量用，写 `_output/tap_protocol.json`。需人配合，**不进 `run_all`** | python -m tools.night.tap_protocol --camera 0 |
 | `latency_study.py` | 离线评估“对齐节拍”的偏移估计器：回收精度 / 人类抖动 / 离群鲁棒性 / 少样本，四组各 200 次试验，固定种子 | python -m tools.night.latency_study |
 | `offline_eval.py` | 录屏端到端评测：跑完整 `PianoSession`，出规模与解码 / 帧层 / 槽位稳定性 / 事件 / 帧预算五组数字，写 `_output/offline_eval.json` | python -m tools.night.offline_eval |
 | `frame_profile.py` | 每帧开销剖析：按 App 的帧循环拆 9 个阶段分别计时（`read`/`pre`/`infer`/`post`/`smooth`/`depth`/`other`/`overlay`/`preview`），背靠背多次取中位数，出 p50/p95/p99 与占比、前 3 热点，写 `_output/frame_profile.json`；`--fingerprint A B` 对账两份 `offline_eval.json` 的行为指纹；`--tradeoff`（默认不开）另跑「缩小推理 / 隔帧推理 vs 现状」的时延–质量实验，写 `_output/frame_tradeoff.json` | python -m tools.night.frame_profile |
