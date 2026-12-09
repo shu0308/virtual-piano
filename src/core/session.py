@@ -44,6 +44,7 @@ class PianoSession:
         self._depth = PalmDepthEstimator(
             smoothing=float(vision_cfg.get("world_depth_smoothing", 0.55)),
             gap_reset_s=float(vision_cfg.get("world_depth_gap_s", 0.35)),
+            stats_window=int(vision_cfg.get("world_depth_stats_window", 240)),
         )
         self.depth_source = str((config.get("detector") or {}).get("depth_source", "auto"))
         # 没有 3D 世界坐标时的替代口径：把“纸面投影位移”按 tan(仰角) 换算回垂直下落。
@@ -77,12 +78,18 @@ class PianoSession:
 
     @property
     def depth_stats(self) -> dict[str, int]:
-        """3D 深度门控计数（`calls/used/各拒绝原因`），给界面算 3D 口径使用率。
+        """3D 深度门控的**滑窗**计数（`calls/used/world_present/window/各拒绝原因`）。
 
         3D 口径被门控拒掉时检测器会**静默**退回图像口径，现场只看 `last_depth_channel`
         分不出“本来就没世界坐标”和“有世界坐标但被门控拒了”，这里直接把原因摆出来。
+        只统计最近 `window` 次调用：整局累计会把开局几帧的误判一直挂在状态带上。
         """
         return self._depth.stats
+
+    @property
+    def world_use_rate(self) -> float | None:
+        """`used / world_present`：有世界坐标时用上了多少（没有世界坐标时返回 None）。"""
+        return self._depth.world_use_rate
 
     def process(self, frame, width, height, *, mirrored=False):
         """Consume A's frame stamped with capture_timestamp()."""

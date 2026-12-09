@@ -1,4 +1,4 @@
-﻿"""验证“下压深度”与机位角度无关的 3D 世界坐标口径。
+"""验证“下压深度”与机位角度无关的 3D 世界坐标口径。
 
 背景
 ----
@@ -175,14 +175,16 @@ class PalmSignTest(unittest.TestCase):
         self.assertAlmostEqual(again["index"], right["index"], delta=1.0)
 
     def test_implausible_world_points_are_rejected(self) -> None:
-        # 3D 估计崩了（手指深度离谱 / 掌长离谱）时宁可不给结果，让检测器退回图像口径
+        # 3D 估计崩了时宁可退回图像口径，也不要把离谱的读数喂给判定逻辑
         from src.core.vision.depth import PalmDepthEstimator
 
         estimator = PalmDepthEstimator(smoothing=0.0)
         world = to_hand_local(HandPose(angles_deg=(10.0, 15.0, 10.0)).world()).copy()
         world[8] = world[8] + np.array([0.0, 0.0, 0.4])  # 指尖被拉到 40cm 外
-        self.assertEqual(estimator.depths(world, "Right", 0.0), {})
-        # 掌长异常（整体缩小一半）同样不接受
+        # 单指离谱只排掉那一根，其余四指照常给出读数（第 4 轮起）
+        self.assertEqual(set(estimator.depths(world, "Right", 0.0)),
+                         {"thumb", "middle", "ring", "pinky"})
+        # 掌长异常（整体缩小一半）同样不接受，且是**整帧**不接受
         squashed = to_hand_local(HandPose(angles_deg=(10.0, 15.0, 10.0)).world()) * 0.4
         self.assertEqual(estimator.depths(squashed, "Right", 0.0), {})
 

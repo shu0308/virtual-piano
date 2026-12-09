@@ -108,17 +108,21 @@ class RejectReasonStatsTest(unittest.TestCase):
         # 没有世界坐标：算 no_world，不能算成形状问题
         self.assertEqual(estimator.depths(None, "Right", 0.0), {})
         self.assertEqual(estimator.stats["no_world"], 1)
-        # 手指深度离谱（指尖被拉到 40cm 外）：算 depth_outlier
+        # 手指深度离谱（指尖被拉到 40cm 外）：算 depth_outlier。
+        # 第 4 轮起单指异常**不连坐**：只排掉那一根，其余四指照常返回。
         world = hand_local().copy()
         world[8] = world[8] + np.array([0.0, 0.0, 0.4])
-        self.assertEqual(estimator.depths(world, "Right", 0.0), {})
+        kept = estimator.depths(world, "Right", 0.0)
+        self.assertEqual(set(kept), {"thumb", "middle", "ring", "pinky"})
         self.assertEqual(estimator.stats["depth_outlier"], 1)
 
     def test_reset_stats_clears_counters_only(self) -> None:
         estimator = PalmDepthEstimator(smoothing=0.0)
         good = scaled_hand(125.0)
         self.assertNotEqual(estimator.depths(good, "Right", 0.0), {})
-        self.assertEqual(estimator.depths(scaled_hand(170.0), "Right", 0.0), {})
+        # 第 4 轮起掌长门控带滞回：刚接受过的这只手在 [MIN*0.85, MAX*1.15] 内继续接受，
+        # 所以这里要用**跳出宽区间**的 200mm 才代表一次真实的拒绝。
+        self.assertEqual(estimator.depths(scaled_hand(200.0), "Right", 0.01), {})
         self.assertEqual(estimator.stats["calls"], 2)
         estimator.reset_stats()
         stats = estimator.stats

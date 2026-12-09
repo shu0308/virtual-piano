@@ -536,6 +536,7 @@ def main(argv=None) -> int:
             estimator = PalmDepthEstimator(
                 smoothing=float(vision_cfg.get("world_depth_smoothing", 0.55)),
                 gap_reset_s=float(vision_cfg.get("world_depth_gap_s", 0.35)),
+                stats_window=int(vision_cfg.get("world_depth_stats_window", 240)),
             )
             print(f"开始测量 {seconds:g} 秒（不开窗口、不存帧，手请留在画面内）…", flush=True)
             elapsed, frame_size = measure(

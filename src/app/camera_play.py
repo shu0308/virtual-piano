@@ -529,11 +529,11 @@ class CameraPlay:
                 # world 表示来自手部 3D 世界坐标（与机位角度无关），image 表示退回旧口径。
                 if session is not None:
                     depth_channel = session.last_depth_channel
-                    # 3D 口径使用率 = 门控放行数 / 门控调用数（累计，跨整局）。
-                    # 一次调用都还没发生时保持 None，别把“没有数据”显示成 0%。
-                    gate = session.depth_stats
-                    if gate["calls"] > 0:
-                        world_use_rate = gate["used"] / gate["calls"]
+                    # 3D 口径使用率 = 门控放行数 / **有世界坐标的**门控调用数（滑窗）。
+                    # 分母不用 calls：拿不到世界坐标的帧（老模型/置信度过低）本来就用不了
+                    # 3D，算进去会把使用率显得比实际乐观。没有世界坐标时保持 None，
+                    # 别把“没有数据”显示成 0%。
+                    world_use_rate = session.world_use_rate
                     values = [value for value in session.last_depths.values()
                               if value is not None]
                     if values:
