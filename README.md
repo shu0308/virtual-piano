@@ -25,7 +25,7 @@ $env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
 ```
 
 - 起 App：`& $py -X utf8 -m src.app.main`（等价双击原包的 `Start-Piano.bat`）
-- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 29 个文件 / 449 项）
+- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 31 个文件 / 515 项）
 - 看版本：`& $py -X utf8 -m src.app.main --version`
 - 看能不能跑：`& $py -X utf8 -m src.app.main --selfcheck`（加 `--camera` 才真探摄像头）
 
@@ -43,14 +43,18 @@ $env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
 产物在 `_output/release/VirtualPiano-<版本>-win64/`，根目录的 `build_info.json` 记着实算的
 版本、提交号与文件数；进目录双击 `Start-Piano.bat` 即可，`SelfCheck.bat` 是同一套自检的 GUI-free 入口。
 
-## 三个现场开关
+## 现场开关
 
 - **F2**：在"3D 口径"与"图像口径（改动前）"之间切换，不重启摄像头、不重新标定。
 - **练习页 →「对齐节拍」**：跟着 8 声嘀敲一遍，实测出这台机器该填的 `offset_ms`
-  （4.5 秒；结果只对本次运行生效，永久生效改 `config/dev.json`，见 `docs/配置说明.md`）。
+  （4.5 秒；结果**自动存进 `config/user.json`**，下次启动仍生效，见 `docs/配置说明.md`）。
 - **练习页 →「节拍器」与「设A/设B/循环」**：前者给稳定的参考拍（默认关，40～200 拍/分），
   后者把一小段圈起来反复练（默认关，成绩不清零，只多一句"第几轮"）。
-- `config/dev.json` → `ui.view_mode = "split"`：界面回退成改动前的分屏布局。
+  速度、开关、A-B 区间和上次弹的曲目都会存下来，下次打开还在。
+- **诊断页 →「保存当前设置」/「恢复默认设置」**：前者把此刻生效的值落盘，后者删掉
+  `config/user.json` 并让**当前会话**立刻回到出厂值（不用重启）。
+- `config/dev.json` → `ui.view_mode = "split"`：界面回退成改动前的分屏布局
+  （`user.json` 里存过视图模式时以它为准：用户的当场选择比出厂值更明确）。
 
 ## 边界
 

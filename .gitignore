@@ -1,8 +1,11 @@
-﻿_analysis/
+_analysis/
 _output/
 *.pyc
 __pycache__/
 models/
 
 docs/patches/
+
+# 用户设置：本机状态、自动生成，不入库（见 docs/配置说明.md 的「user.json」一节）
+config/user.json
 

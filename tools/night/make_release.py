@@ -47,10 +47,12 @@ APP_DIRS = ("src", "tests", "config", "scripts", "fixtures", "assets", "docs")
 APP_FILES = ("README.txt", "README.md", "Start-Piano.bat", "SelfCheck.bat")
 RUNTIME_DIRS = ("runtime", "models")
 
-# 仓库自带但**不该**进发布物的东西：字节码缓存、产物目录、补丁目录（纯文本，体积不小）。
+# 仓库自带但**不该**进发布物的东西：字节码缓存、产物目录、补丁目录（纯文本，体积不小），
+# 以及本机的用户设置 `config/user.json`——那是"我这台机器量出来的值"，打进发布物
+# 等于把自己的偏移/曲目塞给每个下载的人（它也不入库，见 .gitignore）。
 SKIP_DIR_NAMES = {"__pycache__", ".git", "_output", "_analysis", ".pytest_cache", ".mypy_cache"}
 SKIP_SUFFIXES = (".pyc", ".pyo")
-SKIP_SUBTREES = (Path("docs") / "patches",)
+SKIP_SUBTREES = (Path("docs") / "patches", Path("config") / "user.json")
 
 # 自检项：任何一条缺失都说明这次组装不能用。
 REQUIRED_SOURCES = ("src", "config", "README.txt", "Start-Piano.bat", "SelfCheck.bat")

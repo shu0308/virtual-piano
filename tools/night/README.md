@@ -138,7 +138,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `median_study.py` | x 方向中值窗口取多少：`median_window ∈ {1,2,3,5}` 四档各跑一遍，量 **A 录屏事件/键位吻合率（含成对"救回/弄坏"）、B 单点尖峰衰减与恢复帧数 + 真实数据尖峰普查、C 7 机位悬停误触、D 移动手稳态滞后**，按预置规则给出决策，写 `_output/median_study.json` | python -m tools.night.median_study |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
-| `run_all.py` | 一键复跑：29 个测试文件 + 7 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析，最后打印可对账的摘要 | python -m tools.night.run_all |
+| `run_all.py` | 一键复跑：31 个测试文件 + 7 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析，最后打印可对账的摘要 | python -m tools.night.run_all |
 
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
 `session_compare.json`、`partial_calib.json`、`keymap_audit.json`、`real_hand_check.json`、

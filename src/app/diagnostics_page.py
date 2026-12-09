@@ -50,7 +50,9 @@ MAX_CHECK_LINES = 14       # 自检表最多画几行（超出写成"另 N 项"�
 TABLE_MAX_Y = 900          # 自检表的硬下界（再往下就压到底部那行提示了）
 
 TITLE = "诊断 / 关于"
-SUBTITLE = "只读页面：显示版本、路径、运行参数与自检结果，不会改动任何配置"
+# 这一屏的读数全是只读的；唯一会写盘的是顶栏那两个设置按钮，所以副标题把这件事
+# 说清楚，而不是继续声称"不会改动任何配置"（那句话已经不成立了）。
+SUBTITLE = "读数只读：版本、路径、运行参数、自检结果；只有顶栏两个设置按钮会改动 config/user.json"
 FOOTNOTE = "自检在后台线程里跑，不开摄像头（probe_camera=False）"
 PURPOSE = "报障时把这一屏发出来：版本、commit、路径与自检结果就都在里面了"
 
@@ -338,16 +340,19 @@ class DiagnosticsPage:
     def checks(self) -> tuple[Check, ...]:
         return self.runner.checks
 
-    def layout(self, *, camera_text: str, width: int, height: int) -> tuple[Line, ...]:
+    def layout(self, *, camera_text: str, width: int, height: int,
+               settings: tuple[str, str] = (), settings_note: str = "") -> tuple[Line, ...]:
         key = (self.runner.checks, self.runner.environment, self.runner.running,
-               self.runner.elapsed_s, self.runner.error, camera_text, width, height)
+               self.runner.elapsed_s, self.runner.error, camera_text, width, height,
+               tuple(settings), settings_note)
         if key != self._layout_key:
             self._layout_key = key
             self._layout = build_layout(
                 self.runner.environment, self.runner.checks,
                 running=self.runner.running, elapsed_s=self.runner.elapsed_s,
                 error=self.runner.error, camera_text=camera_text,
-                width=width, height=height)
+                width=width, height=height, settings=settings,
+                settings_note=settings_note)
         return self._layout
 
 
@@ -375,11 +380,15 @@ def summary_line(checks: tuple[Check, ...], *, running: bool,
 
 def build_layout(environment: Environment | None, checks: tuple[Check, ...], *,
                  running: bool, camera_text: str, width: int, height: int,
-                 elapsed_s: float | None = None, error: str = "") -> tuple[Line, ...]:
+                 elapsed_s: float | None = None, error: str = "",
+                 settings: tuple[str, str] = (), settings_note: str = "") -> tuple[Line, ...]:
     """整页的排版。纯函数：同输入同输出，测试不用起窗口也能断言每行的位置与颜色。
 
     纵向是从上往下累加的游标（`y`），因为自检项可能折成两行，总高度事先不可知；
     折行与条数上限一起保证最坏情况也落在 `TABLE_MAX_Y` 以上。
+
+    `settings` / `settings_note` 是"user.json 现场读数"和"上一次点了什么"，
+    不传就整段不画（老的调用点版面与之前逐字一致）。
     """
     right = width - MARGIN
     lines: list[Line] = []
@@ -423,6 +432,25 @@ def build_layout(environment: Environment | None, checks: tuple[Check, ...], *,
     add("摄像头（实时）", MARGIN, y, .5, MUTED)
     add(camera_text, MARGIN + 320, y, .5, WHITE)
     y += ROW_STEP + 14
+
+    # -- 用户设置（只有调用方给了内容才画）-------------------------------
+    # 挤成一行是刻意的：这一屏的下半截是自检表，版面多占一行，最下面那一两项
+    # 自检就会掉进"另有 N 项"。一行足够说清"文件在哪、和出厂值差几项"。
+    if any(settings) or settings_note:
+        add("用户设置（自动生成、不入库；顶栏可保存 / 恢复默认）", MARGIN, y, .5, HOVER)
+        y += SECTION_STEP
+        where, items = settings if settings else ("", "")
+        column = right - MARGIN - 320
+        add("文件", MARGIN, y, .5, MUTED)
+        summary = " · ".join(part for part in (where, items) if part)
+        add(elide(summary, .5, column), MARGIN + 320, y, .5, WHITE if summary else MUTED)
+        y += ROW_STEP
+        if settings_note:
+            # 刚点完「保存」/「恢复默认」的那一句：TAP 是"做成了"，RED 是"没做成"。
+            add(elide(settings_note, .5, right - MARGIN), MARGIN, y, .5,
+                RED if "没能" in settings_note else TAP)
+            y += ROW_STEP
+        y += 12
 
     # -- 自检 -----------------------------------------------------------
     add("自检", MARGIN, y, .5, HOVER)

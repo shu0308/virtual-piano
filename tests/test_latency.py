@@ -480,7 +480,8 @@ class AlignFlowTest(unittest.TestCase):
         notice = view.latency_notice()
         self.assertIn("已对齐", notice[0][0])
         self.assertIn("+38ms", notice[0][0])
-        self.assertIn("仅本次有效", notice[1][0])
+        self.assertIn("已保存", notice[1][0],
+                      msg="对齐结果现在会自动落进用户设置，第二行该说明这一点")
 
     def test_not_enough_taps_keeps_the_old_offset(self) -> None:
         """失败流程：只给 8 声里的 3 下 → 报中文原因、**不动**已有偏移、不发命令。"""

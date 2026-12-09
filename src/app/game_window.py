@@ -16,7 +16,7 @@ from PIL import Image, ImageTk
 
 from src.app.backdrop import PianoBackdrop
 from src.app.camera_play import CAMERA_PREVIEW_SIZE, CameraPlay, keybed_crop
-from src.app.diagnostics_page import DiagnosticsPage
+from src.app.diagnostics_page import DiagnosticsPage, describe_file
 from src.app.practice import (
     METRONOME_BEATS_PER_BAR, METRONOME_DEFAULT_BPM, METRONOME_STEP_BPM, RED, SCORE_HEIGHT,
     SCORE_TOP, SONGS, Metronome, PracticeRound, clamp_bpm, practice_frame,
@@ -27,6 +27,7 @@ from src.app.render import (
 )
 from src.app.sound import PianoSound
 from src.app.teaching import TeachingRound, teaching_frame
+from src.core import user_settings
 from src.core.latency import BeatAlignment, OffsetEstimate, format_estimate
 from src.core.types import TapEvent
 
@@ -52,6 +53,12 @@ DIAG_BUTTON = (72, 736, 264, 792)
 HOME_BUTTONS = (TEACH_BUTTON, PLAY_BUTTON, FREE_BUTTON, DIAG_BUTTON)
 # 诊断页右上角的“重新检查”：与其它页右上角那个动作按钮同一行（y=35~82）。
 REFRESH_BUTTON = (940, 35, 1068, 82)
+# 设置的两个动作：放在「返回主页」(20~148) 与「重新检查」(940~1068) 之间那条
+# 一直是空的顶栏里，不占正文、不挪动任何读数。宽度按 .56 字号的中文标签算
+# （96px + 14px 左内边距），留 30px 余量。
+SAVE_SETTINGS_BUTTON = (160, 35, 300, 82)
+RESET_SETTINGS_BUTTON = (312, 35, 452, 82)
+SETTINGS_BUTTONS = (SAVE_SETTINGS_BUTTON, RESET_SETTINGS_BUTTON)
 SONG_BUTTONS = tuple((72 + (i % 2) * 500, 350 + (i // 2) * 112,
                       548 + (i % 2) * 500, 447 + (i // 2) * 112) for i in range(len(SONGS)))
 FLASH_SECONDS = .26
@@ -200,6 +207,23 @@ def _beats_per_bar(value) -> int:
     return number if 1 <= number <= 8 else METRONOME_BEATS_PER_BAR
 
 
+def factory_settings(config: dict | None = None) -> dict:
+    """出厂值：``config/dev.json`` 里能表达的那几项，其余取设置模块的默认。
+
+    没有 ``config/user.json`` 时界面看到的就应该是这些值——也就是接入设置之前
+    的那一套。``last.*`` 没有出厂配置可读，恒为默认（不记得上一次 = 第一次打开）。
+    """
+    config = config or {}
+    ui = config.get("ui") or {}
+    values = dict(user_settings.DEFAULTS)
+    values["offset_ms"] = float(config.get("offset_ms", 0) or 0.0)
+    mode = str(ui.get("view_mode", "merged"))
+    values["ui.view_mode"] = mode if mode in user_settings.VIEW_MODES else "merged"
+    values["practice.metronome_bpm"] = clamp_bpm(
+        ui.get("metronome_bpm", METRONOME_DEFAULT_BPM))
+    return values
+
+
 def escape_action(page: str, *, fullscreen: bool) -> str:
     """Esc 的统一语义：满屏先退出满屏；非主页回上一层；在主页才关窗口。
 
@@ -252,13 +276,28 @@ def draw_button(frame, bounds, title, detail, pointer, primary=False, scale=1.0,
 
 class GameView:
     def __init__(self, renderer, sound, initial_page: str, *,
-                 config: dict | None = None, selfcheck: DiagnosticsPage | None = None):
+                 config: dict | None = None, selfcheck: DiagnosticsPage | None = None,
+                 settings: dict | None = None, settings_root=None):
         self.renderer = renderer
         self.sound = sound
         self.config = dict(config or {})
         # 诊断页的后台自检：入参可注入，测试用假 collect_checks，不跑 mediapipe。
         self.selfcheck = selfcheck or DiagnosticsPage(
             ROOT, config=self.config or None)
+        # 用户设置：出厂值打底、`config/user.json` 覆盖。
+        #
+        # `settings_root=None` 表示**不落盘**：离屏渲染、测试、以及任何不走
+        # `run_game` 的用法都不会因为点了下按钮就在仓库里生成 `config/user.json`
+        # （也避免仓库目录只读时每一步都报错）。真正写盘只发生在 `run_game` 里，
+        # 那里显式把仓库根传进来。
+        self.factory = factory_settings(self.config)
+        self.settings_root = Path(settings_root) if settings_root is not None else None
+        self.settings = dict(self.factory)
+        self.settings.update(user_settings.sanitize(
+            {key: value for key, value in (settings or {}).items()
+             if key in user_settings.WHITELIST}))
+        # `load()` 在文件坏掉时会给一句中文原因，带进诊断页回显（"为什么我的设置没生效"）。
+        self.settings_note = str(getattr(settings, "warning", "") or "")
         self.songs = tuple(song for song in SONGS if max(song.pitches) < len(renderer.names))
         self.practice: PracticeRound | TeachingRound | None = None
         self.lesson_mode = "practice"
@@ -283,17 +322,19 @@ class GameView:
         self.depth_note_at = 0.0
         # “对齐节拍”：当前这一轮对齐（None = 没有在做），以及要显示的两行结果。
         self.latency: BeatAlignment | None = None
-        self.offset_ms = 0.0          # 当前生效的判定偏移（config 里的值，或对齐结果）
+        self.offset_ms = 0.0          # 当前生效的判定偏移（设置里的值，或对齐结果）
         self._notice: tuple[tuple[str, tuple[int, int, int]], ...] = ()
         self._notice_at: float | None = None
-        # 节拍器（第 18 轮）：默认**关**，只发声，不喂判定、不进 attempts。
-        # 速度可以在 config 的 ui.metronome_bpm 里给个默认值（缺省 100）。
+        # 节拍器：默认**关**，只发声，不喂判定、不进 attempts。
+        # 速度取自设置（没存过就是 config 的 ui.metronome_bpm，再没有就 100）。
         ui = self.config.get("ui") or {}
         self.metronome = Metronome(
-            bpm=clamp_bpm(ui.get("metronome_bpm", METRONOME_DEFAULT_BPM)),
+            bpm=clamp_bpm(self.settings["practice.metronome_bpm"]),
             beats_per_bar=_beats_per_bar(ui.get("metronome_beats_per_bar")),
         )
         self.background = np.full((STAGE_HEIGHT, STAGE_WIDTH, 3), APP_BACKGROUND, dtype=np.uint8)
+        # 初值另走一遍"铺设置"：启动与「恢复默认」共用同一条路，两处不会漂。
+        self.apply_settings()
 
     def button_scale(self, bounds):
         motion = self.button_motion
@@ -302,6 +343,120 @@ class GameView:
     def draw_button(self, frame, bounds, title, detail="", *, primary=False, accent=False):
         draw_button(frame, bounds, title, detail, self.pointer, primary,
                     self.button_scale(bounds), accent=accent)
+
+    # ------------------------------------------------------------------
+    # 用户设置：出厂值 / 覆盖层 / 落盘
+    # ------------------------------------------------------------------
+
+    def apply_settings(self) -> None:
+        """把 `self.settings` 铺到真正生效的地方（启动与「恢复默认」共用这一条路）。
+
+        恢复默认要求"当前会话立刻生效、不必重启"；如果那里另写一份赋值，两处
+        迟早会漂，所以只留这一条。
+        """
+        settings = self.settings
+        self.offset_ms = float(settings["offset_ms"])
+        self.view_mode = settings["ui.view_mode"]
+        self.lesson_mode = settings["last.mode"]
+        self.metronome.set_bpm(int(settings["practice.metronome_bpm"]), self.frame_time)
+        if settings["practice.metronome_on"]:
+            if not self.metronome.running:
+                self.metronome.start(self.frame_time)
+        else:
+            self.metronome.stop()
+        if self.camera is not None:
+            # 偏移是判定器真正用的那个数：改完要经摄像头线程落到当前会话（见 toggle_camera）。
+            self.camera.commands.put(("offset", self.offset_ms))
+        practice = self.practice if isinstance(self.practice, PracticeRound) else None
+        if practice is not None:
+            practice.loop_a = settings["practice.loop_a"]
+            practice.loop_b = settings["practice.loop_b"]
+            practice.looping = bool(settings["practice.loop_on"])
+
+    def persist(self, patch: dict) -> tuple[bool, str]:
+        """改了就存：先更新内存里的 settings，再落盘（`settings_root=None` 时只改内存）。
+
+        为什么是"改了就存"而不是"退出时存"：点 X、任务管理器结束、拔电源都不给
+        退出钩子任何机会，用户看到的就是"设置又丢了"；而每改一个值写一次文件的
+        代价是一条 <500 字节的 JSON + 一次 rename，比画一帧便宜几个数量级。
+        """
+        clean = user_settings.sanitize(patch)
+        self.settings.update(clean)
+        if self.settings_root is None:
+            return True, ""
+        return user_settings.save(self.settings_root, clean)
+
+    def restore_loop(self) -> None:
+        """把存下来的 A-B 区间套到当前这一局上（只有"还是那首歌"时才调用）。
+
+        区间是"这首歌的第几个音"，所以必须按这首歌的音数再验一次：25 键的白名单
+        只管住了下标的上界，管不住"A=20 套到 14 个音的曲子上"。
+        """
+        practice = self.practice
+        if not isinstance(practice, PracticeRound):
+            return
+        first = self.settings["practice.loop_a"]
+        last = self.settings["practice.loop_b"]
+        if first is None or last is None:
+            return
+        if not 0 <= int(first) <= int(last) < len(practice.song.pitches):
+            return
+        practice.loop_a, practice.loop_b = int(first), int(last)
+        practice.looping = bool(self.settings["practice.loop_on"])
+
+    def current_settings(self) -> dict:
+        """界面上此刻**真的生效**的那组值（「保存当前设置」用的快照）。"""
+        values = dict(self.settings)
+        values["offset_ms"] = float(self.offset_ms)
+        values["ui.view_mode"] = self.view_mode
+        values["practice.metronome_bpm"] = int(self.metronome.bpm)
+        values["practice.metronome_on"] = bool(self.metronome.running)
+        values["last.mode"] = self.lesson_mode
+        practice = self.practice if isinstance(self.practice, PracticeRound) else None
+        if practice is not None:
+            values["practice.loop_a"] = practice.loop_a
+            values["practice.loop_b"] = practice.loop_b
+            values["practice.loop_on"] = bool(practice.looping)
+            values["last.song"] = practice.song.title
+        return values
+
+    def save_settings_now(self) -> str:
+        """诊断页「保存当前设置」：把这一屏上生效的值写进 user.json。"""
+        ok, reason = self.persist(self.current_settings())
+        self.settings_note = "已保存当前设置" if ok else f"没能保存：{reason}"
+        return "save-settings"
+
+    def reset_settings_now(self) -> str:
+        """诊断页「恢复默认设置」：删掉 user.json，并让当前会话立刻回到出厂值。"""
+        ok, reason = (True, "")
+        if self.settings_root is not None:
+            ok, reason = user_settings.reset(self.settings_root)
+        self.settings = dict(self.factory)
+        self.apply_settings()
+        # 即使删不掉文件（只读目录），本次运行也照样回到出厂值：用户点的这一下
+        # 必须当场看到效果，落盘失败另行说明。
+        self.settings_note = "已恢复出厂设置" if ok else f"已恢复本次运行；{reason}"
+        return "reset-settings"
+
+    def settings_summary(self) -> tuple[str, str]:
+        """诊断页「用户设置」那一行的两段读数：(文件现场读数, 与出厂值的差异)。
+
+        排版时两段用 ` · ` 合成一行（见 `diagnostics_page.build_layout`）。每画一帧
+        现算（一次 stat + 一次字典比对），所以点完「保存」/「恢复默认」那一行立刻
+        是新状态，不必等下一次「重新检查」——"回显"能当证据用的前提就是它是现算的。
+        不落盘（settings_root=None）时如实写"未接入"。
+        """
+        root = self.settings_root
+        if root is None:
+            where = "未接入（本次运行不写盘）"
+        else:
+            _label, where = describe_file(user_settings.path_for(root), "user.json", base=root)
+        changed = [key for key in user_settings.WHITELIST
+                   if self.settings.get(key) != self.factory.get(key)]
+        if not changed:
+            return where, "全部出厂值"
+        shown = "、".join(changed[:3]) + ("…" if len(changed) > 3 else "")
+        return where, f"覆盖 {len(changed)} 项：{shown}"
 
     def home(self, width=STAGE_WIDTH, height=STAGE_HEIGHT):
         frame = np.full((height, width, 3), APP_BACKGROUND, dtype=np.uint8)
@@ -378,10 +533,34 @@ class GameView:
         self.enter(self.lesson_mode)
         song = self.songs[index]
         self.practice = TeachingRound(song) if self.lesson_mode == "teaching" else PracticeRound(song)
+        if self.settings["last.song"] == song.title:
+            # 还是上次那首：把 A-B 区间接回来（"只练那一小段"不该每次重设）。
+            self.restore_loop()
+            self.persist({"last.mode": self.lesson_mode})
+        else:
+            # 换了曲子：A/B 是"上一首的第几个音"，套过来会指到别处甚至越界，
+            # 所以连同落盘的那份一起清掉，不留一个会误导下一次启动的残值。
+            self.persist({"last.song": song.title, "last.mode": self.lesson_mode,
+                          "practice.loop_a": None, "practice.loop_b": None,
+                          "practice.loop_on": False})
 
     def open_library(self, mode):
         self.lesson_mode = mode
         self.enter("library")
+        # 曲库里把上次弹的那首框住：Tab/回车就从它开始，不必从头再选一遍。
+        self.focus_index = self.saved_song_focus()
+
+    def saved_song_focus(self) -> int | None:
+        """上次弹的那首在曲库 `controls()` 里的位置（HOME 占 0，所以是下标 +1）。
+
+        存的是**曲名**而不是下标：曲目表增删或重排之后，下标会指到另一首曲子上，
+        曲名最多是"找不到了"——那时干脆不框，回到"从头选"的老样子。
+        """
+        title = self.settings.get("last.song")
+        if not title:
+            return None
+        return next((index + 1 for index, song in enumerate(self.songs)
+                     if song.title == title), None)
 
     def restart_practice(self):
         self.last_tap = None
@@ -414,15 +593,20 @@ class GameView:
     def diagnostics_frame(self):
         """诊断页的一帧：先非阻塞地收一次后台结果，再照着排版画。
 
-        首帧一定是"正在检查…"：自检在后台线程里跑，这里不等它。
+        首帧一定是"正在检查…"：自检在后台线程里跑，这里不等它。设置那两行是
+        **现算**的（见 `settings_summary`），所以顶栏两个按钮点完当场就能看到回显。
         """
         self.selfcheck.poll()
         stage = self.background.copy()
         for line in self.selfcheck.layout(camera_text=self.camera_text(),
-                                          width=STAGE_WIDTH, height=STAGE_HEIGHT):
+                                          width=STAGE_WIDTH, height=STAGE_HEIGHT,
+                                          settings=self.settings_summary(),
+                                          settings_note=self.settings_note):
             put_text(stage, line.text, line.x, line.baseline, line.size, line.color,
                      line.thickness, serif=line.serif)
         self.draw_button(stage, HOME_BUTTON, "返回主页")
+        self.draw_button(stage, SAVE_SETTINGS_BUTTON, "保存当前设置")
+        self.draw_button(stage, RESET_SETTINGS_BUTTON, "恢复默认设置")
         self.draw_button(stage, REFRESH_BUTTON, "重新检查",
                          primary=self.selfcheck.running)
         return stage
@@ -433,7 +617,7 @@ class GameView:
         if self.page == "library":
             return (HOME_BUTTON, *SONG_BUTTONS[:len(self.songs)])
         if self.page == "diagnostics":
-            return (HOME_BUTTON, REFRESH_BUTTON)
+            return (HOME_BUTTON, *SETTINGS_BUTTONS, REFRESH_BUTTON)
         sidebar = self.sidebar_controls()
         if self.page == "practice" and self.practice is not None and not self.practice.finished:
             return (HOME_BUTTON, SKIP_BUTTON, ALIGN_BUTTON, ROUND_BUTTON,
@@ -542,10 +726,15 @@ class GameView:
         if estimate.offset_ms is not None:
             self.offset_ms = float(estimate.offset_ms)
             if self.camera is not None:
-                # 交给摄像头线程作用到当前会话的 judge；只改内存，不写回配置。
+                # 交给摄像头线程作用到当前会话的 judge。
                 self.camera.commands.put(("offset", self.offset_ms))
+            # 对齐的成果直接落进用户设置：这个数就是"这台机器该填多少"，
+            # 让用户再抄一遍到 dev.json 等于把活推回去。
+            saved, _reason = self.persist({"offset_ms": self.offset_ms})
+        else:
+            saved = True     # 失败路径不改偏移，提示里的那半句也就无从谈起
         color = TAP if estimate.offset_ms is not None else RED
-        lines = format_estimate(estimate, current_ms=self.offset_ms)
+        lines = format_estimate(estimate, current_ms=self.offset_ms, saved=saved)
         self._set_notice(tuple([(lines[0], color)]
                                + [(line, MUTED) for line in lines[1:]]), now)
 
@@ -608,11 +797,14 @@ class GameView:
             self.metronome.stop()
         else:
             self.metronome.start(now)
+        self.persist({"practice.metronome_on": bool(self.metronome.running)})
         return self.metronome.running
 
     def set_metronome_bpm(self, bpm: int, now: float) -> int:
         """调档（自动夹到 40～200），返回生效的速度。"""
-        return self.metronome.set_bpm(bpm, now)
+        speed = self.metronome.set_bpm(bpm, now)
+        self.persist({"practice.metronome_bpm": int(speed)})
+        return speed
 
     def set_loop_mark(self, which: str, now: float) -> str:
         """「设A」/「设B」/「循环」三个按钮的共同入口，返回要显示的那行中文。"""
@@ -624,6 +816,9 @@ class GameView:
             line = self.practice.set_loop_b()
         else:
             line = self.practice.toggle_loop()
+        self.persist({"practice.loop_a": self.practice.loop_a,
+                      "practice.loop_b": self.practice.loop_b,
+                      "practice.loop_on": bool(self.practice.looping)})
         self._set_notice(((line, TAP),), now)
         return line
 
@@ -879,6 +1074,7 @@ class GameView:
                 return f"song:{index}"
         if contains(VIEW_BUTTON, point):
             self.view_mode = "split" if self.view_mode == "merged" else "merged"
+            self.persist({"ui.view_mode": self.view_mode})
             return f"view:{self.view_mode}"
         return None
 
@@ -906,6 +1102,10 @@ class GameView:
             if contains(HOME_BUTTON, point):
                 self.enter("home")
                 return "home"
+            if contains(SAVE_SETTINGS_BUTTON, point):
+                return self.save_settings_now()
+            if contains(RESET_SETTINGS_BUTTON, point):
+                return self.reset_settings_now()
             if contains(REFRESH_BUTTON, point):
                 return "refresh" if self.selfcheck.start() else "busy"
             return None
@@ -1038,6 +1238,7 @@ class GameView:
     def switch_mode(self, mode):
         """侧边栏切模式：不离开播放页，也不重启摄像头。"""
         self.lesson_mode = mode
+        self.persist({"last.mode": mode})
         if mode == "free":
             self.enter("free")
             return
@@ -1248,14 +1449,13 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
     backdrop_id = canvas.create_image(0, 0, anchor="nw", state="disabled")
     image_id = canvas.create_image(0, 0, anchor="nw")
     sound = PianoSound(renderer.names)
-    view = GameView(renderer, sound, initial_page, config=config)
+    # 用户设置：出厂值（dev.json）打底、config/user.json 覆盖。没有这个文件时
+    # 读到的东西与接入设置之前逐位一致——`factory_settings` 就是原来那几个值。
+    # 只有这里传 settings_root：其它地方一律不落盘（见 GameView.__init__）。
+    settings = user_settings.load(ROOT, defaults=factory_settings(config))
+    view = GameView(renderer, sound, initial_page, config=config,
+                    settings=settings, settings_root=ROOT)
     view.debug_taps = bool(config.get("debug_taps", False))
-    # 判定偏移：config 里的值是这台机器的默认值，“对齐节拍”的结果只覆盖本次运行。
-    view.offset_ms = float(config.get("offset_ms", 0) or 0.0)
-    # 视图模式可在 config 里一行回退：ui.view_mode = "split" 即恢复改动前的分屏样子。
-    view.view_mode = str((config.get("ui") or {}).get("view_mode", "merged"))
-    if view.view_mode not in ("merged", "split"):
-        view.view_mode = "merged"
     view.fullscreen = fullscreen
     root.attributes("-fullscreen", fullscreen)
     viewport = Viewport.fit(1, 1)

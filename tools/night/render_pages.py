@@ -237,6 +237,10 @@ def diagnostics_page_view(renderer, sound, config, *, inject_failure: bool = Fal
     `collect` 走的是**真的** `selfcheck.collect_checks(root, probe_camera=False)`，
     所以图上的"用时"和每一项结果都是本机实测——13 号图因此同时是一份证据；
     14 号图在真结果上注入一条失败项，只为了看失败行长什么样。
+
+    `settings_root=ROOT`：这一屏要显示"用户设置在哪儿、覆盖了几项"，指向临时目录
+    只会画出一条没人认得的路。这里**只读不写**（两个设置按钮不点），所以不会在本机
+    留下 `config/user.json`。
     """
 
     def collect(check_root, **_kwargs):
@@ -244,7 +248,8 @@ def diagnostics_page_view(renderer, sound, config, *, inject_failure: bool = Fal
         return with_injected_failure(checks) if inject_failure else checks
 
     page = diagnostics.DiagnosticsPage(ROOT, config=config, collect=collect)
-    view = GameView(renderer, sound, "home", config=config, selfcheck=page)
+    view = GameView(renderer, sound, "home", config=config, selfcheck=page,
+                    settings_root=ROOT)
     view.enter("diagnostics")
     page.wait(60)  # 等后台那一轮落地（真自检本机实测 1.6~2.7s）
     return view, perf_counter(), False

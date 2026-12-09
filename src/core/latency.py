@@ -198,18 +198,20 @@ def estimate_offset(taps_ms, expected_ms, *, min_taps: int = MIN_TAPS,
     return OffsetEstimate(offset, len(kept), n_rejected, spread, confidence)
 
 
-def format_estimate(estimate: OffsetEstimate, *, current_ms: float = 0.0) -> tuple[str, ...]:
+def format_estimate(estimate: OffsetEstimate, *, current_ms: float = 0.0,
+                    saved: bool = True) -> tuple[str, ...]:
     """把估计结果压成界面上的两行中文（每行 ≤28 字，放得进 684px 的状态带）。
 
-    两行的分工固定：第一行说结果，第二行说"接下来怎么办"——成功时提醒这个值
-    只对本次运行生效，失败时明说原偏移没被动过（否则用户会以为已经改了）。
+    两行的分工固定：第一行说结果，第二行说"接下来怎么办"——成功时说明这个值
+    已经存进用户设置（`saved=False` 时明说这次没存下来），失败时明说原偏移
+    没被动过（否则用户会以为已经改了）。
     """
     if estimate.offset_ms is None:
         return (estimate.reason, f"偏移未改动，仍为 {current_ms:+.0f}ms")
     grade = "可信" if estimate.confidence == HIGH else "勉强可用"
     first = (f"已对齐 {estimate.offset_ms:+.0f}ms"
              f"（{estimate.n_used} 下，抖动 {estimate.spread_ms:.0f}ms，{grade}）")
-    return (first, "仅本次有效；永久生效改 config/dev.json")
+    return (first, "已保存，下次启动仍生效" if saved else "本次有效；没能存进 config/user.json")
 
 
 class BeatAlignment:
