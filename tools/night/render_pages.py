@@ -29,6 +29,8 @@ for _entry in (str(ROOT), str(Path(__file__).resolve().parent)):
         sys.path.insert(0, _entry)
 
 import fake_camera  # noqa: E402 - 同目录模块，路径要先就位
+from src.app import diagnostics_page as diagnostics  # noqa: E402
+from src.app import selfcheck  # noqa: E402
 from src.app.game_window import (  # noqa: E402
     PANEL_X, STAGE_HEIGHT, STAGE_WIDTH, GameView, Viewport,
 )
@@ -206,6 +208,41 @@ def practice_hint_page(renderer, sound, snapshot):
     return practice_page(renderer, sound, snapshot)
 
 
+# --------------------------------------------------------------------------
+# 诊断页（第 17 轮）：真跑一次自检，再把结果摆到页面上
+# --------------------------------------------------------------------------
+
+
+def with_injected_failure(checks: tuple) -> tuple:
+    """把“手部模型”这一项换成失败（带真实提示语），用来展示失败行与折行。
+
+    注入的是**页面上的一条结果**，不改任何文件、不动自检本身的判定。
+    """
+    broken = selfcheck.Check(
+        "手部模型", False,
+        f"{diagnostics.MODEL_REL} 缺失。{selfcheck.DEV_COPY_HINT}")
+    return tuple(broken if check.name == "手部模型" else check for check in checks)
+
+
+def diagnostics_page_view(renderer, sound, config, *, inject_failure: bool = False):
+    """进诊断页并等后台自检落地。
+
+    `collect` 走的是**真的** `selfcheck.collect_checks(root, probe_camera=False)`，
+    所以图上的"用时"和每一项结果都是本机实测——13 号图因此同时是一份证据；
+    14 号图在真结果上注入一条失败项，只为了看失败行长什么样。
+    """
+
+    def collect(check_root, **_kwargs):
+        checks = tuple(selfcheck.collect_checks(check_root, probe_camera=False))
+        return with_injected_failure(checks) if inject_failure else checks
+
+    page = diagnostics.DiagnosticsPage(ROOT, config=config, collect=collect)
+    view = GameView(renderer, sound, "home", config=config, selfcheck=page)
+    view.enter("diagnostics")
+    page.wait(60)  # 等后台那一轮落地（真自检本机实测 1.6~2.7s）
+    return view, perf_counter(), False
+
+
 def latency_page(renderer, sound, snapshot, *, taps: int, delay_ms: float):
     """练习页 + “对齐节拍”的结果：驱动真实的对齐流程，不手工拼提示语。
 
@@ -311,6 +348,10 @@ def main(argv=None) -> int:
                                                taps=8, delay_ms=38.0)),
         ("12_latency_fail", lambda: latency_page(renderer, sound, calibrated_snapshot,
                                                  taps=3, delay_ms=38.0)),
+        # 诊断页：13 是**本机真实自检**的全绿状态，14 在真结果上注入一条失败项。
+        ("13_diagnostics", lambda: diagnostics_page_view(renderer, sound, config)),
+        ("14_diagnostics_fail", lambda: diagnostics_page_view(renderer, sound, config,
+                                                              inject_failure=True)),
     )
     only = tuple(part.strip() for part in args.only.split(",") if part.strip())
     if only:

@@ -10,7 +10,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `fake_camera.py` | 合成“手机拍到的 A3 键盘纸”画面；用**真实检测链路**标定回来；按 App 同路径生成 `CameraSnapshot` |
-| `render_pages.py` | 用 `GameView` 无头渲染 12 个页面到 `_output/pages/`，并打印一张 JSON 汇总（`--only 08,09` 只重渲指定前缀的几页，不覆盖 `summary.json`） |
+| `render_pages.py` | 用 `GameView` 无头渲染 14 个页面到 `_output/pages/`，并打印一张 JSON 汇总（`--only 08,09` 只重渲指定前缀的几页，不覆盖 `summary.json`） |
 | `README.md` | 本文件 |
 
 `fake_camera.py` 对外三个入口：
@@ -42,7 +42,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 & $py -X utf8 tools\night\fake_camera.py
 ```
 
-2）渲染全部 12 页到 `_output/pages/`（同时写 `summary.json`）：
+2）渲染全部 14 页到 `_output/pages/`（同时写 `summary.json`）：
 
 ```powershell
 & $py -X utf8 tools\night\render_pages.py
@@ -55,11 +55,12 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 ```
 
 两个脚本都是一次跑通、退出码 0。实测（本机冷启动）：`fake_camera.py` 约 3.6s、
-`render_pages.py` 4.7~6.2s（首次字体缓存/机器有别的负载时偏慢），合计 ≤10s，远低于 90s。
+`render_pages.py` 内部耗时 3.47s（含诊断页那两次**真自检**：冷 1.53s + 热 0.19s；
+含解释器启动的墙钟 6.08s）。首次字体缓存/机器有别的负载时会偏慢。
 
 ## 产物
 
-`_output/pages/` 下 12 张图，命名 `NN_页面.png`，尺寸 = `Viewport.fit(1440, 900)` = **984×900**：
+`_output/pages/` 下 14 张图，命名 `NN_页面.png`，尺寸 = `Viewport.fit(1440, 900)` = **984×900**：
 
 | 文件 | 页面 | 相机 |
 | --- | --- | --- |
@@ -75,6 +76,8 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `10_hint_low3d.png` | `free` + 教练提示「3D 跟踪不稳」 | 有，已标定（`world_use_rate` 调低） |
 | `11_latency_ok.png` | `practice` + 「对齐节拍」成功态（8 下、系统晚 38ms、抖动 6ms） | 有，已标定 |
 | `12_latency_fail.png` | `practice` + 「对齐节拍」样本不足态（只敲 3 下） | 有，已标定 |
+| `13_diagnostics.png` | `diagnostics`（诊断/关于页，**本机真实自检** 8/8 通过） | 无 |
+| `14_diagnostics_fail.png` | `diagnostics` + 在真结果上注入一条「手部模型缺失」 | 无 |
 
 `summary.json` 每张图都带：尺寸、`std`、`camera_preview_rect()`、`renderer_box`
 （`left/right/top/bottom`，其中 `top` 取 `src.app.render.TOP`，因为 `PianoRenderer`
@@ -134,7 +137,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `median_study.py` | x 方向中值窗口取多少：`median_window ∈ {1,2,3,5}` 四档各跑一遍，量 **A 录屏事件/键位吻合率（含成对"救回/弄坏"）、B 单点尖峰衰减与恢复帧数 + 真实数据尖峰普查、C 7 机位悬停误触、D 移动手稳态滞后**，按预置规则给出决策，写 `_output/median_study.json` | python -m tools.night.median_study |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
-| `run_all.py` | 一键复跑：27 个测试文件 + 7 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析，最后打印可对账的摘要 | python -m tools.night.run_all |
+| `run_all.py` | 一键复跑：28 个测试文件 + 7 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析，最后打印可对账的摘要 | python -m tools.night.run_all |
 
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
 `session_compare.json`、`partial_calib.json`、`keymap_audit.json`、`real_hand_check.json`、

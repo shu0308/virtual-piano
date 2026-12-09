@@ -16,6 +16,7 @@ from PIL import Image, ImageTk
 
 from src.app.backdrop import PianoBackdrop
 from src.app.camera_play import CAMERA_PREVIEW_SIZE, CameraPlay, keybed_crop
+from src.app.diagnostics_page import DiagnosticsPage
 from src.app.practice import RED, SCORE_HEIGHT, SCORE_TOP, SONGS, PracticeRound, practice_frame
 from src.app.render import (
     APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, TOP, WHITE, WIDTH, put_text,
@@ -29,6 +30,7 @@ from src.core.types import TapEvent
 # 舞台加高到 1024：摄像头预览加到 684×380 后，练习页仍能完整放下
 # “成绩条 + 键盘 + 预览”，上下留白也保持对称，不溢出、不遮挡。
 STAGE_WIDTH, STAGE_HEIGHT = 1120, 1024
+ROOT = Path(__file__).resolve().parents[2]
 PANEL_X = (STAGE_WIDTH - WIDTH) // 2
 # 主页在 1024 高的舞台上重新垂直居中（原设计按 820 高排版），上下留白对称。
 TEACH_BUTTON = (72, 434, 464, 516)
@@ -41,6 +43,12 @@ PLAY_PAGES = ("free", "practice", "teaching")
 HOME_BUTTON = (20, 35, 148, 82)
 ROUND_BUTTON = (965, 35, 1093, 82)
 SKIP_BUTTON = (20, 94, 148, 141)
+# 主页的“诊断”入口（第 17 轮）：放在菜单面板下方的空白带（面板到 y=716 为止，
+# 音频错误提示在 y=886），与三个主按钮不重叠，也不抢它们的注意力——报障时才会点。
+DIAG_BUTTON = (72, 736, 264, 792)
+HOME_BUTTONS = (TEACH_BUTTON, PLAY_BUTTON, FREE_BUTTON, DIAG_BUTTON)
+# 诊断页右上角的“重新检查”：与其它页右上角那个动作按钮同一行（y=35~82）。
+REFRESH_BUTTON = (940, 35, 1068, 82)
 SONG_BUTTONS = tuple((72 + (i % 2) * 500, 350 + (i // 2) * 112,
                       548 + (i % 2) * 500, 447 + (i // 2) * 112) for i in range(len(SONGS)))
 FLASH_SECONDS = .26
@@ -154,6 +162,17 @@ def contains(bounds: tuple[int, int, int, int], point: tuple[int, int] | None) -
     return point is not None and bounds[0] <= point[0] <= bounds[2] and bounds[1] <= point[1] <= bounds[3]
 
 
+def escape_action(page: str, *, fullscreen: bool) -> str:
+    """Esc 的统一语义：满屏先退出满屏；非主页回上一层；在主页才关窗口。
+
+    抽成纯函数是为了让无头测试能断言"加了诊断页之后 home/library 的 Esc 语义没变"——
+    这三种动作原来散在 `key_press` 的闭包里，测不到。
+    """
+    if fullscreen:
+        return "fullscreen"
+    return "quit" if page == "home" else "back"
+
+
 def rounded_fill(frame, bounds, radius, color):
     x, y, right, bottom = bounds
     cv2.rectangle(frame, (x + radius, y), (right - radius, bottom), color, cv2.FILLED)
@@ -194,9 +213,14 @@ def draw_button(frame, bounds, title, detail, pointer, primary=False, scale=1.0,
 
 
 class GameView:
-    def __init__(self, renderer, sound, initial_page: str):
+    def __init__(self, renderer, sound, initial_page: str, *,
+                 config: dict | None = None, selfcheck: DiagnosticsPage | None = None):
         self.renderer = renderer
         self.sound = sound
+        self.config = dict(config or {})
+        # 诊断页的后台自检：入参可注入，测试用假 collect_checks，不跑 mediapipe。
+        self.selfcheck = selfcheck or DiagnosticsPage(
+            ROOT, config=self.config or None)
         self.songs = tuple(song for song in SONGS if max(song.pitches) < len(renderer.names))
         self.practice: PracticeRound | TeachingRound | None = None
         self.lesson_mode = "practice"
@@ -267,6 +291,23 @@ class GameView:
             cv2.polylines(frame, [np.array([(arrow_x - dx, arrow_y - dy), (arrow_x + 1, arrow_y),
                                           (arrow_x - dx, arrow_y + dy)])],
                           False, color, 1, cv2.LINE_AA)
+        # 诊断入口：只画标题没有副标题的小按钮，压在菜单面板下方的空白带上。
+        left, top, right, bottom = DIAG_BUTTON
+        cx, cy = (left + right) / 2, (top + bottom) / 2
+        scale = self.button_scale(DIAG_BUTTON)
+        x = round((cx + (left - cx) * scale) * sx)
+        y = round((cy + (top - cy) * scale) * sy)
+        end_x = round((cx + (right - cx) * scale) * sx)
+        end_y = round((cy + (bottom - cy) * scale) * sy)
+        unit = sy * scale
+        hovered = contains(DIAG_BUTTON, self.pointer)
+        focused = self.focus_index == HOME_BUTTONS.index(DIAG_BUTTON)
+        radius = max(1, round(9 * unit))
+        rounded_fill(frame, (x, y, end_x, end_y), radius, HOVER if focused else DIVIDER)
+        rounded_fill(frame, (x + 1, y + 1, end_x - 1, end_y - 1), max(1, radius - 1),
+                     (48, 47, 47) if hovered else SURFACE)
+        put_text(frame, "诊断", x + round(14 * unit), y + round(30 * unit), .56 * unit,
+                 TAP if hovered else WHITE)
         if self.sound.error:
             put_text(frame, "音频输出不可用，请检查扬声器。", round(72 * sx), round(886 * sy), .58 * sy, TAP)
         return frame
@@ -280,6 +321,13 @@ class GameView:
         self.practice = None
         # 离开页面就放弃没做完的对齐：不然这一轮剩下的嘀声会在回来时一起响出来。
         self.latency = None
+        if page == "diagnostics":
+            # 进页面就起一轮自检：不用额外点按钮，慢的那一段在后台线程里跑。
+            self.selfcheck.start()
+
+    def back_target(self) -> str:
+        """Esc / 「返回」按钮该回哪一页：这一局还在就回选曲，否则回主页。"""
+        return "library" if self.practice is not None else "home"
 
     def choose_song(self, index):
         self.enter(self.lesson_mode)
@@ -306,11 +354,41 @@ class GameView:
         put_text(frame, "方向键选曲   回车开始   Esc 返回", 72, 846, .53, MUTED)
         return frame
 
+    def camera_text(self) -> str:
+        """诊断页里的摄像头读数：只读**已经开着**的相机，绝不为了显示去开一次。"""
+        camera = self.camera
+        if camera is None:
+            cfg = self.config.get("camera") or {}
+            return f"未开启（配置 {cfg.get('width', '?')}×{cfg.get('height', '?')}）"
+        preview = getattr(getattr(camera, "snapshot", None), "preview", None)
+        shape = getattr(preview, "shape", None) or ()
+        if len(shape) >= 2:
+            return f"{shape[1]}×{shape[0]}（实时画面）"
+        return "已开启，暂无画面"
+
+    def diagnostics_frame(self):
+        """诊断页的一帧：先非阻塞地收一次后台结果，再照着排版画。
+
+        首帧一定是"正在检查…"：自检在后台线程里跑，这里不等它。
+        """
+        self.selfcheck.poll()
+        stage = self.background.copy()
+        for line in self.selfcheck.layout(camera_text=self.camera_text(),
+                                          width=STAGE_WIDTH, height=STAGE_HEIGHT):
+            put_text(stage, line.text, line.x, line.baseline, line.size, line.color,
+                     line.thickness, serif=line.serif)
+        self.draw_button(stage, HOME_BUTTON, "返回主页")
+        self.draw_button(stage, REFRESH_BUTTON, "重新检查",
+                         primary=self.selfcheck.running)
+        return stage
+
     def controls(self):
         if self.page == "home":
-            return (TEACH_BUTTON, PLAY_BUTTON, FREE_BUTTON)
+            return HOME_BUTTONS
         if self.page == "library":
             return (HOME_BUTTON, *SONG_BUTTONS[:len(self.songs)])
+        if self.page == "diagnostics":
+            return (HOME_BUTTON, REFRESH_BUTTON)
         sidebar = self.sidebar_controls()
         if self.page == "practice" and self.practice is not None and not self.practice.finished:
             return (HOME_BUTTON, SKIP_BUTTON, ALIGN_BUTTON, ROUND_BUTTON,
@@ -640,6 +718,35 @@ class GameView:
             return f"view:{self.view_mode}"
         return None
 
+    def click_home(self, point) -> str | None:
+        """主页 / 诊断页上的点击 → 动作名；没点中返回 None。
+
+        抽成方法而不是写在 `run_game` 的闭包里，是为了让离屏测试能直接断言
+        “点诊断会进页面、点返回会回家”，与 `click_sidebar` 同一个做法。
+        """
+        if self.page == "home":
+            if contains(DIAG_BUTTON, point):
+                self.enter("diagnostics")
+                return "diagnostics"
+            if contains(TEACH_BUTTON, point):
+                self.open_library("teaching")
+                return "teaching"
+            if contains(PLAY_BUTTON, point):
+                self.open_library("practice")
+                return "practice"
+            if contains(FREE_BUTTON, point):
+                self.enter("free")
+                return "free"
+            return None
+        if self.page == "diagnostics":
+            if contains(HOME_BUTTON, point):
+                self.enter("home")
+                return "home"
+            if contains(REFRESH_BUTTON, point):
+                return "refresh" if self.selfcheck.start() else "busy"
+            return None
+        return None
+
     def hint_line_baseline(self) -> int:
         """键盘上方那行提示的基线 y（画在 panel 坐标系里）。
 
@@ -887,6 +994,8 @@ class GameView:
             return self.home(viewport.width, viewport.height) if viewport else self.home()
         if self.page == "library":
             return self.library()
+        if self.page == "diagnostics":
+            return self.diagnostics_frame()
 
         self._expire_notice(now)
         self.advance_latency(now)
@@ -973,7 +1082,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
     backdrop_id = canvas.create_image(0, 0, anchor="nw", state="disabled")
     image_id = canvas.create_image(0, 0, anchor="nw")
     sound = PianoSound(renderer.names)
-    view = GameView(renderer, sound, initial_page)
+    view = GameView(renderer, sound, initial_page, config=config)
     view.debug_taps = bool(config.get("debug_taps", False))
     # 判定偏移：config 里的值是这台机器的默认值，“对齐节拍”的结果只覆盖本次运行。
     view.offset_ms = float(config.get("offset_ms", 0) or 0.0)
@@ -1048,7 +1157,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
         if view.camera is not None:
             view.camera.stop_event.set()
             return
-        model = Path(__file__).resolve().parents[2] / "models" / "hand_landmarker.task"
+        model = ROOT / "models" / "hand_landmarker.task"
         if not model.is_file():
             view.camera_error = "缺少手部模型，请运行 python -m scripts.fetch_models"
             return
@@ -1094,9 +1203,13 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
             # 这样离屏测试能直接验证"点了侧边栏会发生什么"。
             if view.click_sidebar(view.pointer) is not None:
                 return
+        if view.page == "diagnostics":
+            # 诊断页只有两个按钮（返回主页 / 重新检查），逻辑同样在 GameView 里。
+            view.click_home(view.pointer)
+            return
         if view.page != "home":
             if contains(HOME_BUTTON, view.pointer):
-                view.enter("library" if view.practice is not None else "home")
+                view.enter(view.back_target())
             elif contains(CAMERA_BUTTON, view.pointer):
                 toggle_camera()
             elif view.camera is not None and contains(CALIBRATE_BUTTON, view.pointer):
@@ -1120,12 +1233,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
                 if key_id is not None:
                     view.accept_tap(TapEvent(now, 1, key_id, .65, 1.0))
             return
-        if contains(TEACH_BUTTON, view.pointer):
-            view.open_library("teaching")
-        elif contains(PLAY_BUTTON, view.pointer):
-            view.open_library("practice")
-        elif contains(FREE_BUTTON, view.pointer):
-            view.enter("free")
+        view.click_home(view.pointer)
 
     def key_press(event):
         now = perf_counter()
@@ -1151,10 +1259,11 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
             return "break"
         if key == "escape":
             view.button_motion = None
-            if view.fullscreen:
+            action = escape_action(view.page, fullscreen=view.fullscreen)
+            if action == "fullscreen":
                 toggle_fullscreen()
-            elif view.page != "home":
-                view.enter("library" if view.practice is not None else "home")
+            elif action == "back":
+                view.enter(view.back_target())
             else:
                 root.destroy()
         elif view.page == "home" and key in ("return", "space"):
