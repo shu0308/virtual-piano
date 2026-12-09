@@ -20,7 +20,7 @@ from .aruco import (
     polygon_signed_distance,
     reprojection_error,
 )
-from .capture import CameraCapture, FrameSlot, VideoFileCapture
+from .capture import CameraCapture, CameraOpenError, FrameSlot, VideoFileCapture
 from .hands import HandTracker
 from .schema import FINGER_TIPS, Hand, HandFrame, empty_frame
 from .smooth import DropoutHandler, LandmarkSmoother, OneEuroFilter, VisionSmoother
@@ -28,6 +28,7 @@ from .smooth import DropoutHandler, LandmarkSmoother, OneEuroFilter, VisionSmoot
 __all__ = [
     "Calibration",
     "CameraCapture",
+    "CameraOpenError",
     "DropoutHandler",
     "FINGER_TIPS",
     "FrameSlot",

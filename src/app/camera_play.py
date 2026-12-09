@@ -21,7 +21,9 @@ from src.core.config import DETECTOR_CONFIG
 from src.core.detector_types import FINGERS
 from src.core.session import PianoSession
 from src.core.types import Note, TapEvent
-from src.core.vision import CameraCapture, HandTracker, VisionSmoother, detect_markers
+from src.core.vision import (
+    CameraCapture, CameraOpenError, HandTracker, VisionSmoother, detect_markers,
+)
 
 BPM = 72
 LEAD_IN = 3.0
@@ -240,6 +242,10 @@ class CameraPlay:
                 source = resources.enter_context(CameraCapture(
                     index=camera["index"], width=camera["width"], height=camera["height"],
                     fps=camera["target_fps"], mirror=False, now=clock.now,
+                    # 配置里早就有 fallback_width/height，但一直没接线：真机上
+                    # “首选分辨率打不开”就直接报错退出。交给采集层自己降级重试。
+                    fallback_width=camera.get("fallback_width"),
+                    fallback_height=camera.get("fallback_height"),
                 ))
                 # 双人/双手演奏必须让 MediaPipe 同时输出两只手（旧代码固定 1 只，
                 # 第二只手会被直接忽略）。阈值也从配置读，方便现场调。
@@ -257,9 +263,34 @@ class CameraPlay:
                         camera.get("min_tracking_confidence", 0.55)),
                 ))
                 self._frames(source, tracker, clock, sink)
+        except CameraOpenError as exc:
+            print(f"[camera] {exc}", flush=True)
+            self.snapshot = CameraSnapshot(self._open_failure_message(exc), failed=True)
         except Exception as exc:
             print(f"[camera] 线程退出：{exc}", flush=True)
             self.snapshot = CameraSnapshot(f"无法启动或继续演奏：{exc}", failed=True)
+
+    @staticmethod
+    def _open_failure_message(exc: CameraOpenError) -> str:
+        """打不开摄像头时给用户看的提示：先说该做什么，再附带原始错误。
+
+        界面上的位置很窄（状态带一行、预览框下方两行各 28 字），所以这里刻意
+        **不在前半段留空格**：`textwrap.wrap` 只按空格断行，“摄像头 0 打不开…”
+        会平白吃掉一整行，剩下的位置就不够写 ①②③ 了。
+        `split("；")[0]` 能直接截出第一句“摄像头0打不开（…原因…）”，正好一行。
+        降级尝试的细节和 OpenCV 的英文原文压成第二行，留给现场排查。
+        """
+        index = int(exc.index)
+        next_index = (index + 1) % 10
+        detail = " ".join(str(exc.last_error or exc).split())
+        if len(detail) > 80:
+            detail = detail[:80] + "…"
+        return (
+            f"摄像头{index}打不开（可能被微信/腾讯会议占用，或序号不对）；"
+            f"可以：①关掉占用摄像头的程序；②点「摄像头{index}」换成{next_index}试试；"
+            "③检查设备管理器里有没有摄像头\n"
+            f"原始错误：{detail}"
+        )
 
     def _partial_calibration(self, samples, paper, layout, image_size, marker_error):
         """缺角标时的兜底标定：把多帧里出现过的角标合起来解一次。
