@@ -2477,3 +2477,131 @@ copyfile（`.tmp` 会留下），`test_successful_write_leaves_no_temp_file` 立
 R1–R10 见 §7，R11–R19 见 §8–§16，面向读者的汇总表在晨报 §11 与 §12。
 测试从**原始 36 项**一路到 **515 项**；判定口径从"悬停即响"到"3D 掌面法向 + 门槛按实测分位数定"；
 交付形态从"仓库源码"到"能双击的便携包 + 能逐项自检的诊断页"。
+
+## 18. 第 21 轮（P1）：导入队友 B 分支的成果
+
+> 一句话：这一轮只做"收货"——把队友分支里**我们没有**的东西原样搬进来。**没有修改任何现有文件**，
+> `src/` 现有模块、31 个 `tests/test_*.py`、`.gitignore`、`README.md` 一个字节都没动（按要求也没有 commit）。
+
+### 18.1 为什么只能"收进来"，不能"合进去"
+
+队友把自己分支导成 `tmp/virtual-piano-main.zip` 放在共享目录。那条分支**比我们更早**：没有 3D 深度、
+没有手槽位、没有部分角标标定、没有半键盘，测试只有 60 项。而我们这边是 20 轮之后的样子（31 文件 / 515 项）。
+
+危险的地方在于**同名文件两边都有**：`src/core/tap_detector.py`、`session.py`、`smooth.py`、`config.py`、
+`keyboard.py`……我们的版本已经被 20 轮改过（中值窗口 3→1、3D 掌面法向深度、槽位跟踪、可信带、诊断页）。
+整目录覆盖 = 把这 20 轮一次性回退，而且 515 项测试会立刻红一片——**回退是静默的，红是显性的，
+最容易犯的错是"看起来合并成功了"**。
+
+所以本轮的原则只有一条：**只新增、不覆盖**。搬运脚本对每个目标路径先判 `dst.exists()`，存在就跳过；
+本轮实测"新增 36 个、跳过 0 个"，也就是说**没有一个已有文件被写过**。
+
+真正独立、值钱、且不与他们其它模块纠缠的只有两个文件：`paper_contact.py`、`fingertip_shadow.py`。
+它们顶层只 `import numpy`（TF 在 `load()` 里延迟导入），是"纯函数 + 一个推理适配器"，
+不会把他们的 `config` / `types` / `keyboard` 依赖一起拖进来——这是能安全收货的前提。
+
+### 18.2 收了什么、放在哪
+
+| 来源（`_output/teammate/virtual-piano-main/`，已 gitignore） | 放到 | 个数 | 说明 |
+| --- | --- | --- | --- |
+| `docs/*.md`、`docs/_notes/*.md`、根 `B阶段小结.md`、根 `README.md`、`assets/charts/CREDITS.md`、`docs/paper-piano-license.txt` | `docs/teammate/` | 14 | 13 篇 md + 许可证原文；`_notes/` 保持子目录；根 `README.md` 改名 `REPO_README.md`（否则与新写的 `docs/teammate/README.md` 撞名） |
+| `src/core/vision/paper_contact.py`、`fingertip_shadow.py` | `src/core/vision/` | 2 | 原样搬入，只加了一行来源注释，**逻辑未改** |
+| `scripts/train_paper_contact.py`、`BPart.py`、`requirements.txt`、`pytest.ini` | `contrib/teammate/` | 4 | 参考用；按他们的 `src` API 写，不保证能跑 |
+| `tests/test_*.py`、`tests/conftest.py` | `tests/teammate/` | 14 | pytest 风格，**必须放子目录**（见 18.3） |
+| `fixtures/tap-events.json`、`fixtures/twinkle.mid` | `tests/teammate/fixtures/` | 2 | 放子目录，避免与我们 `fixtures/` 里的文件重名 |
+
+计划里写的是"12 个 `test_*.py`"，**实际是 13 个**（`test_calibration` / `camera_play` / `clock` / `evaluation` /
+`judge` / `midi` / `rules` / `session` / `synth` / `tap_detector` / `tempo` / `types_and_layout` / `vision`）。
+按实际数收，一个没漏。
+
+另外新写两个说明（中文，本轮原创）：
+
+| 文件 | 内容 |
+| --- | --- |
+| `docs/teammate/README.md` | 一句话交代来源+"口径以我们 `docs/` 为准"；**7 条已知冲突**（键数 12 vs 25、归一化 vs 毫米深度、无 3D / 无槽位 / 无部分标定 / 无半键盘、测试 60 vs 515）；指明真正要用的两份是 `B阶段小结.md`、`C模块设计.md`；P2 接 `fingertip_shadow.py` 要适配的 6 条 |
+| `tests/teammate/README.md` | 这批测试是 pytest 风格、面向 B 分支旧 API、**不纳入**一键复跑；单独跑要先装 pytest（本机 runtime 里没有 `python -m pytest`）、把 `conftest.py` 的 `parents[1]` 改成 `parents[2]`、并且接受"断言会红是预期" |
+
+### 18.3 怎么保证没影响现有代码（三条 + 实测）
+
+1. **新增而非覆盖**。36 个目标路径全部是原先不存在的路径；脚本带 `dst.exists()` 保护，实测跳过 0 个。
+2. **包导出没改**。`src/core/vision/__init__.py` 是显式 `from .schema import FINGER_TIPS, ...` 列表，不是星号导入，
+   多两个模块文件不会改变 `import src.core.vision` 的行为。实测：
+
+   ```
+   & $py -c "import src.core.vision, src.core.vision.paper_contact, src.core.vision.fingertip_shadow; print('ok')"
+   → ok
+   ```
+
+   同时确认 `'tensorflow' in sys.modules` 为 `False`——TF 只在 `PaperContactClassifier.load()` 里才 import，
+   我们这套环境没装 TF 也不会在 import 阶段被杀。
+3. **测试扫描不递归**。`tools/night/run_all.py` 用 `(ROOT / "tests").glob("test_*.py")`，只扫一层，
+   `tests/teammate/` 扫不到。如果按计划放到 `tests/` 根目录，那 13 个 pytest 文件会被一起扫进来，
+   515 项当场变红——这是本轮唯一"放错位置就出事"的地方。
+4. 顺带核实：`make_release` 的 `APP_DIRS` 白名单是 `src/tests/config/scripts/fixtures/assets/docs`，
+   **`contrib/` 不在里面**，所以 `contrib/teammate/` 的 4 个文件天然不进发布物（本轮按规定没有去改 `make_release`）。
+
+### 18.4 与本项目的冲突（读他们文档前必须知道）
+
+| 冲突点 | 他们 | 我们（以此为准） |
+| --- | --- | --- |
+| 键数 | `B阶段小结.md` 自述"键数口径不一致：A/C 12 键，D/B 25 键" | 25 键（白+黑，`keymap_audit` 四角无噪声 25/25） |
+| 深度口径 | 图像归一化：`press_depth_enter=0.018` | 桌面毫米：`config/dev.json` 里 `press_depth_enter=6.0` / `press_depth_exit=2.5` |
+| 3D 深度 | 无 | 有（3D 掌面法向 + `world_depth_*` 一组参数） |
+| 槽位 / 部分角标标定 / 半键盘 | 都没有 | 都有 |
+| 测试 | 60 项 | 31 文件 / 515 项 |
+
+### 18.5 验证（本轮实测）
+
+| 项 | 结果 |
+| --- | --- |
+| 逐文件全量测试 | **31 文件 / 31 通过 / 0 失败 / 515 项** |
+| `python -m tools.night.run_all` | **步骤 11/11 通过**、测试 31 文件 / 515 项、总耗时 190.1s（同日另一次复跑 202.9s，这个数只用来标量级） |
+| 无头渲染那一步 | 15 张、全部 984×900、最暗一张 std=21.72、重投影 0.1083px（这个 std 每次渲染有 ±0.05 的抖动，§17.4 当时是 21.67） |
+| 发布物组装（`--no-runtime`） | 106 → **140 个文件**（+34：`docs/teammate` 15 + `tests/teammate` 17 + 视觉模块 2；`contrib/` 的 4 个不进包） |
+
+**字节数这里刻意不写死**：这段文字本身就在包里，写死的字节数必然和下一次组装差几千字节（同 §17.1 的理由）。
+要核对就现跑 `make_release` 看 `build_info.json`。
+
+### 18.6 一个必须记下来的坑：本机那份 `config/user.json`
+
+跑全量测试时先红的是 `test_user_settings.py` + `test_settings_wiring.py` 共 3 条，消息都是
+"测试碰到了真实路径：`...\config\user.json`"。
+
+- **根因**：这两个文件的最后一道守卫要求"整份测试跑完，仓库里那份 `config/user.json` 必须还是不存在"
+  （它是 gitignore 的本机状态文件）。本机 **21:30:19** 有一次真实 GUI 运行写出了它（`view_mode: split`、
+  `last.song: 小星星`、`mode: teaching`），**早于本轮的所有操作**，于是全量测试必红。
+- **判定：不是回归。** 两条独立证据：① 该文件 mtime 21:30:19，早于本轮开始；② 在一个**不含**
+  `config/user.json` 的隔离副本里单独跑这两个文件，35 项 + 31 项**全绿**。
+- **本轮怎么跑到 11/11**：把 `config/user.json` 临时移到 `_output/p1_user_json_backup/`，跑完立刻移回，
+  前后 SHA256 均为 `1C218A5E…A52D41`，`RESTORED_IDENTICAL=True`——**内容一个字节没变，事后状态与开跑前相同**。
+- **留给下一个人**：在**存在** `config/user.json` 的机器上跑，这 3 条必定红（设计使然，不是要修的 bug）。
+  想跑绿就先把它归档移走，跑完再放回去；界面里的「恢复默认设置」也会删掉它（见 §16）。
+
+### 18.7 P2 接 `fingertip_shadow.py` 时要注意什么
+
+它现在**没有任何调用方**，`import` 得到但没人用。P2 真要接进来，先处理这 6 条：
+
+1. **坐标域不对**。签名是 `has_separated_shadow(image, tip, joint, is_white_key)`，吃的是 BGR 帧 +
+   MediaPipe **归一化坐标**（函数内部 `* (width, height)` 换成像素）；我们 `HandFrame` 出的是**桌面毫米**。
+   把指尖/近端指节用标定投回像素最省事（它的阈值全是像素尺度的亮度梯度）。
+2. **`is_white_key` 回调得自己写**：收 `(N,2)` 像素坐标、返回一批 bool。我们现成的 `KeyLayout` /
+   `polygon_contains` 都在毫米域，中间必须插一步像素→毫米的单应。
+3. **它只是"非接触"证据，不是敲击检测器**：返回 `True` 表示"看到纸面亮缝 + 明显阴影带 → **没接触**"，
+   只能当我们 3D 深度门的**额外否决条件**或日志特征，不能替代深度判定。
+4. **阈值是硬编码经验值**（亮缝中位数 ≥155、阴影带落在 `[0.40×paper, paper-28]`、色彩 `ptp ≤ 30`、
+   步长 ≤2.2px、沿射线搜 2~12px），只在他们的纸/光照/摄像头下标定过 → 接入前必须先用我们的录屏
+   重跑 `offline_eval` / `frame_profile` 看假阳性。
+5. **只对白键成立**（判据建立在"白键 = 亮纸"上）；黑键、深色键床、纸张过曝都没覆盖。
+6. **运行时前提**：用了 `np.ptp` 与 `zip(..., strict=True)`，需要 Python ≥ 3.10（我们 runtime 是 3.13.15，没问题）。
+
+另外 `paper_contact.py` 现在只是"能 import、不能用"：真跑要 TensorFlow **加** 权重
+`models/touch_detection_model.h5`，而 `models/` 是 gitignore 的、权重既不在仓库也没随 ZIP 提供。
+本轮**不声称这两个文件"能用"**，只声称"能 import、不影响现有代码"。若 P2 真要上接触判定，
+更现实的路子是把 `fingertip_shadow` 那套启发式接到我们已有的 3D 深度旁边做交叉验证，而不是先上 CNN。
+
+### 18.8 边界
+
+- 本节 13 篇文档与 13 个测试文件是**他们当时的口径**，不是我们的；冲突按 §18.4 表处理，
+  详细清单见 `docs/teammate/README.md` 与 `tests/teammate/README.md`。
+- 只验证了"搬进来不影响现有代码"，**没有验证**他们那批测试在我们的 API 上能不能跑通（本机 runtime 里没有 pytest）。
+- 没有 `git commit`（按要求）。

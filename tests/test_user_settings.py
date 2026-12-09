@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -34,6 +35,24 @@ from src.core.config import NUM_KEYS
 
 ROOT = Path(__file__).resolve().parents[1]
 REAL_USER_FILE = ROOT / "config" / "user.json"
+
+
+def real_user_snapshot() -> tuple[bool, int, str]:
+    """仓库里那份 `config/user.json` 的指纹：(存在?, 字节数, sha256)。
+
+    为什么用指纹而不是"必须不存在"：这个文件是**用户真跑过 App 就会有的**，
+    开发机上有它是正常状态；拿"不存在"当守卫，会让作者本人在自己机器上跑测试
+    时红掉一片。要守的其实是"测试不许往那儿写"，所以比的是前后指纹有没有变。
+    """
+    if not REAL_USER_FILE.is_file():
+        return (False, 0, "")
+    data = REAL_USER_FILE.read_bytes()
+    return (True, len(data), hashlib.sha256(data).hexdigest())
+
+
+# 导入本模块时拍一张，末尾的守卫与它比对。
+REAL_BEFORE = real_user_snapshot()
+
 
 
 def _root(folder) -> Path:
@@ -370,13 +389,20 @@ class RoundTripTest(TempRootTest):
 
 class RealPathGuardTest(unittest.TestCase):
     def test_this_file_never_touches_the_real_user_settings(self) -> None:
-        """整份测试跑下来，仓库里那份 user.json 必须还是"不存在"。
+        """整份测试跑下来，仓库里那份 `user.json` 的指纹必须一个字节都没变。
 
         写盘全部走注入的根目录；这条断言是那个约定的守门人——一旦有人图省事
-        调了不带 root 的版本（或默认根目录写成仓库），它会立刻红。
+        调了不带 root 的版本（或默认根目录写成仓库），指纹就会变，立刻红。
+        注意它**不要求文件不存在**：开发机上有 `config/user.json` 是正常状态
+        （真人跑过 App 就会生成），拿"不存在"当守卫会误伤作者本人。
         """
-        self.assertFalse(REAL_USER_FILE.exists(),
-                         msg=f"测试往真实路径写了东西：{REAL_USER_FILE}")
+        after = real_user_snapshot()
+        self.assertEqual(
+            after, REAL_BEFORE,
+            msg=(f"测试改动了真实的设置文件：{REAL_USER_FILE}\n"
+                 f"  之前 {REAL_BEFORE} → 现在 {after}\n"
+                 "  （如果是你自己开着 App 让它自动保存，重跑一次即可）"))
+
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ BPM 有没有到练习页、点按钮时有没有真的落盘、恢复默认后�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -43,6 +44,22 @@ from src.core.types import TapEvent
 from tools.night.render_pages import StubSound, render_page
 
 REAL_USER_FILE = Path(ROOT) / "config" / "user.json"
+
+
+def real_user_snapshot() -> tuple[bool, int, str]:
+    """仓库里那份 `config/user.json` 的指纹：(存在?, 字节数, sha256)。
+
+    守的是"测试不许往真实路径写"，不是"这个文件必须不存在"——真人跑过 App
+    就会生成它，拿"不存在"当守卫会在作者自己的机器上误报。
+    """
+    if not REAL_USER_FILE.is_file():
+        return (False, 0, "")
+    data = REAL_USER_FILE.read_bytes()
+    return (True, len(data), hashlib.sha256(data).hexdigest())
+
+
+REAL_BEFORE = real_user_snapshot()
+
 FRAME_STEP_S = 0.024
 TAP_KEY = 11              # 对齐只关心时刻，取一个不在《小星星》里的键
 
@@ -440,7 +457,8 @@ class NoDiskWritesTest(TempRootTest):
         view.click_home(_center(SAVE_SETTINGS_BUTTON))
         self.assertIsNone(view.settings_root)
         self.assertEqual(dict(us.load(self.root)), us.DEFAULTS)   # 临时根目录本来就是空的
-        self.assertFalse(REAL_USER_FILE.exists(), msg="仓库里被写出了 config/user.json")
+        self.assertEqual(real_user_snapshot(), REAL_BEFORE,
+                         msg="仓库里被写出了 config/user.json")
 
     def test_save_is_never_called_through_the_module_when_there_is_no_root(self) -> None:
         """同样的事再从"有没有调用 save"这一侧看一遍（只改内存 = 连函数都不进）。"""
@@ -455,8 +473,8 @@ class NoDiskWritesTest(TempRootTest):
         self.assertEqual(view.settings["practice.metronome_bpm"], 120, msg="内存里也没更新")
 
     def test_the_real_user_settings_file_is_never_created(self) -> None:
-        self.assertFalse(REAL_USER_FILE.exists(),
-                         msg=f"测试碰到了真实路径：{REAL_USER_FILE}")
+        self.assertEqual(real_user_snapshot(), REAL_BEFORE,
+                         msg=f"测试碰到了真实路径：{REAL_USER_FILE}（指纹变了）")
 
 
 if __name__ == "__main__":
