@@ -123,6 +123,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | geometry_check.py | 只用一个点复核“投影位移 ∝ cot(俯角)”，不依赖手模型 | python -m tools.night.geometry_check |
 | measure_session.py | 端到端对照：悬停 2 秒的误触发 + 敲击是否命中（含平滑器） | python -m tools.night.measure_session |
 | partial_calib_study.py | 角标子集（同侧/对角/三角/四角）× 俯角的键中心误差实验 | python -m tools.night.partial_calib_study |
+| `keymap_audit.py` | 全键位映射审计：25 个键 × 7 种机位 × 3 档角点噪声，逐键量“会不会错到别的键”（含部分角标退化） | python -m tools.night.keymap_audit |
 | `real_hand_check.py` | 用录屏里的**真实相机画面**跑真 MediaPipe，查世界坐标可用性与掌长 | python -m tools.night.real_hand_check --video <mp4> --seconds 6,12,18 |
 | collect_taps.py | 真机敲击采集：敲的同时按空格标注，落盘 JSON；--save-video 可同时录原始帧供离线复算 | python -m tools.night.collect_taps --camera 0 --seconds 60 --save-video |
 | `tap_metrics.py` | 把采集结果算成 TP / 漏检 / 错键 / 误触 | python -m tools.night.tap_metrics --latest |
@@ -130,12 +131,30 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `offline_eval.py` | 录屏端到端评测：跑完整 `PianoSession`，出规模与解码 / 帧层 / 槽位稳定性 / 事件 / 帧预算五组数字，写 `_output/offline_eval.json` | python -m tools.night.offline_eval |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
-| `run_all.py` | 一键复跑：24 个测试文件 + 6 组实验 + 真实画面体检 + 渲染 + 发布物组装 + 录屏端到端评测，最后打印可对账的摘要 | python -m tools.night.run_all |
+| `run_all.py` | 一键复跑：25 个测试文件 + 7 组实验 + 渲染 + 发布物组装 + 录屏端到端评测，最后打印可对账的摘要 | python -m tools.night.run_all |
 
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
-`session_compare.json`、`partial_calib.json`、`real_hand_check.json`、`live_check.json`、
-`offline_eval.json`、`latency_study.json`、`pages/*.png`、`taps_*.json`、
+`session_compare.json`、`partial_calib.json`、`keymap_audit.json`、`real_hand_check.json`、
+`live_check.json`、`offline_eval.json`、`latency_study.json`、`pages/*.png`、`taps_*.json`、
 `release/VirtualPiano-<版本>-win64/`（发布目录）。
+
+## `keymap_audit.py` 的口径（数字进报告前先看这段）
+
+| 项目 | 定义 |
+| --- | --- |
+| 两个口径 | `stateless` = `Calibration.key_at` → `KeyLayout.hit_test`（严格边界，黑键优先）；`stateful` = `KeyboardLayout.key_at_stable(mm, last_key_id=真值键, hysteresis_mm=3.0)`——**会话 `session._map_key` 真正调用的那条**，多出"上一个键外扩 3mm 滞回 + 键床外保持"。每个数字都给两列，差异用 `saved / broken` 计数解释 |
+| `neighbour` 口径 | 同 `stateful`，但上一个键取**物理相邻键**（用户刚从邻键移过来）。这是滞回最吃亏的方向；`_last_tip_key` 每帧更新，所以它衡量的是换键那一两帧的滞后，不是"永远弹不出邻键" |
+| “对不对” | 同一个物理落点：真值单应性算出的键 vs 带噪标定算出的键。两边都走同一份键位几何，变的只有单应性——不是两套键位数学互相对照 |
+| 误判 | 返回别的键**或返回 None**（没落在任何键上）都算。用户的“没响”和“响错键”一样是失败 |
+| 键中心 | 白键取整列多边形的中心（`Key.center`），黑键取黑键矩形的中心 |
+| 安全落点带 | 某条横线上“明确属于本键”的 x 区间：`hit_test` 回本键、离本键边界 > 0.5mm、且离所有**优先级更高**的键（黑键排在白键前面）都 > 0.5mm。白键中段被两侧黑键各吃掉 6.85mm，带宽因此只剩 8.80mm |
+| 沿键宽取点 | 在 `[中心 ± (半宽 − 0.5mm)] ∩ 安全带` 里均匀取 x，y 固定在键中心高度（白键另有一组落在它最宽的那条横线上） |
+| A 组 | 四角标定、零噪声、25 个键的中心回投，两口径都要 100%——错一个就是键位几何本身的 bug |
+| B1 / B2 / C 的试验数 | B1 键中心：1.0px 主档 **120** 种子、0.5/2.0px 参考档 **60**；B2 边缘取点：1.0 与 2.0px 各 **120** 种子（×7 机位）；C 部分角标：每个 (俯角, 子集, 噪声) **120** 种子 |
+| C 组 | 同侧两角 / 对角两角 / 三角，σ=0 与 0.5/1.0px。拟合前先核对与 `partial.calibrate_partial` 的 H 逐项相同（`path_checks.same_homography`），保证审的是同一条路径 |
+
+只读 `config/dev.json` 与 `src/`，不接摄像头、不出声、不落图；耗时约 63~65s
+（约 13 万个落点 × `hit_test` 单点 0.4~0.6ms 就是下限，机器负载能把它拉到 90s）。
 
 ## `offline_eval.py` 的口径（数字进报告前先看这段）
 

@@ -5,8 +5,8 @@
     python -m tools.night.run_all
 
 依次跑：全部单元测试 → 机位扫描 → 灵敏度分档 → 纯几何复核 → 新旧口径端到端对照
-→ 角标子集实验 → 真实画面体检（有录屏才跑）→ 10 页无头渲染 → 发布物组装自检
-→ 录屏端到端评测（有录屏才跑），最后打印摘要。全程不开窗口、不接摄像头、不出声。
+→ 角标子集实验 → 全键位映射审计 → 真实画面体检（有录屏才跑）→ 10 页无头渲染
+→ 发布物组装 → 录屏端到端评测（有录屏才跑），最后打印摘要。全程不开窗口、不接摄像头、不出声。
 
 为什么每个实验都在子进程里跑：
     这些工具各自 import cv2/mediapipe、各自建 MediaPipe graph，同进程连跑会互相
@@ -134,6 +134,25 @@ def _summary(test_total: int, video: Path | None) -> None:
     print("角标子集（45° 键中心误差 mm）：" + "  ".join(
         f"{name}={value:.2f}" for name, value in at45.items()))
 
+    keymap_path = OUT / "keymap_audit.json"
+    if keymap_path.is_file():
+        audit = json.loads(keymap_path.read_text(encoding="utf-8"))
+        rows = audit["a_noiseless"]["rows"]
+        pooled = audit["b_edge"]["pooled_mid"]["1.0"]
+        flat, held = pooled["stateless"], pooled["stateful"]
+        part = audit["conclusion"]["c_partial"]
+        real = audit["conclusion"]["real_path"]
+        worst = " / ".join(str(row["key_id"]) for row in audit["b_edge"]["weakest"][:3])
+        print(f"键位映射：四角无噪声 {rows[0]['correct']}/{rows[0]['n_keys']}"
+              f"（{len(rows)} 种机位、两口径都是 {audit['a_noiseless']['all_correct']}）；"
+              f"1px 噪声沿键宽取点 严格边界 {flat['rate'] * 100:.2f}% → 有滞回 "
+              f"{held['rate'] * 100:.2f}%，最脆弱 {worst} 号键")
+        print(f"   ★ {real['sentence']}；黑键 {held['black']['rate'] * 100:.2f}% / 白键 "
+              f"{held['white']['rate'] * 100:.2f}%；从邻键移过来时 "
+              f"{(real['neighbour_entry']['rate'] or 0) * 100:.2f}%；部分角标 1px 最坏 同侧 "
+              f"{part['same_side']['rate'] * 100:.2f}% / 对角 {part['diagonal']['rate'] * 100:.2f}%"
+              f" / 三角 {part['triangle']['rate'] * 100:.2f}%")
+
     latency = OUT / "latency_study.json"
     if latency.is_file():
         study = json.loads(latency.read_text(encoding="utf-8"))
@@ -201,6 +220,7 @@ def main() -> int:
         ("纯几何复核", ["-m", "tools.night.geometry_check"]),
         ("新旧口径对照", ["-m", "tools.night.measure_session"]),
         ("角标子集实验", ["-m", "tools.night.partial_calib_study"]),
+        ("键位映射审计", ["-m", "tools.night.keymap_audit"]),
         ("时延标定实验", ["-m", "tools.night.latency_study"]),
         ("无头渲染", ["-m", "tools.night.render_pages"]),
         ("发布物组装", ["-m", "tools.night.make_release", "--no-runtime",
