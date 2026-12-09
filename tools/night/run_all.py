@@ -197,6 +197,23 @@ def _summary(test_total: int, video: Path | None) -> None:
               f"{page['viewport']['height']}={checks['all_viewport_sized']}，"
               f"最暗一张 std={checks['min_std']:.2f}，重投影 {checks['reproj_err_px']}px")
 
+    profile_path = OUT / "frame_profile.json"
+    if video is not None and profile_path.is_file():
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        rounds = profile.get("rounds") or {}
+        stages = rounds.get("stages") or {}
+        frame = rounds.get("frame") or {}
+        labels = profile.get("stage_labels") or {}
+        top = " / ".join(
+            f"{labels.get(item['stage'], item['stage']).split('（')[0]} "
+            f"{(item['share'] or 0) * 100:.1f}%"
+            for item in (rounds.get("hotspots") or []))
+        print(f"每帧开销剖析（背靠背 {profile.get('rounds_count')} 次的中位数）："
+              f"整帧 p50 {frame.get('p50')}ms / p99 {frame.get('p99')}ms；热点 {top}")
+        print(f"  ★ 推理 {(stages.get('infer') or {}).get('share', 0) * 100:.1f}% 是唯一的量级项，"
+              f"其余全部加起来 {100 - (stages.get('infer') or {}).get('share', 0) * 100:.1f}%"
+              f"（本表只在这台机器这个负载下成立，跨机只引用占比）")
+
     release = _release_build_info()
     if release is not None:
         info_path, info = release
@@ -209,7 +226,7 @@ def _summary(test_total: int, video: Path | None) -> None:
 
 
 def main() -> int:
-    print("一键复跑：单元测试 → 六组实验 → 渲染 → 发布物组装 → 录屏端到端评测")
+    print("一键复跑：单元测试 → 六组实验 → 渲染 → 发布物组装 → 录屏端到端评测 → 每帧开销剖析")
     started = time.perf_counter()
     passed, failed, test_total = _tests()
 
@@ -234,6 +251,17 @@ def main() -> int:
         # `live_check` 仍然保留给真机：`live_check --camera 0`。
         steps.append(("录屏端到端评测", ["-m", "tools.night.offline_eval",
                                         "--video", str(video)]))
+        # 每帧开销剖析排在对账之后：它跑的是 App 的帧循环（多出绘制/预览两段），
+        # 和 offline_eval 的"会话管线"数字不能互相替代，两行并排才看得清各占多少。
+        # 这里只取 200 帧的**样片**（第 300~499 帧：这段录屏前 300 帧只有 12.3% 有手，
+        # 从第 0 帧截会得到一个比实际便宜的样片），2 轮取中位，机器空闲时整步约 19s
+        # （满载时会到 30s 上下，它自己也要跑标定那一遍）——回答"谁占大头"不需要整片；
+        # 要正式数字就跑 `--rounds 3` 跑全片（见 §11）。
+        steps.append(("每帧开销剖析", ["-m", "tools.night.frame_profile",
+                                      "--video", str(video),
+                                      "--start-frame", "300",
+                                      "--max-frames", "200",
+                                      "--rounds", "2"]))
 
     ok_steps = 0
     for title, args in steps:

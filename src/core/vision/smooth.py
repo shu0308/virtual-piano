@@ -80,6 +80,43 @@ class OneEuroFilter:
         self._t_prev = float(t)
         return x_hat
 
+    def call_scalar(self, x: float, t: float) -> float:
+        """单坐标快路径：与 `__call__` 逐位相同，只是把长度 1 的 ndarray 换成 float。
+
+        为什么需要它：`LandmarkSmoother` 每帧要为 21 个点 × 2 轴各调一次本滤波器，
+        而每次只管一个数。走 numpy 时每帧要建四百多个长度 1 的临时数组、派发四百
+        多次算子——实测平滑阶段 0.81ms/帧，其中约六成是这层开销，不是滤波本身。
+        Python 的 float 就是 C 的 double，下面每一步的舍入都与 numpy 的 float64
+        逐位相同（整段录屏逐帧比对过关键点字节，前后一致）。
+
+        同一个实例不要两种入口混用：`__call__` 把状态存成 ndarray，这里存成 float。
+        """
+        x = float(x)
+        if self._x_prev is None or self._t_prev is None:
+            self._x_prev = x
+            self._dx_prev = 0.0
+            self._t_prev = float(t)
+            return x
+
+        dt = float(t) - self._t_prev
+        if dt <= 1e-9:
+            return self._x_prev
+        dt = min(dt, 1.0)  # 长时间掉点后不要把 dt 放大成离谱的值
+
+        dx = (x - self._x_prev) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
+
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        tau = 1.0 / (2.0 * np.pi * cutoff)
+        a = 1.0 / (1.0 + tau / dt)
+        x_hat = a * x + (1.0 - a) * self._x_prev
+
+        self._x_prev = x_hat
+        self._dx_prev = dx_hat
+        self._t_prev = float(t)
+        return x_hat
+
 
 class LandmarkSmoother:
     """21 个关键点各自一套滤波器，按 visibility 加权。
@@ -191,10 +228,8 @@ class LandmarkSmoother:
                 mx = float(lm[i, 0])
             else:
                 mx = float(np.median([p[0] for p in history]))
-            x_hat = fx[i](np.array([mx]), ts)[0]
-            y_hat = fy[i](np.array([lm[i, 1]]), ts)[0]
-            filtered[i, 0] = x_hat
-            filtered[i, 1] = y_hat
+            filtered[i, 0] = fx[i].call_scalar(mx, ts)
+            filtered[i, 1] = fy[i].call_scalar(float(lm[i, 1]), ts)
             filtered[i, 2] = lm[i, 2]  # z 不参与键位/敲击判定，保持原值
 
         prev = self._prev.get(key)

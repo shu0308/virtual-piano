@@ -202,6 +202,85 @@ class FingertipFocus:
         return hand_index, finger, key, (int(round(x)), int(round(y)))
 
 
+class _KeyGeometry:
+    """一份「键位几何 → 相机像素」的投影结果。
+
+    `keys` 每项是 `(key_id, pts(N,1,2) int32, center(x, y))`，`outline` 是键床外框
+    的 4 个像素点。全都是 `cv2.polylines`/`cv2.putText` 直接吃的形状。
+    """
+
+    __slots__ = ("keys", "outline")
+
+    def __init__(self, keys, outline) -> None:
+        self.keys = keys
+        self.outline = outline
+
+
+class _KeyGeometryCache:
+    """单槽缓存：`(布局, 单应性, 画幅)` 没变就复用上一份投影。
+
+    为什么可以缓存：`apply_homography(H_inv, key.polygon)` 是（单应性、键位多边形）
+    的纯函数，而这两者在两次标定之间逐帧不变——每帧重算一遍纯属白做
+    （实测 25 个键 0.20ms/帧，占整帧约 1%，与画面分辨率无关）。复用的是
+    **同一次浮点运算的结果**，不是近似值，所以画出来的像素一个都不会变。
+
+    为什么只留一份：布局/画幅一换就是新的一份，多份缓存只会占内存。持有布局对象
+    的强引用是为了让 `is` 判等可靠（对象被回收后 id 会被复用）。
+
+    并发：视觉线程单线程使用。两个线程同时调用最坏是互相踢掉缓存、白算一次，
+    不可能拿到与入参不匹配的结果——`get()` 每次都比对全部三个键。
+    """
+
+    def __init__(self) -> None:
+        self._layout = None
+        self._homography = None
+        self._shape = None
+        self._value = None
+
+    def get(self, layout, homography, shape):
+        if self._value is None or self._layout is not layout or self._shape != shape:
+            return None
+        if self._homography is homography or np.array_equal(self._homography, homography):
+            return self._value
+        return None
+
+    def put(self, layout, homography, shape, value):
+        self._layout = layout
+        self._homography = np.array(homography, dtype=np.float64, copy=True)
+        self._shape = shape
+        self._value = value
+        return value
+
+    def clear(self) -> None:
+        self._layout = self._homography = self._value = None
+        self._shape = None
+
+
+_KEY_GEOMETRY = _KeyGeometryCache()
+
+
+def key_geometry(layout, calib, shape) -> _KeyGeometry:
+    """取（必要时重算）键位几何的像素投影；`shape` 是相机画面 `(h, w)`。"""
+    homography = calib.homography
+    cached = _KEY_GEOMETRY.get(layout, homography, tuple(shape))
+    if cached is not None:
+        return cached
+    H_inv = np.linalg.inv(np.asarray(homography, dtype=np.float64))
+    keys = []
+    for key in layout.keys:
+        pts = np.round(apply_homography(H_inv, key.polygon)).astype(np.int32)
+        pts = pts.reshape(-1, 1, 2)
+        # 键号标注画在多边形重心：与 pts 同一份取整结果，缓存前后逐位一致。
+        keys.append((key.key_id, pts, tuple(pts.reshape(-1, 2).mean(axis=0).astype(int))))
+    corners = np.vstack([key.polygon for key in layout.keys])
+    left, top = corners.min(axis=0)
+    right, bottom = corners.max(axis=0)
+    outline = np.array([[left, top], [right, top], [right, bottom], [left, bottom]])
+    outline_px = np.round(apply_homography(H_inv, outline)).astype(np.int32)
+    return _KEY_GEOMETRY.put(layout, homography, tuple(shape),
+                             _KeyGeometry(keys, outline_px.reshape(-1, 1, 2)))
+
+
 def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats, *,
                  hud: bool = True, focus_tip: tuple[int, int] | None = None,
                  banner: str | None = None, banner_color=(0, 0, 190),
@@ -213,38 +292,30 @@ def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats, *,
     """
     h, w = frame.shape[:2]
     if calib is not None and layout is not None:
-        H_inv = np.linalg.inv(calib.homography)
+        geometry = key_geometry(layout, calib, (h, w))
 
-        def paint_key(key):
-            pts = apply_homography(H_inv, key.polygon)
-            pts = np.round(pts).astype(np.int32).reshape(-1, 1, 2)
-            active = key.key_id == last_key
+        def paint_key(key_id, pts, center):
+            active = key_id == last_key
             color = (0, 215, 255) if active else (120, 120, 120)
             # 键位线从 1px 加粗到 2px，命中键 3px，远看也能分辨。
             cv2.polylines(frame, [pts], True, color, 3 if active else 2, cv2.LINE_AA)
-            center = pts.reshape(-1, 2).mean(axis=0).astype(int)
-            cv2.putText(frame, str(key.key_id), tuple(center), cv2.FONT_HERSHEY_SIMPLEX,
+            cv2.putText(frame, str(key_id), center, cv2.FONT_HERSHEY_SIMPLEX,
                         0.45, color, 1, cv2.LINE_AA)
 
         # 分两遍画：先画所有未命中的键，最后画命中键。
         # layout 里黑键排在白键前面（命中时黑键优先），若按原顺序绘制，
         # 后画的白键轮廓会盖住黑键的 3px 高亮线——表现就是“黑键永远不亮”。
-        active_keys = [key for key in layout.keys if key.key_id == last_key]
-        for key in layout.keys:
-            if key.key_id != last_key:
-                paint_key(key)
-        for key in active_keys:
-            paint_key(key)
+        for key_id, pts, center in geometry.keys:
+            if key_id != last_key:
+                paint_key(key_id, pts, center)
+        for key_id, pts, center in geometry.keys:
+            if key_id == last_key:
+                paint_key(key_id, pts, center)
         # 键床外框最后画：避免被最外侧琴键的边线盖掉。
         # 它是“虚拟键盘左右边界”的醒目基准，也是前端对齐验收量取 x 的依据。
         # 合并视图里主键盘就是这张照片本身，这圈亮黄边会显得像没做完，所以可关。
         if keybed_outline:
-            corners = np.vstack([key.polygon for key in layout.keys])
-            left, top = corners.min(axis=0)
-            right, bottom = corners.max(axis=0)
-            outline = np.array([[left, top], [right, top], [right, bottom], [left, bottom]])
-            outline_px = np.round(apply_homography(H_inv, outline)).astype(np.int32)
-            cv2.polylines(frame, [outline_px.reshape(-1, 1, 2)], True, (60, 200, 255), 3,
+            cv2.polylines(frame, [geometry.outline], True, (60, 200, 255), 3,
                           cv2.LINE_AA)
 
     if hand_frame and hand_frame.hands:

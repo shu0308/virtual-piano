@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +38,48 @@ _MODEL_HINT = (
 _MEDIA_HINT = "需要 mediapipe：pip install mediapipe（Python 3.12 及以下）"
 
 _SWAP = {"Left": "Right", "Right": "Left"}
+
+
+class StageMarks:
+    """`HandTracker.detect` 的三段计时器：`pre` / `infer` / `post`。
+
+    为什么需要它：整帧开销剖析必须把 `detect_for_video` 前后那两小段
+    （颜色转换 + `mp.Image` 构造、把结果搬成 `Hand`）与推理本身分开，否则
+    "检测阶段占八成"这句话回答不了"该改哪一段"——三段的优化手段完全不同。
+
+    为什么不写成上下文管理器或装饰器：剖析工具不能给被测路径加可测的开销。
+    没挂 sink 时 `stamp()` 只做一次身份判断就返回，**一次时钟都不读**；
+    默认路径直接用模块级的 `NO_MARKS` 共享实例，也不额外建对象。
+    """
+
+    KEYS = ("pre", "infer", "post")
+    __slots__ = ("sink", "_clock", "_marks")
+
+    def __init__(self, sink: dict | None = None, clock=None) -> None:
+        self.sink = sink
+        self._clock = clock if clock is not None else time.perf_counter
+        self._marks: list[float] = []
+
+    def stamp(self) -> None:
+        if self.sink is None:
+            return
+        self._marks.append(self._clock())
+
+    def flush(self) -> None:
+        """把 4 个时间点折成 3 段毫秒数写进 sink。
+
+        点数不对就原样丢掉、不抛异常：计时是旁观者，任何情况下都不该让
+        一帧检测失败——那会把"剖析"变成"行为变更"。
+        """
+        marks, self._marks = self._marks, []
+        if self.sink is None or len(marks) != len(self.KEYS) + 1:
+            return
+        for name, start, end in zip(self.KEYS, marks, marks[1:]):
+            self.sink[name] = (end - start) * 1000.0
+
+
+# 默认路径用的空实例：sink 为空 ⇒ stamp() 不读时钟，_marks 永远是空列表。
+NO_MARKS = StageMarks()
 
 
 class HandTracker:
@@ -109,12 +152,18 @@ class HandTracker:
 
     # ---------------- 推理 ----------------
 
-    def detect(self, bgr, ts: float = 0.0) -> list[Hand]:
-        """一帧 BGR 图像 → 手列表。ts 必须是单调递增的秒。"""
+    def detect(self, bgr, ts: float = 0.0, *, marks: StageMarks | None = None) -> list[Hand]:
+        """一帧 BGR 图像 → 手列表。ts 必须是单调递增的秒。
+
+        `marks` 是剖析用的旁路（见 `StageMarks`）：传它就把三段耗时写进它的
+        sink，不传就走模块级空实例。两条路径产生的 `Hand` 完全相同。
+        """
         if self._landmarker is None:
             self._build()
         cv2 = _load_cv2()
+        marks = marks if marks is not None else NO_MARKS
 
+        marks.stamp()
         frame = cv2.flip(bgr, 1) if self.mirror else bgr
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
@@ -125,7 +174,9 @@ class HandTracker:
             ms = self._last_ms + 1
         self._last_ms = ms
 
+        marks.stamp()
         result = self._landmarker.detect_for_video(mp_image, ms)
+        marks.stamp()
         hands: list[Hand] = []
         world_hands = list(getattr(result, "hand_world_landmarks", []) or [])
         # 槽位按**本帧序号**赋（h0/h1…）：不承诺跨帧身份跟踪，只保证同一帧里两只手
@@ -171,6 +222,8 @@ class HandTracker:
                     [[lm.x, lm.y, lm.z] for lm in world_hands[index]], dtype=np.float32)
             hands.append(Hand(landmarks=arr, handedness=label, visibility=vis,
                               score=score, world=world, slot=f"h{index}"))
+        marks.stamp()
+        marks.flush()
         return hands
 
     def detect_frame(self, bgr, ts: float = 0.0):

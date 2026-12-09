@@ -129,14 +129,30 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `tap_metrics.py` | 把采集结果算成 TP / 漏检 / 错键 / 误触 | python -m tools.night.tap_metrics --latest |
 | `latency_study.py` | 离线评估“对齐节拍”的偏移估计器：回收精度 / 人类抖动 / 离群鲁棒性 / 少样本，四组各 200 次试验，固定种子 | python -m tools.night.latency_study |
 | `offline_eval.py` | 录屏端到端评测：跑完整 `PianoSession`，出规模与解码 / 帧层 / 槽位稳定性 / 事件 / 帧预算五组数字，写 `_output/offline_eval.json` | python -m tools.night.offline_eval |
+| `frame_profile.py` | 每帧开销剖析：按 App 的帧循环拆 9 个阶段分别计时（`read`/`pre`/`infer`/`post`/`smooth`/`depth`/`other`/`overlay`/`preview`），背靠背多次取中位数，出 p50/p95/p99 与占比、前 3 热点，写 `_output/frame_profile.json`；`--fingerprint A B` 对账两份 `offline_eval.json` 的行为指纹；`--tradeoff`（默认不开）另跑「缩小推理 / 隔帧推理 vs 现状」的时延–质量实验，写 `_output/frame_tradeoff.json` | python -m tools.night.frame_profile |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
-| `run_all.py` | 一键复跑：25 个测试文件 + 7 组实验 + 渲染 + 发布物组装 + 录屏端到端评测，最后打印可对账的摘要 | python -m tools.night.run_all |
+| `run_all.py` | 一键复跑：26 个测试文件 + 7 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析，最后打印可对账的摘要 | python -m tools.night.run_all |
 
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
 `session_compare.json`、`partial_calib.json`、`keymap_audit.json`、`real_hand_check.json`、
-`live_check.json`、`offline_eval.json`、`latency_study.json`、`pages/*.png`、`taps_*.json`、
+`live_check.json`、`offline_eval.json`、`frame_profile.json`、`latency_study.json`、
+`pages/*.png`、`taps_*.json`、
 `release/VirtualPiano-<版本>-win64/`（发布目录）。
+
+## `frame_profile.py` 的口径（数字进报告前先看这段）
+
+| 项目 | 定义 |
+| --- | --- |
+| 跑的是哪条路径 | `camera_play._frames` 的每帧动作：读帧 → 检测（含 `pre`/`infer`/`post`）→ 平滑 → 会话（深度门 + 判定）→ 悬停/记账 → `frame.copy()`+`draw_overlay` → `rectify_preview`+状态条。**不是** `offline_eval` 的"会话管线"，所以两边的整帧数字不能互相替代 |
+| `pre` / `infer` / `post` | 颜色转换 + `mp.Image` 构造 / `detect_for_video` / 把 21 点搬成 `Hand`。靠 `HandTracker.detect(marks=StageMarks(...))` 这条旁路分开；**不传就一次时钟都不读** |
+| 占比 | 阶段累计毫秒 / 整帧累计毫秒（对整段录屏求和）。不用"p50 除 p50"：两段的中位数不在同一帧上 |
+| 多次取中位数 | 默认背靠背 3 次，每个 p50/p95/p99/占比都取三次的中位数。单次结果随负载能漂 10%，不能当基线 |
+| 热点排名 | 只排**叶子阶段**。`detect`/`draw` 是合并项（80% 的 `detect` 会把内部真正的头名 `infer` 挤掉），所以不进排名 |
+| 能引用什么 | 只有同一台机器、同一份录屏、背靠背三次的中位数，以及**占比**。绝对毫秒不可跨机/跨时段引用（同一份代码实测在 17.6~38.9ms 两档之间跳过） |
+| `--start-frame N` | 先空读 N 帧再开始计时。这份录屏前 300 帧只有 12.3% 有手，从第 0 帧截会得到比实际便宜的样片；`run_all` 里那一步就是 `--start-frame 300 --max-frames 200 --rounds 2`（约 19s，只回答"谁占大头"） |
+| `--tradeoff` | 默认**不开**。同一份录屏上跑 baseline / 降分辨率 0.75×、0.5× / 隔帧四条臂，输出 **耗时 / 手部检出率 / 世界坐标 / 掌长 / 事件数 / 槽位抖动 / 手别翻转** 七列，写 `_output/frame_tradeoff.json`。它是"不能白拿的速度"的证据，不改默认行为 |
+| `--fingerprint A B` | 逐项对账两份 `offline_eval.json` 的 20 个行为指纹（事件数/槽位抖动/手别翻转/检出率/掌长分位/丢弃计数…），不相等就返回非 0 |
 
 ## `keymap_audit.py` 的口径（数字进报告前先看这段）
 
