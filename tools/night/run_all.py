@@ -5,8 +5,8 @@
     python -m tools.night.run_all
 
 依次跑：全部单元测试 → 机位扫描 → 灵敏度分档 → 纯几何复核 → 新旧口径端到端对照
-→ 角标子集实验 → 真实画面体检（有录屏才跑）→ 10 页无头渲染 → 发布物组装自检，
-最后打印摘要。全程不开窗口、不接摄像头、不出声。
+→ 角标子集实验 → 真实画面体检（有录屏才跑）→ 10 页无头渲染 → 发布物组装自检
+→ 录屏端到端评测（有录屏才跑），最后打印摘要。全程不开窗口、不接摄像头、不出声。
 
 为什么每个实验都在子进程里跑：
     这些工具各自 import cv2/mediapipe、各自建 MediaPipe graph，同进程连跑会互相
@@ -148,18 +148,27 @@ def _summary(test_total: int, video: Path | None) -> None:
               f"{dirty['mean']['mae_ms']:.2f}ms vs 中位数+MAD {dirty['median_mad']['mae_ms']:.2f}ms；"
               f"只敲 3~5 下时给数字 {sum(row['gave_number'] for row in few)}/{sum(row['trials'] for row in few)} 次")
 
-    if video is not None and (OUT / "live_check.json").is_file():
-        live = json.loads((OUT / "live_check.json").read_text(encoding="utf-8"))
-        palm = live.get("palm_mm") or {}
-        jump = live.get("palm_jump") or {}
-        print(f"真实画面体检（{video.name}）：{live['frame_size'][0]}×{live['frame_size'][1]} "
-              f"@ {live['fps']:.1f}fps，{live['frames']} 帧；world_rate {live['world_rate']:.2%}、"
-              f"depth_rate {live['depth_rate']:.2%}；掌长 p50={palm.get('p50')}mm、"
-              f"帧间跳变 p99={jump.get('p99')}%")
-        print(f"   单帧耗时：检测 {live['ms_detect']:.1f}ms / 平滑 {live['ms_smooth']:.2f}ms"
-              f" / 深度 {live['ms_depth']:.2f}ms")
+    offline = OUT / "offline_eval.json"
+    if video is not None and offline.is_file():
+        run = json.loads(offline.read_text(encoding="utf-8"))
+        slots = run.get("slot_stability") or {}
+        events = (run.get("session") or {}).get("events") or {}
+        gaps = events.get("interval_ms") or {}
+        timing = run.get("timing") or {}
+        frame = timing.get("frame") or {}
+        over = timing.get("over_budget") or {}
+        geo = (run.get("session") or {}).get("geometry") or {}
+        print(f"录屏端到端评测（{run['video']['name']}）：{run['decode']['frames']} 帧；"
+              f"槽位抖动 {slots.get('churn')} 次（{slots.get('churn_per_s')}/s）、"
+              f"手别翻转 {slots.get('handedness_flips')} 次"
+              f"（{slots.get('handedness_flips_per_s')}/s）；"
+              f"事件 {events.get('total')} 个（间隔中位数 {gaps.get('p50')}ms）")
+        print(f"   帧耗时 p50 {frame.get('p50')}ms / p99 {frame.get('p99')}ms，"
+              f"超 {(timing.get('budget_ms') or 0):.1f}ms 的帧占 "
+              f"{(over.get('ratio') or 0) * 100:.1f}%（{over.get('frames')} 帧）；"
+              f"指尖在键床上 {(geo.get('on_keybed_rate') or 0) * 100:.1f}%")
     else:
-        print("真实画面体检：跳过（_output/ 下没有 taps_*.mp4 录屏）")
+        print("录屏端到端评测：跳过（_output/ 下没有 taps_*.mp4 录屏）")
 
     pages = OUT / "pages" / "summary.json"
     if pages.is_file():
@@ -181,7 +190,7 @@ def _summary(test_total: int, video: Path | None) -> None:
 
 
 def main() -> int:
-    print("一键复跑：单元测试 → 六组实验 → 渲染 → 发布物组装")
+    print("一键复跑：单元测试 → 六组实验 → 渲染 → 发布物组装 → 录屏端到端评测")
     started = time.perf_counter()
     passed, failed, test_total = _tests()
 
@@ -198,8 +207,13 @@ def main() -> int:
                         "--out", str(RELEASE_CHECK), "--force"]),
     ]
     if video is not None:
-        steps.insert(6, ("真实画面体检", ["-m", "tools.night.live_check",
-                                          "--video", str(video)]))
+        # 录屏只跑 `offline_eval`，**不再跑 `live_check --video`**：后者按墙钟停，
+        # 同一段录屏每次覆盖的帧数不同（实测 537~915 帧），检出率因此能漂 14 个百分点，
+        # 放进"一键复跑"会让每次的数字都不一样。`offline_eval` 跑全片、给了帧数，
+        # 而且帧级指标与它同口径（实测 0.0pp 差），事件级指标只有它有。
+        # `live_check` 仍然保留给真机：`live_check --camera 0`。
+        steps.append(("录屏端到端评测", ["-m", "tools.night.offline_eval",
+                                        "--video", str(video)]))
 
     ok_steps = 0
     for title, args in steps:

@@ -127,13 +127,29 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | collect_taps.py | 真机敲击采集：敲的同时按空格标注，落盘 JSON；--save-video 可同时录原始帧供离线复算 | python -m tools.night.collect_taps --camera 0 --seconds 60 --save-video |
 | `tap_metrics.py` | 把采集结果算成 TP / 漏检 / 错键 / 误触 | python -m tools.night.tap_metrics --latest |
 | `latency_study.py` | 离线评估“对齐节拍”的偏移估计器：回收精度 / 人类抖动 / 离群鲁棒性 / 少样本，四组各 200 次试验，固定种子 | python -m tools.night.latency_study |
+| `offline_eval.py` | 录屏端到端评测：跑完整 `PianoSession`，出规模与解码 / 帧层 / 槽位稳定性 / 事件 / 帧预算五组数字，写 `_output/offline_eval.json` | python -m tools.night.offline_eval |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
-| `run_all.py` | 一键复跑：23 个测试文件 + 6 组实验 + 真实画面体检 + 渲染 + 发布物组装，最后打印可对账的摘要 | python -m tools.night.run_all |
+| `run_all.py` | 一键复跑：24 个测试文件 + 6 组实验 + 真实画面体检 + 渲染 + 发布物组装 + 录屏端到端评测，最后打印可对账的摘要 | python -m tools.night.run_all |
 
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
 `session_compare.json`、`partial_calib.json`、`real_hand_check.json`、`live_check.json`、
-`latency_study.json`、`pages/*.png`、`taps_*.json`、`release/VirtualPiano-<版本>-win64/`（发布目录）。
+`offline_eval.json`、`latency_study.json`、`pages/*.png`、`taps_*.json`、
+`release/VirtualPiano-<版本>-win64/`（发布目录）。
+
+## `offline_eval.py` 的口径（数字进报告前先看这段）
+
+| 指标 | 定义 |
+| --- | --- |
+| `hand_rate` / `world_rate` / 掌长 | 与 `live_check.py` **同一份累加器**（直接 import `LiveStats`），所以两边可以逐位对账 |
+| `slot_churn_per_s` | 以 `hand_key(hand)`（槽位优先，无槽位退回手别）为键；同一键连续出现的帧算一段，键消失后再出现记 1 次重建；除以"处理过的视频秒数" |
+| `handedness_flips_per_s` | 相邻两帧都出现的同一键，手别变了记 1 次（跨中断的手别变化归 churn，不重复计） |
+| 事件 | `PianoSession.process()` 真正返回的事件；同时用一层透明包装记下检测器里的"手掌合并 / 放弃 / 结算拒收"，用来分清"没动"和"动了但被拦" |
+| `geometry.on_keybed_rate` | 指尖落在键床矩形内的手占比。0 事件时必须看它：它区分"手没动"和"手根本不在键床上" |
+| 帧预算 | 每帧端到端耗时（检测 → 平滑 → 帧层记账 → 会话）的 p50/p95/p99，超 `1000/30`ms 的帧占比（严格大于才算超） |
+
+时间基是**按视频 pts 推进的假时钟**（`AudioClock` 被 tick 出来，不开声卡），
+合成器是只记账不发声的替身。计数类字段跑两次逐位相同；`timing` 段逐次不同（测的是机器负载）。
 
 ## 一条容易踩的坑（写在这里免得再踩）
 
