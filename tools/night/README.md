@@ -10,7 +10,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `fake_camera.py` | 合成“手机拍到的 A3 键盘纸”画面；用**真实检测链路**标定回来；按 App 同路径生成 `CameraSnapshot` |
-| `render_pages.py` | 用 `GameView` 无头渲染 10 个页面到 `_output/pages/`，并打印一张 JSON 汇总（`--only 08,09` 只重渲指定前缀的几页，不覆盖 `summary.json`） |
+| `render_pages.py` | 用 `GameView` 无头渲染 12 个页面到 `_output/pages/`，并打印一张 JSON 汇总（`--only 08,09` 只重渲指定前缀的几页，不覆盖 `summary.json`） |
 | `README.md` | 本文件 |
 
 `fake_camera.py` 对外三个入口：
@@ -42,7 +42,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 & $py -X utf8 tools\night\fake_camera.py
 ```
 
-2）渲染全部 10 页到 `_output/pages/`（同时写 `summary.json`）：
+2）渲染全部 12 页到 `_output/pages/`（同时写 `summary.json`）：
 
 ```powershell
 & $py -X utf8 tools\night\render_pages.py
@@ -59,7 +59,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 
 ## 产物
 
-`_output/pages/` 下 10 张图，命名 `NN_页面.png`，尺寸 = `Viewport.fit(1440, 900)` = **984×900**：
+`_output/pages/` 下 12 张图，命名 `NN_页面.png`，尺寸 = `Viewport.fit(1440, 900)` = **984×900**：
 
 | 文件 | 页面 | 相机 |
 | --- | --- | --- |
@@ -73,6 +73,8 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `08_hint_nohand.png` | `free` + 教练提示「手还没进画面」 | 有，已标定 |
 | `09_hint_handlost.png` | `practice` + 教练提示「手离开画面了」 | 有，已标定 |
 | `10_hint_low3d.png` | `free` + 教练提示「3D 跟踪不稳」 | 有，已标定（`world_use_rate` 调低） |
+| `11_latency_ok.png` | `practice` + 「对齐节拍」成功态（8 下、系统晚 38ms、抖动 6ms） | 有，已标定 |
+| `12_latency_fail.png` | `practice` + 「对齐节拍」样本不足态（只敲 3 下） | 有，已标定 |
 
 `summary.json` 每张图都带：尺寸、`std`、`camera_preview_rect()`、`renderer_box`
 （`left/right/top/bottom`，其中 `top` 取 `src.app.render.TOP`，因为 `PianoRenderer`
@@ -124,13 +126,14 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `real_hand_check.py` | 用录屏里的**真实相机画面**跑真 MediaPipe，查世界坐标可用性与掌长 | python -m tools.night.real_hand_check --video <mp4> --seconds 6,12,18 |
 | collect_taps.py | 真机敲击采集：敲的同时按空格标注，落盘 JSON；--save-video 可同时录原始帧供离线复算 | python -m tools.night.collect_taps --camera 0 --seconds 60 --save-video |
 | `tap_metrics.py` | 把采集结果算成 TP / 漏检 / 错键 / 误触 | python -m tools.night.tap_metrics --latest |
+| `latency_study.py` | 离线评估“对齐节拍”的偏移估计器：回收精度 / 人类抖动 / 离群鲁棒性 / 少样本，四组各 200 次试验，固定种子 | python -m tools.night.latency_study |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
-| `run_all.py` | 一键复跑：22 个测试文件 + 6 组实验 + 真实画面体检 + 渲染 + 发布物组装，最后打印可对账的摘要 | python -m tools.night.run_all |
+| `run_all.py` | 一键复跑：23 个测试文件 + 6 组实验 + 真实画面体检 + 渲染 + 发布物组装，最后打印可对账的摘要 | python -m tools.night.run_all |
 
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
 `session_compare.json`、`partial_calib.json`、`real_hand_check.json`、`live_check.json`、
-`pages/*.png`、`taps_*.json`、`release/VirtualPiano-<版本>-win64/`（发布目录）。
+`latency_study.json`、`pages/*.png`、`taps_*.json`、`release/VirtualPiano-<版本>-win64/`（发布目录）。
 
 ## 一条容易踩的坑（写在这里免得再踩）
 

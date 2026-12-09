@@ -99,6 +99,14 @@ class PianoSession:
         """Read at frame capture, before hand inference."""
         return self.synth.clock.now()
 
+    def set_offset_ms(self, offset_ms: float) -> None:
+        """改判定用的系统偏移（"对齐节拍"估出来的值只对本次运行生效）。
+
+        直接改 ``judge.offset_ms`` 而不重建判定器：重建会把这一局已经判过的
+        音符全部忘掉（``Judge._judged`` 在其中），用户敲到一半对齐一下不该清空成绩。
+        """
+        self.judge.offset_ms = float(offset_ms)
+
     @property
     def depth_stats(self) -> dict[str, int]:
         """3D 深度门控的**滑窗**计数（`calls/used/world_present/window/各拒绝原因`）。

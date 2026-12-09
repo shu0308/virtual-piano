@@ -16,13 +16,14 @@ from PIL import Image, ImageTk
 
 from src.app.backdrop import PianoBackdrop
 from src.app.camera_play import CAMERA_PREVIEW_SIZE, CameraPlay, keybed_crop
-from src.app.practice import SCORE_HEIGHT, SCORE_TOP, SONGS, PracticeRound, practice_frame
+from src.app.practice import RED, SCORE_HEIGHT, SCORE_TOP, SONGS, PracticeRound, practice_frame
 from src.app.render import (
     APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, TOP, WHITE, WIDTH, put_text,
     text_width, tint_region,
 )
 from src.app.sound import PianoSound
 from src.app.teaching import TeachingRound, teaching_frame
+from src.core.latency import BeatAlignment, OffsetEstimate, format_estimate
 from src.core.types import TapEvent
 
 # 舞台加高到 1024：摄像头预览加到 684×380 后，练习页仍能完整放下
@@ -86,6 +87,20 @@ HINT_COLORS = {"info": HOVER, "warn": TAP}
 HINT_NO_HAND = "把手抬到镜头前，距纸面 20~40cm"
 HINT_HAND_LOST = "手离开画面了，把双手放回琴键上方"
 HINT_LOW_3D = "3D 跟踪不稳，把手掌摊平正对镜头"
+
+# --- 练习页的“对齐节拍” -----------------------------------------------------
+# 判定器用的 offset_ms 原来是手工填的，而真实系统偏差（帧量化 + 平滑滞后 +
+# 声卡输出缓冲）随机器变，手工填只能瞎猜。这里给一个入口：跟着 8 声嘀敲一遍，
+# 直接量出这台机器该填多少。按钮放在“跳过此音”同一行（y=94~141）：那一行从
+# x=160 到 x=950 都是空的（SKIP 只占 20~148，右侧 956 起是摄像头按钮与侧边栏）。
+ALIGN_BUTTON = (160, 94, 300, 141)
+# 嘀声用最高那个键（C6）：短促、和旋律音分得开，还能听出“这一拍是不是敲晚了”。
+METRONOME_KEY_ID = 24
+# 结果在成绩带右侧挂 8 秒：够看清两行字，又不会一直赖在那里挡住练习反馈。
+LATENCY_NOTICE_SECONDS = 8.0
+# 对齐结果的三种颜色：进行中=冷青（同 HOVER），成功=暖琥珀（同主按钮），
+# 失败=红（同练习页“请重试”）。与状态带/练习页既有配色一致，不新增色号。
+LATENCY_ACTIVE_COLOR = HOVER
 
 
 def sidebar_song_bounds(index):
@@ -204,6 +219,11 @@ class GameView:
         # 现场 A/B："auto"（3D 口径优先）/ "image"（改动前的旧口径）
         self.depth_ab = "auto"
         self.depth_note_at = 0.0
+        # “对齐节拍”：当前这一轮对齐（None = 没有在做），以及要显示的两行结果。
+        self.latency: BeatAlignment | None = None
+        self.offset_ms = 0.0          # 当前生效的判定偏移（config 里的值，或对齐结果）
+        self._notice: tuple[tuple[str, tuple[int, int, int]], ...] = ()
+        self._notice_at: float | None = None
         self.background = np.full((STAGE_HEIGHT, STAGE_WIDTH, 3), APP_BACKGROUND, dtype=np.uint8)
 
     def button_scale(self, bounds):
@@ -258,6 +278,8 @@ class GameView:
         self.last_tap = None
         self.score_at = None
         self.practice = None
+        # 离开页面就放弃没做完的对齐：不然这一轮剩下的嘀声会在回来时一起响出来。
+        self.latency = None
 
     def choose_song(self, index):
         self.enter(self.lesson_mode)
@@ -291,7 +313,8 @@ class GameView:
             return (HOME_BUTTON, *SONG_BUTTONS[:len(self.songs)])
         sidebar = self.sidebar_controls()
         if self.page == "practice" and self.practice is not None and not self.practice.finished:
-            return (HOME_BUTTON, SKIP_BUTTON, ROUND_BUTTON, *self.camera_controls(), *sidebar)
+            return (HOME_BUTTON, SKIP_BUTTON, ALIGN_BUTTON, ROUND_BUTTON,
+                    *self.camera_controls(), *sidebar)
         if self.practice is not None:
             return (HOME_BUTTON, ROUND_BUTTON, *self.camera_controls(), *sidebar)
         return (HOME_BUTTON, *self.camera_controls(), *sidebar)
@@ -339,6 +362,91 @@ class GameView:
             self.camera.commands.put(("depth", self.depth_ab))
         self.depth_note_at = perf_counter()
         return self.depth_ab
+
+    # ------------------------------------------------------------------
+    # 对齐节拍：量出这台机器该填的判定偏移
+    # ------------------------------------------------------------------
+
+    def align_blocked_reason(self) -> str:
+        """现在不能对齐时返回一句中文原因，可以对齐时返回空串。
+
+        必须在"开着纸键并且已标定"时才允许对齐：没有摄像头时敲击来自鼠标和键盘，
+        那条链路几乎没有延迟，量出来的 0ms 会把用户手里原来的偏移冲掉。
+        """
+        if self.camera is None:
+            return "先开启纸键并标定琴键，再对齐节拍"
+        snapshot = getattr(self.camera, "snapshot", None)
+        if snapshot is None or not getattr(snapshot, "calibrated", False):
+            return "琴键还没标定，先点「标定琴键」再对齐"
+        return ""
+
+    def start_latency_check(self, now: float) -> bool:
+        """开始一轮对齐：排 8 声嘀，并开始收这期间的敲击。返回是否真的开起来了。"""
+        blocked = self.align_blocked_reason()
+        if blocked:
+            self._set_notice(((blocked, RED),), now)
+            return False
+        self.latency = BeatAlignment(now * 1000.0)
+        self._set_notice(((f"对齐中：跟着嘀声敲 {self.latency.clicks} 下",
+                           LATENCY_ACTIVE_COLOR),), now)
+        return True
+
+    def advance_latency(self, now: float) -> None:
+        """推进对齐：响该响的嘀声，收尾时出结论。由 `frame()` 每帧调用。
+
+        不另起线程：界面帧循环本来就是唯一稳定的节拍来源，两个时钟只会让
+        "嘀声该响的时刻"和"敲击被记下的时刻"对不上——而那正是这里要量的东西。
+        """
+        probe = self.latency
+        if probe is None:
+            return
+        for _ in probe.advance(now * 1000.0):
+            self.play_click()
+        if not probe.done:
+            self._set_notice((
+                (f"对齐中：跟着嘀声敲 {probe.clicks} 下", LATENCY_ACTIVE_COLOR),
+                (f"已收 {len(probe.taps_ms)} 下，还剩 {probe.remaining_s():.0f} 秒", MUTED),
+            ), now)
+            return
+        self.latency = None
+        self.apply_estimate(probe.estimate(), now)
+
+    def apply_estimate(self, estimate: OffsetEstimate, now: float) -> None:
+        """把估计结果落到状态上：只有可用才改偏移，不可用只报原因。
+
+        失败时**不动**已有偏移：拿一个没把握的数字覆盖用户手里的值，比不校准更糟。
+        """
+        if estimate.offset_ms is not None:
+            self.offset_ms = float(estimate.offset_ms)
+            if self.camera is not None:
+                # 交给摄像头线程作用到当前会话的 judge；只改内存，不写回配置。
+                self.camera.commands.put(("offset", self.offset_ms))
+        color = TAP if estimate.offset_ms is not None else RED
+        lines = format_estimate(estimate, current_ms=self.offset_ms)
+        self._set_notice(tuple([(lines[0], color)]
+                               + [(line, MUTED) for line in lines[1:]]), now)
+
+    def play_click(self) -> None:
+        """响一声嘀。走界面已有的 PianoSound，与琴音同一条输出流。
+
+        同一条流是关键：只有输出的缓冲也一起吃进这段延迟，"人对节拍"量到的
+        才是游戏里真正生效的那一段。
+        """
+        if self.sound is None:
+            return
+        self.sound.play(min(METRONOME_KEY_ID, len(self.renderer.names) - 1))
+
+    def _set_notice(self, pairs, now: float) -> None:
+        self._notice = tuple(pairs)
+        self._notice_at = float(now)
+
+    def latency_notice(self) -> tuple[tuple[str, tuple[int, int, int]], ...]:
+        """当前要显示的对齐提示 `((文本, 颜色), ...)`（最多两行）；没有时为空元组。"""
+        return self._notice
+
+    def _expire_notice(self, now: float) -> None:
+        if self._notice_at is not None and now - self._notice_at >= LATENCY_NOTICE_SECONDS:
+            self._notice, self._notice_at = (), None
 
     def target_key(self) -> int | None:
         """当前这一局要求弹的键（教学/看谱），自由练习没有目标键。"""
@@ -753,6 +861,11 @@ class GameView:
     def accept_tap(self, event: TapEvent, *, camera=False) -> None:
         if self.page not in ("free", "practice", "teaching"):
             return
+        # 对齐进行中只收**摄像头**来的敲击：`event.ts` 是"敲击被系统记下的时刻"，
+        # 正是要和嘀声时刻相减的那个数（摄像头线程已把它回推到落指那一帧）。
+        # 鼠标/键盘那条链路几乎没有延迟，混进来只会把这个数字冲淡。
+        if camera and self.latency is not None:
+            self.latency.collect(event.ts * 1000.0)
         if self.practice is not None:
             if self.practice.finished:
                 return
@@ -775,6 +888,8 @@ class GameView:
         if self.page == "library":
             return self.library()
 
+        self._expire_notice(now)
+        self.advance_latency(now)
         panel_y = self.panel_y
         # 相机链路算出的指尖落键要回传给主键盘高亮（见 hover_key）。
         hover = self.hover_key()
@@ -788,7 +903,8 @@ class GameView:
         if self.page == "practice":
             score_age = None if self.score_at is None else max(0, now - self.score_at)
             panel = practice_frame(self.renderer, self.practice, hover, active, level,
-                                   self.renderer.shortcuts, score_age)
+                                   self.renderer.shortcuts, score_age,
+                                   notice=self.latency_notice())
         elif self.page == "teaching":
             panel = teaching_frame(self.renderer, self.practice, hover, active, level,
                                    hint=not self.merged_active)
@@ -798,9 +914,10 @@ class GameView:
                                         footer=not self.merged_active)
 
         # 练习/教学页：状态带之外，在键盘上方再复述一次同一句提示。
-        # 成绩表/节拍分析整页是另一套排版，那两屏不叠提示。
+        # 成绩表/节拍分析整页是另一套排版，那两屏不叠提示；
+        # 对齐节拍的结果已经占了同一块位置，这时让位给它（它是有时效的主动操作结果）。
         if (self.page in ("practice", "teaching") and self.practice is not None
-                and not self.practice.finished):
+                and not self.practice.finished and not self.latency_notice()):
             hint = self.coach_hint(self.camera.snapshot if self.camera else None)
             if hint is not None:
                 self.draw_hint_line(panel, hint)
@@ -821,6 +938,7 @@ class GameView:
             self.draw_button(stage, ROUND_BUTTON, title, primary=True)
             if not self.practice.finished:
                 self.draw_button(stage, SKIP_BUTTON, "跳过此音")
+                self.draw_button(stage, ALIGN_BUTTON, "对齐节拍")
         elif self.page == "teaching":
             title = "再学一次" if self.practice.finished else "从头练习"
             self.draw_button(stage, ROUND_BUTTON, title, primary=True)
@@ -857,6 +975,8 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
     sound = PianoSound(renderer.names)
     view = GameView(renderer, sound, initial_page)
     view.debug_taps = bool(config.get("debug_taps", False))
+    # 判定偏移：config 里的值是这台机器的默认值，“对齐节拍”的结果只覆盖本次运行。
+    view.offset_ms = float(config.get("offset_ms", 0) or 0.0)
     # 视图模式可在 config 里一行回退：ui.view_mode = "split" 即恢复改动前的分屏样子。
     view.view_mode = str((config.get("ui") or {}).get("view_mode", "merged"))
     if view.view_mode not in ("merged", "split"):
@@ -943,6 +1063,8 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
                   f"error={view.sound.error}", flush=True)
         view.camera = CameraPlay(dict(config, camera=camera_config), model,
                                  on_note=view.play_camera_note)
+        # 关掉纸键再打开不该丢掉刚对齐的结果：新线程按它自己的 offset 建会话。
+        view.camera.apply_offset(view.offset_ms)
         # 合并视图下不画调试用的键床外框（那圈亮黄边会顶在主键盘边缘上）。
         view.camera.show_keybed_outline = (view.view_mode == "split")
         view.camera.thread.start()
@@ -991,6 +1113,8 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
                 view.restart_practice()
             elif view.page == "practice" and contains(SKIP_BUTTON, view.pointer):
                 view.practice.skip()
+            elif view.page == "practice" and contains(ALIGN_BUTTON, view.pointer):
+                view.start_latency_check(now)
             else:
                 key_id = view.key_under_pointer()
                 if key_id is not None:

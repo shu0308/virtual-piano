@@ -134,6 +134,20 @@ def _summary(test_total: int, video: Path | None) -> None:
     print("角标子集（45° 键中心误差 mm）：" + "  ".join(
         f"{name}={value:.2f}" for name, value in at45.items()))
 
+    latency = OUT / "latency_study.json"
+    if latency.is_file():
+        study = json.loads(latency.read_text(encoding="utf-8"))
+        recovery = study["recovery"]
+        worst_bias = max(abs(row["bias_ms"]) for row in recovery)
+        worst_p95 = max(row["p95_ms"] for row in recovery)
+        spikes = {row["false_ratio"]: row for row in study["outliers"]}
+        dirty = spikes[0.4]
+        few = study["few_samples"]
+        print(f"时延标定（注入 0~120ms，各 {study['trials']} 次）：偏差最大 {worst_bias:.2f}ms、"
+              f"p95 最大 {worst_p95:.2f}ms；40% 误触时 均值 mae="
+              f"{dirty['mean']['mae_ms']:.2f}ms vs 中位数+MAD {dirty['median_mad']['mae_ms']:.2f}ms；"
+              f"只敲 3~5 下时给数字 {sum(row['gave_number'] for row in few)}/{sum(row['trials'] for row in few)} 次")
+
     if video is not None and (OUT / "live_check.json").is_file():
         live = json.loads((OUT / "live_check.json").read_text(encoding="utf-8"))
         palm = live.get("palm_mm") or {}
@@ -178,6 +192,7 @@ def main() -> int:
         ("纯几何复核", ["-m", "tools.night.geometry_check"]),
         ("新旧口径对照", ["-m", "tools.night.measure_session"]),
         ("角标子集实验", ["-m", "tools.night.partial_calib_study"]),
+        ("时延标定实验", ["-m", "tools.night.latency_study"]),
         ("无头渲染", ["-m", "tools.night.render_pages"]),
         ("发布物组装", ["-m", "tools.night.make_release", "--no-runtime",
                         "--out", str(RELEASE_CHECK), "--force"]),

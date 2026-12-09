@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from src.app.render import (
-    APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, WHITE, blend, put_text,
+    APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, WHITE, blend, put_text, text_width,
 )
 from src.core.types import TapEvent
 
@@ -171,7 +171,8 @@ def draw_score_counter(frame, right, score, total, age):
     put_text(digits, str(score), 0, 53 - shift, .68, WHITE, 2)
 
 
-def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcuts, score_age=None):
+def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcuts,
+                   score_age=None, notice=()):
     if trial.finished and (score_age is None or score_age >= SCORE_EFFECT_SECONDS):
         return result_frame(renderer, trial)
 
@@ -187,7 +188,15 @@ def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcut
     canvas = np.concatenate((frame[:SCORE_TOP], band, frame[SCORE_TOP:]), axis=0)
     put_text(canvas, trial.song.title, 28, SCORE_TOP + 28, .68, WHITE, 2)
     put_text(canvas, "依次弹奏，按标注拍数留出间隔", 28, SCORE_TOP + 51, .52, MUTED)
-    if trial.feedback and trial.feedback != "正确  +1":
+    if notice:
+        # 对齐节拍的进度/结果：右对齐占成绩带右侧两行（标题行 + 副标题行）。
+        # 这两行右半边本来就是空的；此时不画练习反馈——跟节拍时弹错音是常态，
+        # 一句“音符不对”挤在同一行只会让人以为对齐失败了。
+        for index, (line, color) in enumerate(tuple(notice)[:2]):
+            size = .46
+            put_text(canvas, line, max(28, renderer.right - text_width(line, size)),
+                     SCORE_TOP + 28 + index * 23, size, color)
+    elif trial.feedback and trial.feedback != "正确  +1":
         color = RED if "重试" in trial.feedback else TAP
         put_text(canvas, trial.feedback, 520, SCORE_TOP + 30, .56, color)
     draw_score(canvas, renderer, trial)

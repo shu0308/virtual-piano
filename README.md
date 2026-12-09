@@ -25,7 +25,7 @@ $env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
 ```
 
 - 起 App：`& $py -X utf8 -m src.app.main`（等价双击原包的 `Start-Piano.bat`）
-- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 227 项）
+- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 262 项）
 - 看版本：`& $py -X utf8 -m src.app.main --version`
 - 看能不能跑：`& $py -X utf8 -m src.app.main --selfcheck`（加 `--camera` 才真探摄像头）
 
@@ -43,9 +43,11 @@ $env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
 产物在 `_output/release/VirtualPiano-<版本>-win64/`，根目录的 `build_info.json` 记着实算的
 版本、提交号与文件数；进目录双击 `Start-Piano.bat` 即可，`SelfCheck.bat` 是同一套自检的 GUI-free 入口。
 
-## 两个现场开关
+## 三个现场开关
 
 - **F2**：在"3D 口径"与"图像口径（改动前）"之间切换，不重启摄像头、不重新标定。
+- **练习页 →「对齐节拍」**：跟着 8 声嘀敲一遍，实测出这台机器该填的 `offset_ms`
+  （4.5 秒；结果只对本次运行生效，永久生效改 `config/dev.json`，见 `docs/配置说明.md`）。
 - `config/dev.json` → `ui.view_mode = "split"`：界面回退成改动前的分屏布局。
 
 ## 边界

@@ -234,6 +234,9 @@ class CameraPlay:
         self.snapshot = CameraSnapshot("正在打开摄像头…")
         # 现场可切换的深度口径（"auto"/"world"/"image"），F2 键在 App 里切。
         self.depth_source = str((config.get("detector") or {}).get("depth_source", "auto"))
+        # “对齐节拍”估出来的系统偏移。只活在内存里：它是这台机器这一次运行的观测值，
+        # 想让它永久生效得由用户自己写进 config/dev.json（界面提示里写了路径）。
+        self.offset_ms = float(config.get("offset_ms", 0) or 0.0)
         # 合并视图里主键盘就是这张照片，键床外框不用画（由 GameView 设置）。
         self.show_keybed_outline = True
         self.image_gain = 1.0
@@ -278,6 +281,18 @@ class CameraPlay:
         except Exception as exc:
             print(f"[camera] 线程退出：{exc}", flush=True)
             self.snapshot = CameraSnapshot(f"无法启动或继续演奏：{exc}", failed=True)
+
+    def apply_offset(self, offset_ms: float, session=None) -> float:
+        """记下“对齐节拍”估出的偏移，并立刻作用到当前会话的判定器。
+
+        单独成方法是为了能脱离摄像头线程验证：``_frames`` 的命令循环只负责
+        把队列里的值转进来。新开的会话（``command == "round"``）用
+        ``self.offset_ms`` 构造，所以中途切曲不会把对齐结果丢掉。
+        """
+        self.offset_ms = float(offset_ms)
+        if session is not None:
+            session.set_offset_ms(self.offset_ms)
+        return self.offset_ms
 
     @staticmethod
     def _open_failure_message(exc: CameraOpenError) -> str:
@@ -435,10 +450,15 @@ class CameraPlay:
                         session.image_depth_gain = gain
                         session.detector.image_depth_gain = gain
                     print(f"[depth] 切换到 {self.depth_source} 口径", flush=True)
+                elif command == "offset":
+                    # “对齐节拍”的结论：只对本次运行生效，不写回配置。
+                    value = self.apply_offset(float(song or 0.0), session)
+                    print(f"[latency] 判定偏移 → {value:+.0f}ms（仅本次运行有效）", flush=True)
                 elif command == "round" and calibration is not None:
                     chart = song_track(song) if song is not None else None
                     sink.stop_all()
-                    session = PianoSession(self.config, sink, chart or NoteTrack(), calibration)
+                    session = PianoSession(dict(self.config, offset_ms=self.offset_ms),
+                                           sink, chart or NoteTrack(), calibration)
                     session.depth_source = self.depth_source
                     self.image_gain = session.image_depth_gain
                     tap = None
@@ -507,7 +527,8 @@ class CameraPlay:
             since_last_tap_s = None
             if calibration is not None:
                 if session is None:
-                    session = PianoSession(self.config, sink, NoteTrack(), calibration)
+                    session = PianoSession(dict(self.config, offset_ms=self.offset_ms),
+                                           sink, NoteTrack(), calibration)
                 raw_hands = tracker.detect(frame, ts)
                 hand_frame = smoother.process(raw_hands, ts)
                 # 检测也改用平滑后的点：旧代码把原始抖动用去判定、平滑点只用于预览，

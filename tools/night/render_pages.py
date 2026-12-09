@@ -42,6 +42,10 @@ CAMERA_FRAME_SIZE = (1280, 720)
 DEFAULT_TILT = 35.0
 BORDER_BGR = (60, 200, 255)  # draw_overlay 画键床外框的颜色，量对齐就靠它
 UNINITIALISED = "让纸上四个角标全部入镜，再点击「标定琴键」"
+# 对齐节拍的假时钟步长（与 App 的 root.after(24, tick) 一致）与“敲在别的键上”的
+# 那个键：对齐只关心时刻，键号随便取一个不在练习曲里的即可。
+FRAME_STEP_S = 0.024
+TAP_KEY = 11
 
 
 # --------------------------------------------------------------------------
@@ -202,6 +206,40 @@ def practice_hint_page(renderer, sound, snapshot):
     return practice_page(renderer, sound, snapshot)
 
 
+def latency_page(renderer, sound, snapshot, *, taps: int, delay_ms: float):
+    """练习页 + “对齐节拍”的结果：驱动真实的对齐流程，不手工拼提示语。
+
+    假时钟按界面帧间隔（24ms）推进，嘀声该响的时刻由 BeatAlignment 自己排；
+    每出现一声新的嘀，就在它之后 delay_ms + 抖动 处补一个敲击（走 `accept_tap`，
+    与真机同一个入口）。抖动用固定序列而不是 0：结果是 0 抖动的图会显示
+    “抖动 0ms”，那不像真人，也看不出这个读数在界面上是什么样子。
+    `taps` 限制补几下标——给 3 下就是“样本不足”的那张图。
+    """
+    jitter = (0.0, 7.0, -4.0, 12.0, 3.0, -8.0, 5.0, 1.0)
+    view = GameView(renderer, sound, "home")
+    view.open_library("practice")
+    view.choose_song(0)
+    view.camera = fake_camera_state(snapshot)
+    view.offset_ms = 0.0
+    now = 1000.0
+    view.start_latency_check(now)
+    fed = 0
+    for _ in range(1000):
+        now += FRAME_STEP_S
+        view.advance_latency(now)
+        probe = view.latency
+        if probe is None:
+            break
+        while fed < taps and fed < len(probe.expected_ms):
+            click = probe.expected_ms[fed]
+            offset = delay_ms + jitter[fed % len(jitter)]
+            view.accept_tap(TapEvent((click + offset) / 1000.0, 1, TAP_KEY, .8, 1.0),
+                            camera=True)
+            fed += 1
+    # 收尾后 0.1 秒：结果刚出现在成绩带右侧，还没到 8 秒过期的时刻。
+    return view, now + 0.1, True
+
+
 def parse_window(value: str) -> tuple[int, int]:
     width, _, height = value.lower().partition("x")
     return int(width), int(height)
@@ -268,6 +306,11 @@ def main(argv=None) -> int:
         ("09_hint_handlost", lambda: practice_hint_page(renderer, sound,
                                                         hand_lost_snapshot)),
         ("10_hint_low3d", lambda: free_page(renderer, sound, low_3d_snapshot)),
+        # 对齐节拍的两张证据图：成功（8 下都跟上、系统晚 38ms）与失败（只敲 3 下）。
+        ("11_latency_ok", lambda: latency_page(renderer, sound, calibrated_snapshot,
+                                               taps=8, delay_ms=38.0)),
+        ("12_latency_fail", lambda: latency_page(renderer, sound, calibrated_snapshot,
+                                                 taps=3, delay_ms=38.0)),
     )
     only = tuple(part.strip() for part in args.only.split(",") if part.strip())
     if only:
