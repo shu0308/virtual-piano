@@ -25,7 +25,7 @@ $env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
 ```
 
 - 起 App：`& $py -X utf8 -m src.app.main`（等价双击原包的 `Start-Piano.bat`）
-- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 31 个文件 / 515 项）
+- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 37 个文件 / 718 项）
 - 看版本：`& $py -X utf8 -m src.app.main --version`
 - 看能不能跑：`& $py -X utf8 -m src.app.main --selfcheck`（加 `--camera` 才真探摄像头）
 
@@ -51,6 +51,10 @@ $env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
 - **练习页 →「节拍器」与「设A/设B/循环」**：前者给稳定的参考拍（默认关，40～200 拍/分），
   后者把一小段圈起来反复练（默认关，成绩不清零，只多一句"第几轮"）。
   速度、开关、A-B 区间和上次弹的曲目都会存下来，下次打开还在。
+- **曲库（跟灯教学 / 看谱练习）**：8 首内置单音曲下面多了一排 `assets/charts/*.mid`
+  ——奇异恩典、绿袖子、小步舞曲、欢乐颂（双声部）。MIDI 里的双音按 key 升序展平成
+  相邻的两个待弹音（乐谱格上标"和弦"），拍数按文件首个速度折算；文件缺失或解析失败
+  只少那一首，曲库页那行变红说明原因，内置 8 首不受影响（口径见 `docs/NIGHT_SHIFT_20261208.md` §24）。
 - **诊断页 →「保存当前设置」/「恢复默认设置」**：前者把此刻生效的值落盘，后者删掉
   `config/user.json` 并让**当前会话**立刻回到出厂值（不用重启）。
 - `config/dev.json` → `ui.view_mode = "split"`：界面回退成改动前的分屏布局

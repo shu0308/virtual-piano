@@ -32,8 +32,8 @@ import fake_camera  # noqa: E402 - 同目录模块，路径要先就位
 from src.app import diagnostics_page as diagnostics  # noqa: E402
 from src.app import selfcheck  # noqa: E402
 from src.app.game_window import (  # noqa: E402
-    LOOP_A_BUTTON, LOOP_B_BUTTON, LOOP_TOGGLE_BUTTON, METRONOME_BUTTON, PANEL_X,
-    STAGE_HEIGHT, STAGE_WIDTH, GameView, Viewport,
+    LOOP_A_BUTTON, LOOP_B_BUTTON, LOOP_TOGGLE_BUTTON, METRONOME_BUTTON, MIDI_SONG_BUTTONS,
+    PANEL_X, STAGE_HEIGHT, STAGE_WIDTH, GameView, Viewport,
 )
 from src.app.practice import SCORE_HEIGHT  # noqa: E402
 from src.app.render import TOP as KEYBED_TOP, PianoRenderer  # noqa: E402
@@ -174,6 +174,18 @@ def home_page(renderer, sound):
 def library_page(renderer, sound, mode: str):
     view = GameView(renderer, sound, "home")
     view.open_library(mode)  # lesson_mode = mode; page = "library"
+    return view, perf_counter(), False
+
+
+def library_midi_page(renderer, sound):
+    """曲库页的 MIDI 曲目那一排（第 27 轮）：真读 `assets/charts/*.mid`。
+
+    每首按钮的副标题是**真的待弹音数**（和弦展平之后），标题行是加没加成功；
+    鼠标停在第一首上，图上就能看出这一排是可点的。
+    """
+    view = GameView(renderer, sound, "home")
+    view.open_library("practice")
+    view.pointer = _center(MIDI_SONG_BUTTONS[0])
     return view, perf_counter(), False
 
 
@@ -402,6 +414,8 @@ def main(argv=None) -> int:
         # 节拍器 + A-B 循环：100 拍/分开着，循环区间第 4~7 音、已经在第 2 轮。
         ("15_practice_metronome", lambda: metronome_page(renderer, sound,
                                                          calibrated_snapshot)),
+        # 曲库页的 MIDI 曲目那一排：4 首真 MIDI 的音数、和弦展平后的按钮都在这张图上。
+        ("16_library_midi", lambda: library_midi_page(renderer, sound)),
     )
     only = tuple(part.strip() for part in args.only.split(",") if part.strip())
     if only:

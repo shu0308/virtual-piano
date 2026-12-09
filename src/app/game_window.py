@@ -26,6 +26,7 @@ from src.app.render import (
     text_width, tint_region,
 )
 from src.app.sound import PianoSound
+from src.app.song_library import MIDI_CHARTS, load_midi_songs
 from src.app.teaching import TeachingRound, teaching_frame
 from src.core import user_settings
 from src.core.latency import BeatAlignment, OffsetEstimate, format_estimate
@@ -59,8 +60,25 @@ REFRESH_BUTTON = (940, 35, 1068, 82)
 SAVE_SETTINGS_BUTTON = (160, 35, 300, 82)
 RESET_SETTINGS_BUTTON = (312, 35, 452, 82)
 SETTINGS_BUTTONS = (SAVE_SETTINGS_BUTTON, RESET_SETTINGS_BUTTON)
-SONG_BUTTONS = tuple((72 + (i % 2) * 500, 350 + (i // 2) * 112,
-                      548 + (i % 2) * 500, 447 + (i // 2) * 112) for i in range(len(SONGS)))
+BUILTIN_SONG_BUTTONS = tuple(
+    (72 + (i % 2) * 500, 350 + (i // 2) * 112,
+     548 + (i % 2) * 500, 447 + (i // 2) * 112) for i in range(len(SONGS)))
+# --- MIDI 曲目那一排（第 27 轮）---------------------------------------------
+# 8 首内置曲占 2 列 × 4 行（y=350~783），下面是空的。4 首 MIDI 曲排成一排
+# 4 个 232px 宽的按钮（y=826~920）：标题行 806 说明这一排是什么，页面最下面
+# 原来那行快捷键提示从 846 挪到 966，给这一排让位。
+MIDI_SONG_TOP, MIDI_SONG_HEIGHT, MIDI_SONG_WIDTH, MIDI_SONG_GAP = 826, 94, 232, 16
+MIDI_SECTION_LABEL_Y = 806
+LIBRARY_HINT_Y = 966
+LIBRARY_HINT = "方向键选曲   回车开始   Esc 返回"
+MIDI_SECTION_LABEL = "MIDI 曲目 · assets/charts（和弦按 key 升序展平）"
+MIDI_SONG_BUTTONS = tuple(
+    (72 + i * (MIDI_SONG_WIDTH + MIDI_SONG_GAP), MIDI_SONG_TOP,
+     72 + i * (MIDI_SONG_WIDTH + MIDI_SONG_GAP) + MIDI_SONG_WIDTH,
+     MIDI_SONG_TOP + MIDI_SONG_HEIGHT)
+    for i in range(len(MIDI_CHARTS)))
+# 曲库页所有曲目按钮（内置在前、MIDI 在后），顺序与 `GameView.songs` 一一对应。
+SONG_BUTTONS = BUILTIN_SONG_BUTTONS + MIDI_SONG_BUTTONS
 FLASH_SECONDS = .26
 # 摄像头画面放在键盘正下方：与键盘同宽，高度取预览画布高度。
 CAMERA_PREVIEW_GAP = 10
@@ -81,7 +99,10 @@ SIDEBAR_LEFT, SIDEBAR_RIGHT = 956, 1104
 MODE_LABELS = (("teaching", "跟灯教学"), ("practice", "看谱练习"), ("free", "自由练习"))
 MODE_BUTTONS = tuple((SIDEBAR_LEFT, 300 + index * 42, SIDEBAR_RIGHT, 336 + index * 42)
                      for index in range(len(MODE_LABELS)))
-SIDEBAR_SONG_TOP, SIDEBAR_SONG_STEP, SIDEBAR_SONG_HEIGHT = 470, 40, 34
+# 曲目表行高：8 首内置曲时 40px/行（470~790），加上 4 首 MIDI 曲共 12 行，
+# 原来的行距会顶到「视图」按钮（848）上，所以行距收到 30px/行（470~826）。
+# 两档都是 12 行里最高的一行结束在 848 之前，按钮顺序与矩形不变。
+SIDEBAR_SONG_TOP, SIDEBAR_SONG_STEP, SIDEBAR_SONG_HEIGHT = 470, 30, 26
 VIEW_BUTTON = (SIDEBAR_LEFT, 848, SIDEBAR_RIGHT, 884)
 # 合并视图下键盘下方只留一条状态带，不再重复显示一整块摄像头画面。
 STATUS_STRIP = 46
@@ -277,7 +298,7 @@ def draw_button(frame, bounds, title, detail, pointer, primary=False, scale=1.0,
 class GameView:
     def __init__(self, renderer, sound, initial_page: str, *,
                  config: dict | None = None, selfcheck: DiagnosticsPage | None = None,
-                 settings: dict | None = None, settings_root=None):
+                 settings: dict | None = None, settings_root=None, midi_dir=None):
         self.renderer = renderer
         self.sound = sound
         self.config = dict(config or {})
@@ -298,7 +319,16 @@ class GameView:
              if key in user_settings.WHITELIST}))
         # `load()` 在文件坏掉时会给一句中文原因，带进诊断页回显（"为什么我的设置没生效"）。
         self.settings_note = str(getattr(settings, "warning", "") or "")
-        self.songs = tuple(song for song in SONGS if max(song.pitches) < len(renderer.names))
+        # 曲库 = 8 首内置曲 + `assets/charts` 的 MIDI 曲（第 27 轮）。MIDI 那一段
+        # **单独加载、单独报错**：某个文件缺失或解析失败时，内置曲目原样保留，
+        # 曲库页上只多一行中文说明（`midi_error`），不会连带少掉一首内置曲。
+        # `midi_dir` 只为测试与离线渲染留一个注入点，默认就是仓库里的 assets/charts。
+        self.builtin_songs = tuple(song for song in SONGS
+                                  if max(song.pitches) < len(renderer.names))
+        self.midi_dir = Path(midi_dir) if midi_dir is not None else ROOT / "assets" / "charts"
+        self.midi_songs, self.midi_error = load_midi_songs(
+            self.midi_dir, key_count=len(renderer.names))
+        self.songs = self.builtin_songs + self.midi_songs
         self.practice: PracticeRound | TeachingRound | None = None
         self.lesson_mode = "practice"
         self.page = initial_page
@@ -575,8 +605,26 @@ class GameView:
         put_text(frame, label, 74, 313, .62, MUTED)
         for bounds, song in zip(SONG_BUTTONS, self.songs):
             self.draw_button(frame, bounds, song.title, f"{len(song.pitches)} 音")
-        put_text(frame, "方向键选曲   回车开始   Esc 返回", 72, 846, .53, MUTED)
+        # MIDI 那一排的标题：正常时说明这一排从哪来，出错时换成中文原因（红）。
+        # 只是"少了几首"，不弹模态框——离屏渲染和测试里没有 Tk 窗口，
+        # 这条提示必须画得出来（与主页那句"音频输出不可用"同一个做法）。
+        put_text(frame, self.midi_error or MIDI_SECTION_LABEL, 74,
+                 MIDI_SECTION_LABEL_Y, .52, RED if self.midi_error else MUTED)
+        put_text(frame, LIBRARY_HINT, 72, LIBRARY_HINT_Y, .53, MUTED)
         return frame
+
+    def song_at(self, point) -> int | None:
+        """曲库页上某个点落在哪首歌的按钮上（下标）；没点中返回 ``None``。
+
+        抽成方法是为了让无头测试能直接断言"点多出来的那一排能选中那一首"，
+        与 `click_sidebar` 同一个做法（真正的点击处理在 run_game 里）。
+        """
+        if self.page != "library" or point is None:
+            return None
+        for index, bounds in enumerate(SONG_BUTTONS[:len(self.songs)]):
+            if contains(bounds, point):
+                return index
+        return None
 
     def camera_text(self) -> str:
         """诊断页里的摄像头读数：只读**已经开着**的相机，绝不为了显示去开一次。"""
@@ -1575,20 +1623,20 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
         if view.page == "library":
             if contains(HOME_BUTTON, view.pointer):
                 view.enter("home")
-            for index, bounds in enumerate(SONG_BUTTONS[:len(view.songs)]):
-                if contains(bounds, view.pointer):
-                    view.choose_song(index)
-                    # 摄像头已经在跑就别再问一次：直接接着用，省掉重开与重识别的等待。
-                    if view.camera is None and messagebox.askyesno(
-                        title="选择演奏方式",
-                        message=f"《{view.practice.song.title}》\n\n是否开启摄像头，使用纸键演奏？",
-                        detail="选「是」后，请让琴键纸四个角标入镜，再点击「标定琴键」。"
-                               "\n选「否」可直接用键盘或鼠标演奏。",
-                        default=messagebox.NO,
-                        parent=root,
-                    ):
-                        toggle_camera()
-                    break
+                return
+            index = view.song_at(view.pointer)
+            if index is not None:
+                view.choose_song(index)
+                # 摄像头已经在跑就别再问一次：直接接着用，省掉重开与重识别的等待。
+                if view.camera is None and messagebox.askyesno(
+                    title="选择演奏方式",
+                    message=f"《{view.practice.song.title}》\n\n是否开启摄像头，使用纸键演奏？",
+                    detail="选「是」后，请让琴键纸四个角标入镜，再点击「标定琴键」。"
+                           "\n选「否」可直接用键盘或鼠标演奏。",
+                    default=messagebox.NO,
+                    parent=root,
+                ):
+                    toggle_camera()
             return
         if view.page in PLAY_PAGES:
             # 侧边栏优先：它和其余按钮不重叠。逻辑在 GameView.click_sidebar 里，

@@ -14,6 +14,18 @@ from src.core.types import TapEvent
 
 SCORE_TOP = 119
 SCORE_HEIGHT = 156
+# 乐谱格：9 列 × 2 行填满成绩带。内置 8 首最多 17 个音（两行就画得下），
+# 而 MIDI 曲目有 66~107 个音——超过一页才翻页（见 `score_window`），所以内置
+# 曲目的格子位置与改动前逐位一致。
+SCORE_COLUMNS = 9
+SCORE_ROWS = 2
+SCORE_PAGE = SCORE_COLUMNS * SCORE_ROWS
+# 结算表最多逐条列几行。18 是"243 + 17×31 + 8 = 742 < 784"能放下的最大行数；
+# 内置曲目最多 17 个音，所以这条上限对它们不生效。超长曲目改用 26px 行距，
+# 18 行 + 一行"其余未逐条列出"都还在画布里。
+RESULT_ROWS = 18
+RESULT_ROW_STEP = 31
+RESULT_ROW_STEP_LONG = 26
 GREEN = (150, 218, 137)
 RED = (117, 131, 246)
 SCORE_EFFECT_SECONDS = .62
@@ -43,6 +55,11 @@ class Song:
     title: str
     pitches: tuple[int, ...]
     beats: tuple[float, ...]
+    # 和弦成员在 pitches / beats 里的下标（第 27 轮）。MIDI 曲目里的双音被
+    # **展平**成相邻的两个待弹音（见 `src/app/song_library.py`），这里记下它们的
+    # 位置：界面据此标一句"和弦"，`analyze_rhythm` 据此跳过"和弦内部那一步"。
+    # 内置 8 首是单音曲，此字段为空，行为一个字节都没变。
+    chords: tuple[int, ...] = ()
 
 
 SONGS = (
@@ -290,7 +307,13 @@ class PracticeRound:
 
 def analyze_rhythm(song: Song, attempts: list[Attempt]) -> Rhythm:
     intervals = []
+    chords = set(song.chords)
     for index, (first, second) in enumerate(zip(attempts, attempts[1:])):
+        if index in chords or index + 1 in chords:
+            # 展平后的和弦内部（同一时刻的两音要用两根手指先后按下）：这两步
+            # 不是"先后"关系，拿它算速度只会把每个和弦都记成"偏快"。
+            # 内置 8 首没有和弦，这条分支不会触发，行为与第 26 轮一致。
+            continue
         if (first.correct_at is None or second.correct_at is None
                 or first.wrong_count or second.wrong_count):
             continue
@@ -368,7 +391,13 @@ def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcut
     band = np.full((SCORE_HEIGHT, frame.shape[1], 3), APP_BACKGROUND, dtype=np.uint8)
     canvas = np.concatenate((frame[:SCORE_TOP], band, frame[SCORE_TOP:]), axis=0)
     put_text(canvas, trial.song.title, 28, SCORE_TOP + 28, .68, WHITE, 2)
-    put_text(canvas, "依次弹奏，按标注拍数留出间隔", 28, SCORE_TOP + 51, .52, MUTED)
+    subtitle = "依次弹奏，按标注拍数留出间隔"
+    put_text(canvas, subtitle, 28, SCORE_TOP + 51, .52, MUTED)
+    page_note = score_page_note(len(trial.song.pitches), trial.index)
+    if page_note:
+        # 翻页说明紧跟副标题：这一带（x≈253~500）本来是空的，反馈文字从 520 起。
+        put_text(canvas, page_note, 28 + text_width(subtitle, .52) + 14,
+                 SCORE_TOP + 51, .46, MUTED)
     loop_note = trial.loop_note() if isinstance(trial, PracticeRound) else ""
     if loop_note:
         # 循环区间与第几轮挂在歌名右边：那一带（标题行 110~500px）本来是空的，
@@ -390,9 +419,34 @@ def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcut
     return canvas
 
 
+def score_window(total: int, index: int) -> tuple[int, int]:
+    """成绩带当前显示的音号区间 ``[start, stop)``。
+
+    不超过一页（``SCORE_PAGE`` = 18）时恒为整首歌——内置 8 首全在这一档里，
+    所以格子位置与第 26 轮逐位一致。超过一页才按"当前待弹音所在的页"翻页，
+    整页整页地挪：半页偏移会让每个音的格子位置在弹奏过程中漂移。
+    """
+    if total <= SCORE_PAGE:
+        return 0, total
+    start = (min(max(index, 0), total - 1) // SCORE_PAGE) * SCORE_PAGE
+    return start, min(start + SCORE_PAGE, total)
+
+
+def score_page_note(total: int, index: int) -> str:
+    """翻页时标题下那行说明（不翻页时是空串）。"""
+    start, stop = score_window(total, index)
+    if start == 0 and stop == total:
+        return ""
+    return f"第 {start + 1}~{stop} 音 / 共 {total} 音"
+
+
 def draw_score(canvas, renderer, trial):
-    for index, (key, beats) in enumerate(zip(trial.song.pitches, trial.song.beats)):
-        row, col = divmod(index, 9)
+    total = len(trial.song.pitches)
+    start, stop = score_window(total, trial.index)
+    chords = trial.song.chords
+    for index in range(start, stop):
+        key, beats = trial.song.pitches[index], trial.song.beats[index]
+        row, col = divmod(index - start, SCORE_COLUMNS)
         x, y = 28 + col * 81, SCORE_TOP + 62 + row * 44
         attempt = trial.attempts[index]
         color = TAP if index == trial.index else GREEN if attempt.correct_at is not None else MUTED
@@ -401,6 +455,11 @@ def draw_score(canvas, renderer, trial):
             cv2.line(canvas, (x - 3, y + 41), (x + 69, y + 41), TAP, 2)
         put_text(canvas, renderer.names[key], x + 5, y + 16, .5, color, 1)
         put_text(canvas, f"{beats:g} 拍", x + 5, y + 34, .42, color)
+        if index in chords:
+            # 和弦成员：音名右边标一句"和弦"，说明"这个音要和旁边那个一起按"。
+            # 放在音名那一行（音名最多 3 个字符，占 x+5~x+33），放在拍数那一行
+            # 会与"0.25 拍"这种四五个字符的读数重叠。
+            put_text(canvas, "和弦", x + 40, y + 16, .38, HOVER)
 
 
 def result_frame(renderer, trial):
@@ -428,8 +487,12 @@ def result_frame(renderer, trial):
                   SURFACE, cv2.FILLED)
     for value, x in zip(("序号", "目标音", "拍数", "弹奏结果", "到下一音的间隔"), columns):
         put_text(canvas, value, left + x, 214, .53, MUTED)
-    for index, (key, beats, attempt) in enumerate(zip(trial.song.pitches, trial.song.beats, trial.attempts)):
-        y = 243 + index * 31
+    rows = min(total, RESULT_ROWS)
+    step = RESULT_ROW_STEP if total <= RESULT_ROWS else RESULT_ROW_STEP_LONG
+    for index in range(rows):
+        key, beats, attempt = (trial.song.pitches[index], trial.song.beats[index],
+                              trial.attempts[index])
+        y = 243 + index * step
         if attempt.correct_at is not None:
             outcome = f"正确（重试 {attempt.wrong_count} 次）" if attempt.wrong_count else "正确"
         elif attempt.skipped:
@@ -441,4 +504,9 @@ def result_frame(renderer, trial):
         for value, x in zip(values, columns):
             put_text(canvas, value, left + x, y, .51, TAP if value in ("偏快", "偏慢") else WHITE)
         cv2.line(canvas, (left, y + 8), (canvas.shape[1] - left, y + 8), DIVIDER, 1)
+    if total > rows:
+        # MIDI 曲目有上百个音，逐条列完会画到键盘上去：只列得下的那些，
+        # 剩下的一行说清（不装作"全列了"）。
+        put_text(canvas, f"… 其余 {total - rows} 个音未逐条列出（共 {total} 音）",
+                 left, 243 + rows * step, .5, MUTED)
     return canvas
