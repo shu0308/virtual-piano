@@ -7,10 +7,19 @@
 
 1. 滞回下界 0.85（38.25mm）距离“3D 整体崩坏”的合成手（0.4×≈36mm）只有 2mm 余量：
    一旦这只手被接受过，崩掉的 3D 仍会继续放行。本轮把下界收到 0.90（40.5mm），
-   并加一道**帧间掌长跳变**门（>30% 的帧按 bad_shape 拒掉，滞回状态一并清掉）；
+   并加一道**帧间掌长跳变**门（超限帧按 bad_shape 拒掉，滞回状态一并清掉）；
 2. 手离开画面、或手别置信度 < 0.35 时 `depths()` 根本不被调用，滑窗停在旧数据上，
    状态带的 `3D xx%` 会长期显示几秒前的读数。本轮给 `world_use_rate` 加时效：
    距最近一次 world_present 超过 `stale_after_s` 就返回 None，界面显示“3D —”。
+
+跳变门的门槛是**按实测分布**定的（第 6 轮修正）
+---------------------------------------------
+第 5 轮先拍了个 0.30。真机录放实测（`tools/night/live_check.py` 新增的 `palm_jump`）
+给出同一段录屏的相邻帧变化率 p50=2.5% / p90=23.3% / p95=26.9% / p99=35.2%——
+0.30 切在 p95 与 p99 之间，等于把 2.9% 的**正常手抖**当成崩坏
+（`depth_rate` 100% → 97.1%）。故门槛按 p99 重定为 **0.45**（比 p99 高约 30%）：
+正常手势（含 25%~30% 的大挥动）全部放行，一跳 >45% 基本只可能是 3D 炸了或换了只手。
+下面 `PalmJumpGateTest` 用三档跳变把这条口径钉死：25% 放行 / 45% 上下是分界 / 60% 必拒。
 
 `world_use_rate` 的“现在”一律用调用方传入的 `ts`（不是 `time.time()`），所以这里的
 时间全部是假时间，测试不需要 sleep。
@@ -56,23 +65,67 @@ def scaled_hand(target_mm: float, angles=REST_ANGLES) -> np.ndarray:
 
 
 class PalmJumpGateTest(unittest.TestCase):
-    """已接受的手掌长一帧之内跳 30% 以上 = 3D 估计崩了，这一帧不能放行。"""
+    """已接受的手掌长一帧之内跳 45% 以上 = 3D 估计崩了，这一帧不能放行。"""
 
     def test_band_lower_bound_is_tightened(self) -> None:
         # 下界 40.5mm：0.85 时代的 38.25mm 距离 0.4× 崩坏手只有 2mm 余量
         self.assertAlmostEqual(_MIN_GUARD_MM, 40.5)
-        self.assertAlmostEqual(MAX_PALM_JUMP, 0.30)
-        self.assertAlmostEqual(PalmDepthEstimator().max_palm_jump, 0.30)
+        self.assertAlmostEqual(MAX_PALM_JUMP, 0.45, msg="门槛按实测 p99 重定过，又被改回去了？")
+        self.assertAlmostEqual(PalmDepthEstimator().max_palm_jump, 0.45)
         # 崩坏方向（0.4× 的 90mm 手 = 36mm）现在落在下界之外
         self.assertLess(36.0, _MIN_GUARD_MM)
 
+    def test_config_key_does_not_drift_from_the_default(self) -> None:
+        """`config/dev.json` 会覆盖代码默认值：两边不一致时，测试锁住的那一套就不是线上跑的那一套。"""
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        config = json.loads((root / "config" / "dev.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(
+            float(config["vision"]["world_depth_max_jump"]), MAX_PALM_JUMP,
+            msg="配置里的 world_depth_max_jump 与 depth.py 的默认值不一致")
+
+    def test_twentyfive_percent_gesture_is_not_rejected(self) -> None:
+        """①25% 跳变（典型手势）不能拒——这正是第 5 轮 0.30 门槛误杀的那一段。"""
+        estimator = PalmDepthEstimator(smoothing=0.0)
+        self.assertNotEqual(estimator.depths(scaled_hand(90.0), "Right", 0.0), {})
+        # 90 → 112.5 恰好 25%：真实手做大挥动 / 前后挪动时这个量级很常见
+        self.assertNotEqual(estimator.depths(scaled_hand(112.5), "Right", 0.033), {},
+                            msg=f"25% 的跳变被跳变门误杀：{estimator.stats}")
+        self.assertEqual(estimator.stats["bad_shape"], 0)
+        self.assertEqual(estimator.stats["used"], 2)
+        self.assertEqual(estimator.stats["world_present"], 2)
+
+    def test_sixty_percent_collapse_is_still_rejected(self) -> None:
+        """②60% 跳变（3D 真崩坏）仍要拒，而且拒掉的帧不能污染跳变基准。"""
+        estimator = PalmDepthEstimator(smoothing=0.0)
+        self.assertNotEqual(estimator.depths(scaled_hand(90.0), "Right", 0.0), {})
+        # 90 → 36 是 0.4× 整体崩坏（60% 跳变）：即便 36mm 同时越了下界，先由跳变门拦下
+        self.assertEqual(estimator.depths(scaled_hand(36.0), "Right", 0.02), {})
+        self.assertEqual(estimator.stats["bad_shape"], 1)
+        self.assertNotIn("Right", estimator._last_palm, msg="崩坏帧不能留在跳变基准里")
+        # 崩坏**持续**第二帧：基准已清，按首次区间判 → 仍是 palm_small，不会“习惯成自然”
+        self.assertEqual(estimator.depths(scaled_hand(36.0), "Right", 0.04), {})
+        self.assertEqual(estimator.stats["palm_small"], 1)
+        self.assertEqual(estimator.stats["bad_shape"], 1, msg="第二帧不该再算成跳变")
+        # 手回来（正常尺度）就恢复
+        self.assertNotEqual(estimator.depths(scaled_hand(90.0), "Right", 0.06), {})
+        self.assertEqual(estimator.stats["used"], 2)
+
+    def test_fortyfour_percent_is_now_accepted(self) -> None:
+        """90→50mm（跳 44.4%）在 0.45 口径下必须放行：0.30 时代拒掉的正是这类正常手。"""
+        estimator = PalmDepthEstimator(smoothing=0.0)
+        self.assertNotEqual(estimator.depths(scaled_hand(90.0), "Right", 0.0), {})
+        self.assertNotEqual(estimator.depths(scaled_hand(50.0), "Right", 0.02), {},
+                            msg="44.4% < 45%，这一帧不该被拒（0.30 时代被误杀的典型）")
+        self.assertEqual(estimator.stats["bad_shape"], 0)
+
     def test_collapse_after_accept_is_rejected_and_hysteresis_cleared(self) -> None:
-        """①已接受后掌长 90 → 50（跳 44%）：这一帧按 bad_shape 拒掉，下帧回到首次区间。"""
+        """已接受后掌长 90 → 36（跳 60%）：这一帧按 bad_shape 拒掉，下帧回到首次区间。"""
         estimator = PalmDepthEstimator(smoothing=0.0)
         self.assertNotEqual(estimator.depths(scaled_hand(90.0), "Right", 0.0), {})
         self.assertTrue(estimator._palm_ok.get("Right"))
-        # 90 → 50 是 44% 的跳变，超出 max_palm_jump
-        self.assertEqual(estimator.depths(scaled_hand(50.0), "Right", 0.02), {})
+        self.assertEqual(estimator.depths(scaled_hand(36.0), "Right", 0.02), {})
         stats = estimator.stats
         self.assertEqual(stats["bad_shape"], 1)
         self.assertEqual(stats["world_present"], 2,
@@ -91,7 +144,7 @@ class PalmJumpGateTest(unittest.TestCase):
         self.assertEqual(estimator.stats["used"], 2)
 
     def test_five_percent_jitter_is_not_killed(self) -> None:
-        """②真人做手势时掌长有 5~10% 抖动，30% 的门槛不能误杀正常手势。"""
+        """真人做手势时掌长有 5~10% 抖动，45% 的门槛不能误杀正常手势。"""
         estimator = PalmDepthEstimator(smoothing=0.0)
         palms = [90.0, 94.5, 89.1, 115.0, 108.0, 94.5, 90.0]
         for index, target in enumerate(palms):
@@ -100,7 +153,7 @@ class PalmJumpGateTest(unittest.TestCase):
                                msg=f"第 {index} 帧掌长 {target}mm 被跳变门误杀：{estimator.stats}")
         self.assertEqual(estimator.stats["used"], len(palms))
         self.assertEqual(estimator.stats["bad_shape"], 0)
-        # 27.8% 的跳变（90→115）也必须放行：门槛在 30%，不是 20%
+        # 29.1% 的跳变（89.1→115）也必须放行：门槛在 45%，不是 30%
         self.assertEqual(estimator.stats["palm_small"] + estimator.stats["palm_large"], 0)
 
     def test_threshold_is_a_constructor_parameter(self) -> None:

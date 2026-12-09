@@ -22,6 +22,12 @@
 - `world_rate`：检出手里带 MediaPipe 世界坐标（`Hand.world`）的占比。
 - `depth_rate`：世界坐标能算出五指下压深度的手占比（掌长须落在 MIN_PALM_MM~MAX_PALM_MM
   内、深度不过界）。区间本身在 `src/core/vision/depth.py`，这里不重复写死数字。
+- `palm_jump`：**同一只手**（按 `handedness` 分）相邻两帧的掌长变化率
+  `|palm_t − palm_{t−1}| / palm_{t−1}` 的分布，只在两帧**都有世界坐标**且间隔
+  ≤ `vision.world_depth_gap_s` 时计。单位是**百分比**（p99=34.8 表示 34.8%）。
+  它是 `PalmDepthEstimator` 那道“帧间掌长跳变门”（`vision.world_depth_max_jump`）
+  的**输入分布**：门就该开在这条分布的 p99 之上，而不是凭感觉挑一个数。
+  与门同一把钥匙（按 handedness 分），所以“换手”也会体现成一次大跳变——这正是要看到的。
 - `ms_detect / ms_smooth`：每帧均值；`ms_depth`：**只统计有手的帧**的均值。
 
 两种数据源
@@ -71,6 +77,8 @@ READ_TIMEOUT_S = 0.05
 # 视频文件读到尾会一直返回 None；连续空等这么多次就认为放完了。
 VIDEO_IDLE_LIMIT = 10
 NO_CAMERA_TEXT = "no camera"
+# 掌长跳变的配对窗口：与 `vision.world_depth_gap_s` 同口径（断流之后没有“相邻两帧”可比）。
+DEFAULT_JUMP_GAP_S = 0.35
 
 
 # ---------------------------------------------------------------------------
@@ -112,7 +120,7 @@ def clamp_seconds(requested) -> float:
 
 @dataclass
 class LiveStats:
-    """逐帧累积的聚合量。**只存计数 / 毫秒 / 毫米，不存任何帧。**"""
+    """逐帧累积的聚合量。**只存计数 / 毫秒 / 毫米 / 百分比，不存任何帧。**"""
 
     frames: int = 0
     frames_with_hand: int = 0
@@ -122,9 +130,35 @@ class LiveStats:
     idle: int = 0          # 等不到新帧的次数
     bad_frames: int = 0    # 单帧处理抛异常的次数（已跳过，不中断整轮）
     palms_mm: list[float] = field(default_factory=list)
+    # 掌长帧间变化率（**分数**，报告里 ×100 变成百分比）
+    palm_jumps: list[float] = field(default_factory=list)
+    # 每只手上一帧的 (ts, 掌长mm)，只用来算跳变
+    _last_palm: dict[str, tuple[float, float]] = field(default_factory=dict, repr=False)
+    jump_gap_s: float = DEFAULT_JUMP_GAP_S
     ms_detect: list[float] = field(default_factory=list)
     ms_smooth: list[float] = field(default_factory=list)
     ms_depth: list[float] = field(default_factory=list)
+
+    def note_palms(self, palms_by_side, ts: float) -> None:
+        """按 `handedness` 配对相邻两帧的掌长，记一次变化率。
+
+        只收**两次都有世界坐标**、间隔 ≤ `jump_gap_s`、且两次掌长都为正的配对：
+        断流/换手之后的前一帧没有“上一帧”可比，硬算会把换手当成崩坏。
+        非有限值（3D 崩掉时的 inf/nan）直接跳过，且不更新基准。
+        """
+        for side, value in palms_by_side:
+            palm = float(value)
+            if not math.isfinite(palm) or palm <= 0.0:
+                continue
+            key = str(side)
+            previous = self._last_palm.get(key)
+            self._last_palm[key] = (float(ts), palm)
+            if previous is None:
+                continue
+            previous_ts, previous_palm = previous
+            if previous_palm <= 0.0 or float(ts) - previous_ts > self.jump_gap_s:
+                continue
+            self.palm_jumps.append(abs(palm - previous_palm) / previous_palm)
 
     def observe(
         self,
@@ -133,6 +167,8 @@ class LiveStats:
         with_world: int,
         with_depth: int,
         palms_mm=(),
+        palms_by_side=(),
+        ts: float | None = None,
         ms_detect: float = 0.0,
         ms_smooth: float = 0.0,
         ms_depth: float | None = None,
@@ -148,6 +184,8 @@ class LiveStats:
             value = float(value)
             if math.isfinite(value):  # 3D 估计崩掉时会出现 inf/nan，不能污染分位数
                 self.palms_mm.append(value)
+        if palms_by_side and ts is not None:
+            self.note_palms(palms_by_side, float(ts))
         self.ms_detect.append(float(ms_detect))
         self.ms_smooth.append(float(ms_smooth))
         if ms_depth is not None:
@@ -166,9 +204,13 @@ class LiveStats:
 
     def summary(self, info: dict, *, elapsed: float, frame_size,
                 open_ms: float, requested: float) -> dict:
-        """拼成 `_output/live_check.json` 的内容。不碰摄像头、不碰文件，可单测。"""
+        """拼成 `_output/live_check.json` 的内容。不碰摄像头、不碰文件，可单测。
+
+        `palm_jump` 的四个分位数单位是百分比（p99=34.8 即 34.8%），`n` 是计入的相邻帧对数。
+        """
         elapsed = float(max(elapsed, 0.0))
         palms = self.palms_mm
+        jumps = self.palm_jumps
         return {
             "source": str(info.get("source", "camera")),
             "camera_index": info.get("camera_index"),
@@ -192,6 +234,15 @@ class LiveStats:
                 "p95": _round(percentile(palms, 95), 1),
                 "n": len(palms),
             },
+            "palm_jump": {
+                "p50": _pct(jumps, 50),
+                "p90": _pct(jumps, 90),
+                "p95": _pct(jumps, 95),
+                "p99": _pct(jumps, 99),
+                "max": _round(max(jumps) * 100.0, 1) if jumps else None,
+                "n": len(jumps),
+            },
+            "max_palm_jump": _round(info.get("max_palm_jump"), 3),
             "ms_detect": self._mean(self.ms_detect),
             "ms_smooth": self._mean(self.ms_smooth),
             "ms_depth": self._mean(self.ms_depth),
@@ -210,6 +261,12 @@ class LiveStats:
 
 def _round(value, digits: int = 1):
     return None if value is None else round(float(value), digits)
+
+
+def _pct(values, q: float):
+    """分位数从分数换成百分比；没有数据时保持 None（不能变成 0%）。"""
+    value = percentile(values, q)
+    return None if value is None else round(float(value) * 100.0, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -258,6 +315,14 @@ def render_table(report: dict, json_path: Path | None = None) -> str:
     palms = report.get("palm_mm") or {}
     palm_text = (f"{_num(palms.get('p5'))} / {_num(palms.get('p50'))} / "
                  f"{_num(palms.get('p95'))} mm（n={int(palms.get('n') or 0)}）")
+    jumps = report.get("palm_jump") or {}
+    jump_n = int(jumps.get("n") or 0)
+    if jump_n:
+        jump_text = (f"{_num(jumps.get('p95'))} / {_num(jumps.get('p99'))} %"
+                     f"（门 {_num((report.get('max_palm_jump') or 0.0) * 100.0)}%"
+                     f" · max {_num(jumps.get('max'))}% · n={jump_n}）")
+    else:
+        jump_text = "—（没有可配对的相邻帧）"
     fps_text = (f"{_num(report.get('seconds'), 2)} s · {int(report.get('frames') or 0)} 帧 · "
                 f"处理帧率 {_num(report.get('fps'), 2)} fps")
     detect_text = (f"检测 {_num(report.get('ms_detect'), 2)} ms · "
@@ -282,6 +347,7 @@ def render_table(report: dict, json_path: Path | None = None) -> str:
                             counts.get("hands"), "只")
                        + f"（掌长 {MIN_PALM_MM:.0f}~{MAX_PALM_MM:.0f}mm 内才算）"),
         ("掌长 p5/p50/p95", palm_text),
+        ("掌长跳变 p95/p99", jump_text),
         ("单帧耗时均值", detect_text),
     ]
 
@@ -293,6 +359,9 @@ def render_table(report: dict, json_path: Path | None = None) -> str:
     lines.append("  · fps 明显低于 camera.target_fps ⇒ 瓶颈在「检测 → 平滑」这一段，不是相机；")
     lines.append("  · hand_rate 低大多是光线暗 / 距离远 / 手没进画面，先调站位与补光；")
     lines.append("  · 掌长合理区间成人约 60~110mm，明显越界说明该帧 3D 估计不可信。")
+    lines.append("  · 掌长跳变的门要开在 p99 之上（当前 45%）：门低于 p99 ⇒ 在误杀正常手势，"
+                 "depth_rate 会白白掉下来；")
+    lines.append("    门远高于 max ⇒ 形同虚设，3D 崩坏的帧会被当成真实下压放进来。")
     lines.append(f"本次未落盘任何帧，只写了这一份 JSON"
                  + (f"：{json_path}" if json_path is not None else ""))
     return "\n".join(lines)
@@ -377,6 +446,7 @@ def _observe_frame(stats: LiveStats, tracker: HandTracker, smoother: VisionSmoot
 
     with_world = with_depth = 0
     palms: list[float] = []
+    palms_by_side: list[tuple[str, float]] = []
     ms_depth = None
     if hands:
         started = time.perf_counter()
@@ -386,14 +456,16 @@ def _observe_frame(stats: LiveStats, tracker: HandTracker, smoother: VisionSmoot
                 continue
             with_world += 1
             # MediaPipe 世界坐标单位是米，`palm_size_mm` 要毫米。
-            palms.append(palm_size_mm(world * 1000.0))
+            palm = palm_size_mm(world * 1000.0)
+            palms.append(palm)
+            palms_by_side.append((hand.handedness, palm))
             if estimator.depths(world, hand.handedness, ts):
                 with_depth += 1
         ms_depth = (time.perf_counter() - started) * 1000.0
 
     stats.observe(hands=len(hands), with_world=with_world, with_depth=with_depth,
-                  palms_mm=palms, ms_detect=ms_detect, ms_smooth=ms_smooth,
-                  ms_depth=ms_depth)
+                  palms_mm=palms, palms_by_side=palms_by_side, ts=ts,
+                  ms_detect=ms_detect, ms_smooth=ms_smooth, ms_depth=ms_depth)
 
 
 def measure(source, tracker: HandTracker, smoother: VisionSmoother,
@@ -518,7 +590,11 @@ def main(argv=None) -> int:
         print(f"打不开数据源：{exc}", flush=True)
         return 2
 
-    stats = LiveStats()
+    # 跳变的配对窗口与门限都跟估计器走同一套配置，报告里的分位数才能直接对着门读。
+    jump_gap_s = float(vision_cfg.get("world_depth_gap_s", DEFAULT_JUMP_GAP_S))
+    max_palm_jump = float(vision_cfg.get("world_depth_max_jump", MAX_PALM_JUMP))
+    info["max_palm_jump"] = max_palm_jump
+    stats = LiveStats(jump_gap_s=jump_gap_s)
     frame_size = None   # measure() 会用摄像头已知尺寸、或第一帧的实际尺寸填上
     try:
         with HandTracker(
@@ -536,9 +612,9 @@ def main(argv=None) -> int:
             smoother = _smoother_from_config(vision_cfg)
             estimator = PalmDepthEstimator(
                 smoothing=float(vision_cfg.get("world_depth_smoothing", 0.55)),
-                gap_reset_s=float(vision_cfg.get("world_depth_gap_s", 0.35)),
+                gap_reset_s=jump_gap_s,
                 stats_window=int(vision_cfg.get("world_depth_stats_window", 240)),
-                max_palm_jump=float(vision_cfg.get("world_depth_max_jump", MAX_PALM_JUMP)),
+                max_palm_jump=max_palm_jump,
                 stale_after_s=float(vision_cfg.get("world_depth_stale_s", STALE_AFTER_S)),
             )
             print(f"开始测量 {seconds:g} 秒（不开窗口、不存帧，手请留在画面内）…", flush=True)

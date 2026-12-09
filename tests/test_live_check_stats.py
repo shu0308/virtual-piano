@@ -127,6 +127,58 @@ class LiveStatsTest(unittest.TestCase):
         self.assertAlmostEqual(report["palm_mm"]["p50"], 75.0)
 
 
+class PalmJumpTest(unittest.TestCase):
+    """`palm_jump` 的口径：同一只手 + 相邻两帧 + 间隔 ≤ gap，才配成一对。"""
+
+    def test_pairs_same_side_within_gap_only(self) -> None:
+        stats = LiveStats(jump_gap_s=0.35)
+        # (side, 掌长mm, ts)
+        frames = [
+            ("Right", 90.0, 0.0),    # 第一帧没有“上一帧”可比
+            ("Right", 99.0, 0.033),  # 90 → 99：10%
+            ("Left", 200.0, 0.05),   # 另一只手，单独从零开始
+            ("Right", 118.8, 0.066),  # 99 → 118.8：20%
+            ("Left", 250.0, 0.10),   # 200 → 250：25%
+            ("Right", 999.0, 0.50),  # 距上一帧 0.434s > gap，不配对
+        ]
+        for side, palm, ts in frames:
+            stats.observe(hands=1, with_world=1, with_depth=1, palms_by_side=[(side, palm)], ts=ts)
+        self.assertEqual(len(stats.palm_jumps), 3, msg=f"配对口径不对：{stats.palm_jumps}")
+        self.assertAlmostEqual(stats.palm_jumps[0], 0.10)
+        self.assertAlmostEqual(stats.palm_jumps[1], 0.20)
+        self.assertAlmostEqual(stats.palm_jumps[2], 0.25)
+
+    def test_non_finite_palm_never_becomes_a_jump(self) -> None:
+        # 3D 崩掉时掌长会是 nan/inf：既不能记成跳变，也不能把坏尺度留成下一帧的基准
+        stats = LiveStats()
+        stats.observe(hands=1, with_world=1, with_depth=1, palms_by_side=[("Right", 90.0)], ts=0.0)
+        stats.observe(hands=1, with_world=1, with_depth=1,
+                      palms_by_side=[("Right", float("nan"))], ts=0.033)
+        stats.observe(hands=1, with_world=1, with_depth=1, palms_by_side=[("Right", 95.0)], ts=0.066)
+        self.assertEqual(len(stats.palm_jumps), 1, msg=f"nan 帧被算成跳变了：{stats.palm_jumps}")
+        self.assertAlmostEqual(stats.palm_jumps[0], 5.0 / 90.0, places=6)
+
+    def test_summary_reports_percentages_and_survives_empty(self) -> None:
+        stats = LiveStats()
+        for index, palm in enumerate((90.0, 99.0, 79.2)):
+            stats.observe(hands=1, with_world=1, with_depth=1,
+                          palms_by_side=[("Right", palm)], ts=index * 0.033)
+        jump = stats.summary(INFO, elapsed=1.0, frame_size=None,
+                             open_ms=0.0, requested=12.0)["palm_jump"]
+        self.assertEqual(jump["n"], 2)
+        # 10% 与 20%（分数 0.10 / 0.20）的中位数 = 15%，单位必须是百分比而不是分数
+        self.assertAlmostEqual(jump["p50"], 15.0)
+        self.assertAlmostEqual(jump["max"], 20.0)
+        json.dumps(jump)
+
+        empty = LiveStats().summary(INFO, elapsed=1.0, frame_size=None,
+                                    open_ms=0.0, requested=12.0)["palm_jump"]
+        self.assertEqual(empty["n"], 0)
+        for key in ("p50", "p90", "p95", "p99", "max"):
+            self.assertIsNone(empty[key], msg=f"没有数据时 {key} 必须是 null，不能是 0")
+
+
+
 class RenderTableTest(unittest.TestCase):
     def test_table_keeps_the_agreed_rows(self) -> None:
         stats = LiveStats()
@@ -136,7 +188,8 @@ class RenderTableTest(unittest.TestCase):
                               open_ms=850.0, requested=12.0)
         table = render_table(report, Path("_output/live_check.json"))
         for label in ("数据来源", "后端 / 画面", "打开耗时", "运行时长", "手部检出率",
-                      "世界坐标可用率", "深度可用率", "掌长 p5/p50/p95", "单帧耗时均值"):
+                      "世界坐标可用率", "深度可用率", "掌长 p5/p50/p95", "掌长跳变 p95/p99",
+                      "单帧耗时均值"):
             self.assertIn(label, table, msg=f"摘要表缺 {label} 这一行")
         self.assertIn("960×540", table)
         self.assertIn("1280×720", table, msg="降级时要说清请求的分辨率")
