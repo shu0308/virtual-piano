@@ -177,11 +177,16 @@ def _summary(test_total: int, video: Path | None) -> None:
         frame = timing.get("frame") or {}
         over = timing.get("over_budget") or {}
         geo = (run.get("session") or {}).get("geometry") or {}
+        # 事件数依赖平滑器的中值窗口（第 16 轮把它从 3 改成 1，事件数 17 → 19），
+        # 所以这一行必须带上"当时用的是哪个窗口"，否则下一个人拿这个数字比不了。
+        window = json.loads((ROOT / "config" / "dev.json").read_text(
+            encoding="utf-8"))["vision"]["median_window"]
         print(f"录屏端到端评测（{run['video']['name']}）：{run['decode']['frames']} 帧；"
               f"槽位抖动 {slots.get('churn')} 次（{slots.get('churn_per_s')}/s）、"
               f"手别翻转 {slots.get('handedness_flips')} 次"
               f"（{slots.get('handedness_flips_per_s')}/s）；"
-              f"事件 {events.get('total')} 个（间隔中位数 {gaps.get('p50')}ms）")
+              f"事件 {events.get('total')} 个（间隔中位数 {gaps.get('p50')}ms；"
+              f"当前默认 median_window={window}）")
         print(f"   帧耗时 p50 {frame.get('p50')}ms / p99 {frame.get('p99')}ms，"
               f"超 {(timing.get('budget_ms') or 0):.1f}ms 的帧占 "
               f"{(over.get('ratio') or 0) * 100:.1f}%（{over.get('frames')} 帧）；"

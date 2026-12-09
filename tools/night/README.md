@@ -131,6 +131,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `offline_eval.py` | 录屏端到端评测：跑完整 `PianoSession`，出规模与解码 / 帧层 / 槽位稳定性 / 事件 / 帧预算五组数字，写 `_output/offline_eval.json` | python -m tools.night.offline_eval |
 | `frame_profile.py` | 每帧开销剖析：按 App 的帧循环拆 9 个阶段分别计时（`read`/`pre`/`infer`/`post`/`smooth`/`depth`/`other`/`overlay`/`preview`），背靠背多次取中位数，出 p50/p95/p99 与占比、前 3 热点，写 `_output/frame_profile.json`；`--fingerprint A B` 对账两份 `offline_eval.json` 的行为指纹；`--tradeoff`（默认不开）另跑「缩小推理 / 隔帧推理 vs 现状」的时延–质量实验，写 `_output/frame_tradeoff.json` | python -m tools.night.frame_profile |
 | `smooth_check.py` | 平滑器两个最小实验：**静态手 30 帧后 x 是否收敛到输入**、**单点突变是否只影响自己**。输入是 `fixtures/real_hand_frame.json`（录屏第 695 帧的真实 21 点），偏差同时换算成 px / mm / 白键，写 `_output/smooth_check.json`。判据只看因果明确的真值，不看抖动统计 | python -m tools.night.smooth_check |
+| `median_study.py` | x 方向中值窗口取多少：`median_window ∈ {1,2,3,5}` 四档各跑一遍，量 **A 录屏事件/键位吻合率（含成对"救回/弄坏"）、B 单点尖峰衰减与恢复帧数 + 真实数据尖峰普查、C 7 机位悬停误触、D 移动手稳态滞后**，按预置规则给出决策，写 `_output/median_study.json` | python -m tools.night.median_study |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
 | `run_all.py` | 一键复跑：27 个测试文件 + 7 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析，最后打印可对账的摘要 | python -m tools.night.run_all |
@@ -138,8 +139,22 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
 `session_compare.json`、`partial_calib.json`、`keymap_audit.json`、`real_hand_check.json`、
 `live_check.json`、`offline_eval.json`、`frame_profile.json`、`latency_study.json`、
-`smooth_check.json`、`pages/*.png`、`taps_*.json`、
+`smooth_check.json`、`median_study.json`、`pages/*.png`、`taps_*.json`、
 `release/VirtualPiano-<版本>-win64/`（发布目录）。
+
+## `median_study.py` 的口径（数字进报告前先看这段）
+
+| 项目 | 定义 |
+| --- | --- |
+| 自变量 | `median_window ∈ {1, 2, 3, 5}`；`thumb_median_window` 固定 1 不动，`tap_detector` / `depth` 一行不改 |
+| 键位真值 | 按压窗口 `[t_down, t_down+0.25s]` 内、**平滑前**指尖经同一份标定/布局（`key_at_stable`，无滞回、无记忆）映射出的键的多数票（与第 15 轮 `smooth_event_diff` 同一套）。窗口锚在**这条管线自己报的** `t_down` 上，所以滞后不会被算成"错键"，但真值仍然结构上偏向无滞后的窗口——只能用来证明"中值没把键读错" |
+| 成对比较（决策依据） | 各档事件按 (手指, 时间差 ≤0.3s) 对齐到 1 档：`only_other_right` = 基线错、这一档对（**中值救回的键**），`only_base_right` = 基线对、这一档错 |
+| 尖峰衰减 | 1 − 探针点输出峰值偏差 / 输入突跳 0.1。注意 One-Euro 自己也会吃掉一部分（窗口 1 时就有 41.8%），所以看的是**增量** |
+| 恢复帧数 | 突跳后输出回到 0.1px 以内且之后不再超出的帧数 |
+| 尖峰普查 | 平滑前 x、非拇指点、连续三帧「跳出去又跳回来」。**关键点·帧** 与**发生实例**（一帧一只手）分开记；并按同帧几个点一起跳分类（1 点 = 中值能治，一片点 = 关联/重捕获，中值治不了）；只有指尖 4/8/12/16/20 的 x 进键位判定 |
+| 悬停误触 | 复用 `measure_session` 的合成场景，7 个机位 × 悬停 60 帧（2 s），另外附带"敲一下是否命中 12 号键"当阳性对照 |
+| 滞后 | 已知匀速横向轨迹（1 / 3 键每秒），输出与"输入延迟 k 帧"误差最小的 k，抛物线插值到小数帧；毫米与白键按这段录屏自己的标定换算 |
+| 确定性 | 无随机数（合成噪声固定种子 20261209）；标定只算一次、四档共用同一份深拷贝；计数与几何字段逐位可复现 |
 
 ## `smooth_check.py` 的口径（数字进报告前先看这段）
 

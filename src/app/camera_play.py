@@ -371,7 +371,7 @@ class CameraPlay:
             d_cutoff=float(vision_cfg.get("d_cutoff", 1.0)),
             y_min_cutoff=float(vision_cfg.get("y_min_cutoff", 10.0)),
             y_beta=float(vision_cfg.get("y_beta", 20.0)),
-            median_window=int(vision_cfg.get("median_window", 3)),
+            median_window=int(vision_cfg.get("median_window", 1)),
             max_step=float(vision_cfg.get("max_step", 0.18)),
             reset_after_s=float(vision_cfg.get("reset_after_s", 0.5)),
             hold_s=float(vision_cfg.get("hold_s", 0.5)),

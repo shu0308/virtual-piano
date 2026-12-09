@@ -127,10 +127,15 @@ class LandmarkSmoother:
        指尖在两个键之间来回跳），y 必须弱平滑（过度平滑会把下压速度削掉，
        敲击检测器就看不到"快速下压"）。旧版 x/y 共用一组很小的参数，
        结果 x 没压住、y 又被拖慢。
-    2. **x 方向 3 帧中值**：MediaPipe 偶尔会单帧跳 10~20px，OneEuro 对这种
-       孤立尖峰不敏感。先用中值把尖峰剔掉，再做 OneEuro。
-       中值的历史必须是**同一个关键点跨帧**的序列——这一点见 `_history` 的注释，
-       写成「逐关键点循环里往同一个 deque 里 append」就变成了空间中值，是错的。
+    2. **x 方向可选中值（默认关，`median_window=1`）**：MediaPipe 偶尔会单帧跳
+       10~20px，OneEuro 对这种孤立尖峰不敏感。窗口 ≥3 时先用中值把尖峰剔掉，再做
+       OneEuro。中值的历史必须是**同一个关键点跨帧**的序列——这一点见 `_history`
+       的注释，写成「逐关键点循环里往同一个 deque 里 append」就变成了空间中值，是错的。
+       第 16 轮用四档实测（`tools.night.median_study` → `_output/median_study.json`）
+       把它关掉了，理由与复核条件见 `docs/NIGHT_SHIFT_20261208.md` §13：窗口 ≥3
+       确实能把单帧尖峰吃到 0（41.8% → 100%），但在这段真实录屏上它**一个键都没救回**，
+       代价是 +1 帧滞后、少 2 个事件、多 1 个错键。留着这个参数是为了以后换机位/换
+       摄像头能一键打开，不是为了现在的默认值好看。
     3. **单帧最大位移钳制**：物理上 30~60fps 内指尖不可能瞬移超过画面 18%，
        超过就按最大步长截断，防止一次误检把滤波状态带跑偏。
     4. **断流重置**：手离开画面超过 reset_after_s，旧的滤波状态已经没有意义；
@@ -145,7 +150,7 @@ class LandmarkSmoother:
         *,
         y_min_cutoff: float = 10.0,
         y_beta: float = 20.0,
-        median_window: int = 3,
+        median_window: int = 1,
         max_step: float = 0.18,
         reset_after_s: float = 0.5,
         thumb_min_cutoff: float | None = None,
@@ -241,8 +246,9 @@ class LandmarkSmoother:
             # 每帧每个点只 append 一次，窗口里装的才是这个点最近 N 帧的 x。
             histories[i].append(float(lm[i, 0]))
             # x：先中值去尖峰，再 OneEuro；y：直接 OneEuro，保留敲击速度。
-            # 拇指默认不做 3 帧中值（thumb_median_window=1）：中值会额外滞后一帧，
-            # 而拇指本来就因为摆动大而更容易“拖尾”。
+            # 中值默认关（median_window=1）——为什么关、什么条件下该打开，见 §13。
+            # 拇指一直是 1（thumb_median_window）：中值会额外滞后一帧，而拇指本来就
+            # 因为摆动大而更容易“拖尾”。
             mx = float(np.median(list(histories[i])))
             filtered[i, 0] = fx[i].call_scalar(mx, ts)
             filtered[i, 1] = fy[i].call_scalar(float(lm[i, 1]), ts)
@@ -320,7 +326,7 @@ class VisionSmoother:
         *,
         y_min_cutoff: float = 10.0,
         y_beta: float = 20.0,
-        median_window: int = 3,
+        median_window: int = 1,
         max_step: float = 0.18,
         reset_after_s: float = 0.5,
         thumb_min_cutoff: float | None = None,

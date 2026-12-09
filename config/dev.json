@@ -50,7 +50,7 @@
     "y_min_cutoff": 10.0,
     "y_beta": 20.0,
     "d_cutoff": 1.0,
-    "median_window": 3,
+    "median_window": 1,
     "max_step": 0.18,
     "reset_after_s": 0.5,
     "hold_s": 0.5,

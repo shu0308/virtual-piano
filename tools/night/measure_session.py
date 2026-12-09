@@ -153,7 +153,7 @@ def _run(paper, config, camera, *, hover, tap, with_world, seed=SEED, depth_sour
         min_cutoff=float(vcfg.get("x_min_cutoff", 2.5)), beta=float(vcfg.get("x_beta", 8.0)),
         d_cutoff=float(vcfg.get("d_cutoff", 1.0)),
         y_min_cutoff=float(vcfg.get("y_min_cutoff", 10.0)), y_beta=float(vcfg.get("y_beta", 20.0)),
-        median_window=int(vcfg.get("median_window", 3)),
+        median_window=int(vcfg.get("median_window", 1)),
         max_step=float(vcfg.get("max_step", 0.18)),
         reset_after_s=float(vcfg.get("reset_after_s", 0.5)),
         hold_s=float(vcfg.get("hold_s", 0.5)))
