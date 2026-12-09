@@ -1,4 +1,4 @@
-﻿# 夜间迭代计划（2026-12-08 22:30 → 12-09 07:00）
+# 夜间迭代计划（2026-12-08 22:30 → 12-09 07:00）
 
 > 依据：小组群里 12-08 的反馈（截图 7 张 + 3 段录屏）与 `V7_261202VirtualPiano-Windows-x64-TapFix` 源码。
 > 本文既是计划，也是过程日志；明早的《晨报》见 `docs/晨报-20261209.md`。
@@ -3269,4 +3269,157 @@ python -m tools.night.tap_metrics _output/ab_enter9/taps_*.json
 - **"实按"的定义借用 §20.1 的 12mm**：那是"一次快速敲击至少需要多少行程"的推算，不是实测的
   接触判据。把 >12mm 记成"实按"是本节的**口径选择**，全文都标着；
 - **没有在真机上验证**：本轮不碰摄像头、不出声；§21.8 的两组对比是**建议**，尚未执行；
+- 没有 `git commit`（按要求）。
+
+
+## 22. 第 25 轮（P3）：接触 CNN 的接口层
+
+**一句话结论**：队友 B 的 40×40 指尖 CNN 这轮**只接接口、不启用**——本机既没有
+TensorFlow、也没有权重 `models/touch_detection_model.h5`，一条从没在本机跑通的推理
+链路不该当默认路径。这轮做的是：缺什么就安静降级成「规则」、诊断页能看见当前是哪一种
+触键策略、队友把 `.h5` 发来时只要放文件 + 改一个开关。
+
+### 22.1 这一轮做什么、不做什么
+
+| 做 | 不做 |
+| --- | --- |
+| 新增适配层 `src/core/vision/contact_model.py`（加载/推理/否决门，全部可降级） | 不改 `session.py` / `tap_detector.py` / `depth.py` 的任何阈值 |
+| 接线到 `camera_play`（与 `shadow_veto` 同一层，默认关） | 不改 `shadow_veto.py` 的逻辑（一行不动） |
+| `CameraSnapshot` 多出 `contact_source` / `contact_note`，诊断页多一行「触键策略」 | 不训练、不下载、不猜概率阈值 |
+| 新增 `tests/test_contact_model.py`（33 项） | 不点摄像头、不出声、不 `git commit` |
+
+### 22.2 为什么不启用（三条，按"能不能验证"排）
+
+1. **跑不起来**：本机没有 TensorFlow/Keras（离线，不许 `pip install`），也没有权重。
+   权重按约定不入库（仓库里只有代码与队友的训练脚本
+   `contrib/teammate/train_paper_contact.py`），缺文件是**正常状态**。
+2. **尺度对不上**：本机唯一的真人素材是 460×252 的录屏。`_output/shadow_probe.json`
+   的几何段写着 `mm_per_px = 2.056`、`px_per_mm = 0.486`、一把白键只有 **11.4px**。
+   在这个分辨率下裁一个 40×40 窗口，覆盖 **82.24mm** 纸面（3.5 把白键），而模型训练时那
+   40px ≈ 一个指尖加一圈纸面。**同一个网络在错误尺度上吐出来的概率没有意义**，所以
+   帧宽 < `MIN_FRAME_WIDTH`（=460，就是这段素材的宽度）时一律不推理、直接放行。
+3. **验不了就不能默认开**：上面两条合起来意味着这一层在本机无法被验证（连"能不能
+   跑通"都做不到）。本仓库的口径红线是"验证到哪一层就说到哪一层"，所以默认值只能是
+   `false`，而它到底是好是坏，要等权重到手、在真机上单独量一轮（见 §22.7）。
+
+### 22.3 适配层做了什么（`src/core/vision/contact_model.py`，新文件）
+
+| 接口 | 契约 |
+| --- | --- |
+| `load_contact_model(path)` | 返回 `(模型 \| None, 中文说明)`，**永不抛异常**。顺序是"先看文件、再碰 TensorFlow"：缺权重时连 `import tensorflow` 都不会发生 |
+| `contact_probs(model, image, points)` | 一批归一化指尖坐标 → 一批接触概率。长度恒等于点数；算不出来的点是 `nan`（不是 0——0 会被阈值当成"没接触"）；模型/图像不可用或推理抛异常 → **空列表** |
+| `PaperContactGate` | 开关 + 只加载一次 + 分辨率闸 + 认手 + 计数，`should_veto()` 只回答"要不要丢掉这一次敲击" |
+| 常量 | `CROP_SIZE=40`、`DEFAULT_MODEL_PATH`、`MIN_FRAME_WIDTH=460`、`DEFAULT_ENABLED=False`、`DEFAULT_THRESHOLD=0.35`、`SOURCE_RULE/AI/AI_UNAVAILABLE` |
+
+`import tensorflow` **只出现在 `load_contact_model()` 的函数体里**，而且排在"文件存在"
+之后。`tests/test_contact_model.py` 用 `ast` 把这条钉成结构断言（顶层任何一个嵌套层级
+出现 TF 导入就红），并顺带断言 `import` 本模块不会把 `tensorflow` 带进 `sys.modules`。
+
+`contact_probs` 的模型接口直接复用队友的 `PaperContactClassifier.touch_probabilities`
+（它内部完成 `/255` 与"上游预测的是 untouched 类、要取 1−p"的换算）。这一层只做
+"坐标 → 裁切 → 批量调用 → 摊回原下标"，不重复那套约定。
+
+### 22.4 接线（`src/app/camera_play.py`，与 `shadow_veto` 同一层）
+
+- `CameraPlay.__init__` 里 `PaperContactGate.from_config(config, layout=...)`，与阴影层
+  **共用同一份 `KeyboardLayout`**（白键/黑键的说法只能有一个来源）；
+- 开关在 `config/dev.json` 的 `detector.paper_contact_ai`（默认 `false`），阈值在同处
+  `detector.paper_contact_threshold`（默认 `0.35`）；
+- **启动时只尝试一次**：`from_config` 里调 `ensure_loaded()`，失败就只把状态记下来
+  （`attempts` 只可能是 0 或 1），不重试、不打 traceback；
+- 状态进 `CameraSnapshot.contact_source`（`规则` / `AI` / `AI 不可用`）与
+  `contact_note`（中文原因），诊断页在「摄像头（实时）」下面多一行「触键策略
+  detector.paper_contact_ai」；
+- 判定顺序：`_run_events` 里 **阴影层先判、AI 层后判**（见 §22.6）。
+
+### 22.5 降级行为（三条路径，都不崩、都不拖慢默认启动）
+
+| 缺什么 | `contact_source` | `contact_note` 长什么样 | 推理 |
+| --- | --- | --- | --- |
+| 权重文件（本机常态） | `AI 不可用` | `缺权重 models/touch_detection_model.h5（不入库，需队友单独提供 .h5）` | 一次都不跑 |
+| TensorFlow | `AI 不可用` | `缺 TensorFlow（可选依赖，pip install tensorflow 后重启）` | 一次都不跑 |
+| 权重格式不对 | `AI 不可用` | `权重格式不符（ValueError: …）` | 一次都不跑 |
+
+开关**关**时（默认）：不读盘、不 import TF、连"尝试过"都不记（`attempts` 仍是 0），
+所以"关掉以后再打开"不会被误判成"已经试过了"。
+
+### 22.6 与阴影否决层的关系（叠放规则）
+
+两者都是**否决层**：只有否决权、没有主动判定权，都不改 `session.py`。真实顺序：
+
+1. **阴影层先算**。它是毫米/像素口径、默认开、而且比一次 CNN 推理便宜得多；它否决了
+   就不再花推理的 CPU（测试用 spy 钉住：此时 `contact.checked` 连 1 都不加）。
+2. **CNN 只在"3D 深度已经判到一次敲击、阴影层没否决"之后作为第二票**：接触概率
+   < 阈值 → 否决。
+3. 任一票否决即丢掉这次敲击；两票都**不能**把"没判到敲击"变成"判到敲击"。
+4. 两层的"看不清"口径一致：标定/坐标不可用、找不到那根手指、分辨率不足、算不出概率
+   → 一律**放行**（宁放过不错杀）。
+5. **计数分开记**：`CameraSnapshot.vetoed` 仍然只算阴影层那笔账；CNN 丢掉的条数只进
+   `PaperContactGate.vetoed` 与 `--debug` 的 `[contact]` 日志。两个数字混在一起会让
+   "否决 n"这句话失去唯一含义（见 `shadow_veto.py` 模块头）。
+
+### 22.7 怎么启用（队友把 .h5 发来之后，三步）
+
+1. 把权重放成 `models/touch_detection_model.h5`（相对工作目录：仓库根 / 发布目录）；
+2. `pip install tensorflow`（要能 `from tensorflow.keras.models import load_model`）；
+3. `config/dev.json` 里把 `detector.paper_contact_ai` 改成 `true`，重启。
+
+重启后先看诊断页那一行：写「AI」才算真的加载上了（写「AI 不可用（缺权重…）」就还是
+第 1 步没到位）。**然后必须先量一轮**再谈默认值：同一段录屏 / 同一手型，
+`paper_contact_ai` 开与关各跑一次 `tools/night/offline_eval.py`，比事件数和误触率——
+本轮没有任何数字能替这个对比作证。
+
+### 22.8 启动耗时实测（导入层 A/B）
+
+现在启动脚本是 `runtime\python.exe -E -s -B -m src.app.main`（`-B` = 不读写 `.pyc`），
+所以"多一个模块"= 每次启动多编译一个模块。A/B 用交替跑的 15 对子进程量（同一台机器、
+同一会话、冷进程）：
+
+| 分支 | 做法 | 最小 | 中位 |
+| --- | --- | --- | --- |
+| A（等价于接线前） | 把 `src.core.vision.contact_model` 预先塞成空壳再 `import src.app.game_window` | 1513.2ms | 1535.5ms |
+| B（现状） | 原样 `import src.app.game_window` | 1518.6ms | 1549.0ms |
+
+**结论要按字面读**：导入层多花 **+5.4ms（最小）/ +13.5ms（中位）**，≈0.4%~0.9%，
+就是多编译一个模块的钱；**开关关掉时没有任何 I/O、没有 TF 尝试、没有推理**——这部分
+是零，可以核对的证据是 `CameraPlay(config)` 构造耗时（下面那张表）。`--selfcheck` 的
+2.57~2.82s（3 次）**不受影响**：那条路径根本不 import 改动过的模块（`main.py` 里只有
+`run_game()` 才 import `game_window` → `camera_play`）。
+
+### 22.9 改动清单与验证
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/core/vision/contact_model.py` | **新增**：`load_contact_model` / `contact_probs` / `PaperContactGate` / 常量，全部可降级 |
+| `src/app/camera_play.py` | 接线：`from_config` 加载一次、`_run_events` 加第二票、快照多两个字段、标定/换曲时一起 `reset()` |
+| `src/app/diagnostics_page.py` | `build_layout` / `DiagnosticsPage.layout` 多一个 `contact_text`（默认空 = 整行不画，老调用点版面逐字不变） |
+| `src/app/game_window.py` | 新增 `contact_text()`（优先读相机快照，没开相机才读配置），`diagnostics_frame()` 把它传给排版 |
+| `config/dev.json` | 新增 `detector.paper_contact_ai=false`、`detector.paper_contact_threshold=0.35` |
+| `tests/test_contact_model.py` | **新增 33 项**：三条降级路径 / TF 不许出现在模块顶层 / 概率映射与 nan 语义 / 开关关掉时不加载不推理 / 启用后能否决且不污染阴影层的账 / 阴影层先投票 / 诊断页那一行不进不出界 / 默认值只认 `config/dev.json` |
+| `docs/配置说明.md` | 补 `paper_contact_ai` / `paper_contact_threshold` 两项 |
+| `src/core/session.py`、`tap_detector.py`、`depth.py`、`shadow_veto.py` | **未改动**（本轮红线） |
+
+| 验证项 | 结果 |
+| --- | --- |
+| 逐文件全量测试 | **35 文件 / 644 项全绿**（基线 34 文件 / 611 项，本轮 +1 文件 / +33 项，**现有 611 项一条没改**） |
+| `python -m tools.night.run_all` | **步骤 11/11 通过**、35 文件 / 644 项、总耗时 **197.1s**（改动全部落地后的最后一次完整复跑） |
+| 默认路径没变（端到端） | 同一段录屏 `offline_eval`：事件 **19 个**、间隔中位数 **473.6ms**、阴影否决开另丢 **0** 个、指尖在键床上 55.4%、帧耗时 p50 16.92ms——与 §21 逐位一致 |
+| 开关关掉时代价 | `CameraPlay(config)` 构造无 I/O；`tensorflow` 不在 `sys.modules`；测试用 spy 断言 `load_contact_model` / `contact_probs` **一次都没被调用** |
+| 开关打开 + 缺权重 | 构造耗时 **0.1ms**、`contact_source = AI 不可用`、启动不失败（`snapshot.failed is False`） |
+| 诊断页那一行 | 无头渲染 15 张全部 984×900、最暗 std=21.69；两种文案（`规则（开关关闭）` / `AI 不可用 · 缺权重 …`）都实测渲染过，整行不越界 |
+| 发布物文件数 | §21 的 145 → **147**（新增 `src/core/vision/contact_model.py` 与 `tests/test_contact_model.py`），组装后 147 个文件 / 2,574,545 字节 |
+
+### 22.10 边界（引用本节数字前先看这里）
+
+- **这一层从没在本机执行过一次真实推理**：概率映射、阈值 0.35、"AI 否决会不会误杀"
+  全部**未经实测**。本节的 33 项测试钉的是"接线不出事"，不是"AI 判得准"；
+- **0.35 不是标定出来的**：它只是"偏向保守"的一个选择（低于 0.5 才不会把"说不清"当成
+  没接触）。启用前必须自己量，量完再改；
+- **尺度闸是硬的**：帧宽 < 460px 一律不推理。这个数来自本机唯一素材的宽度
+  （`_output/shadow_probe.json`），换相机后这个闸门可能过松或过紧，别当物理常数用；
+- **`contact_probs` 的 nan 是"算不出来"**，不是"没接触"：任何拿它求平均/求最小值的
+  下游代码都必须先过滤非有限值；
+- **阴影层仍然只管白键**：CNN 层没有白键限制（它看的是像素块），但两层共用"认手"
+  那一步（指尖投影必须落在事件那个键上），所以认不出手指时两层一起沉默；
+- **没有在真机上验证**：本轮不碰摄像头、不出声；§22.7 的第 3 步是**建议**，尚未执行；
 - 没有 `git commit`（按要求）。

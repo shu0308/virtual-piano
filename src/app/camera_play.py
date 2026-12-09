@@ -24,6 +24,7 @@ from src.core.types import Note, TapEvent
 from src.core.vision import (
     CameraCapture, CameraOpenError, HandTracker, VisionSmoother, detect_markers,
 )
+from src.core.vision.contact_model import PaperContactGate
 from src.core.vision.shadow_veto import ShadowVetoGate
 
 BPM = 72
@@ -251,6 +252,12 @@ class CameraSnapshot:
     # 黑键、标定不可用、点越界一律不否决，也就不会进这个数。状态带据此显示“否决 n”，
     # 这是“判定器记过、但用户没听见”的唯一可见处（详见 shadow_veto 模块头）。
     vetoed: int = 0
+    # 当前触键策略（P3）：“规则” / “AI” / “AI 不可用”，`contact_note` 是它的中文原因
+    # （加载成功的“已加载 …”或失败的那一步缺什么）。诊断页“触键策略”那一行直接显示。
+    # 空字符串表示“这一份快照还带着默认值”（老调用点 / 摄像头线程还没跑到第一帧），
+    # 此时的显示口径由 `GameView.contact_text()` 按配置兜底。
+    contact_source: str = ""
+    contact_note: str = ""
 
 
 class CameraPlay:
@@ -270,8 +277,13 @@ class CameraPlay:
         # 开关在 config 的 detector.shadow_veto / shadow_veto_live_only（默认开 / 默认不限实时）。
         # 布局与判定链路同一份（KeyboardLayout），所以“白键/黑键”不会两边各算一套。
         paper = config.get("keyboard_paper")
-        self.veto = ShadowVetoGate.from_config(
-            config, layout=KeyboardLayout(paper) if paper else None)
+        # 两个否决层共用同一份布局：白键/黑键的说法只能有一个来源。
+        veto_layout = KeyboardLayout(paper) if paper else None
+        self.veto = ShadowVetoGate.from_config(config, layout=veto_layout)
+        # P3 接触 CNN 的接口层（默认关，见 contact_model 模块头）。`from_config` 在开关
+        # 为真时会**当场试一次**加载、失败也只记状态不重试；开关为假时一次 I/O 都不做，
+        # 所以默认路径的启动耗时与接线前一致。
+        self.contact = PaperContactGate.from_config(config, layout=veto_layout)
         # “对齐节拍”估出来的系统偏移。只活在内存里：它是这台机器这一次运行的观测值，
         # 想让它永久生效得由用户自己写进 config/dev.json（界面提示里写了路径）。
         self.offset_ms = float(config.get("offset_ms", 0) or 0.0)
@@ -400,21 +412,27 @@ class CameraPlay:
 
     def _run_events(self, session, sink, *, frame, hand_frame, calibration,
                     width: int, height: int):
-        """跑一次 `session.process`，再用阴影否决层过滤它产出的事件。
+        """跑一次 `session.process`，再用两道否决层过滤它产出的事件。
 
         为什么不把否决写进 `session.py`：判定链路（3D 深度门、键位滞回、按压状态机）
-        已经被 515 项测试钉住，否决层按设计是**外部过滤器**——它只决定“这次敲击要不要
+        已经被 611 项测试钉住，否决层按设计是**外部过滤器**——它只决定“这次敲击要不要
         发出去”，不参与“这一次算不算敲击”。因此这里只做三件事：暂存发声、逐条判决、
         放行未被否决的那几条。
 
+        两道否决层的先后（`contact_model` 模块头的叠放规则）：
+        ① `self.veto`（阴影，P2，默认开）先算——它是毫米/像素口径、代价低；
+        ② 它没否决时，才轮到 `self.contact`（接触 CNN，P3，默认关）作为第二票；
+           开关关掉或模型不可用时它一次都不跑（连计数都不动）。
+        任一票否决即丢弃，两票都不能把“没判到敲击”变成“判到敲击”。
+
         返回 `(kept, vetoed)`：`kept` 是继续交给界面的事件（`(event, judgement)` 原样），
-        `vetoed` 是本帧被丢掉的条数。被丢掉的那条**不发声**（sink 里对应的音符直接丢）、
-        **不亮键**（调用方拿不到它，就不会去设 `tap`/`triggered_finger`）、**不计入界面
-        判定**（不会进 `unmatched`，也不会变成“错键”提示）。
+        `vetoed` 是本帧被丢掉的条数（两道否决层**合计**，因为对界面来说都是“这次不算”；
+        分层明细见 `self.veto.vetoed` / `self.contact.vetoed`）。被丢掉的那条**不发声**、
+        **不亮键**、**不计入界面判定**。
 
         注意边界：`PianoSession.process()` 内部已经 `judge.submit()` 过这一笔，判定器
         自己的计数会把它算进去——不动 `session.py` 是红线，这笔账的可见处是
-        `snapshot.vetoed`（状态带上的“否决 n”）。
+        `snapshot.vetoed`（状态带上的“否决 n”，仍然只统计阴影层那笔，见模块头 ⑤）。
         """
         sink.hold()
         try:
@@ -432,6 +450,16 @@ class CameraPlay:
                     print(f"[veto] key={event.key_id} finger={FINGERS[event.finger]} "
                           f"阴影显示未接触，丢弃本次敲击（累计 {self.veto.vetoed}）",
                           flush=True)
+                continue
+            if self.contact.should_veto(event, image=frame, hand_frame=hand_frame,
+                                        calibration=calibration, width=width,
+                                        height=height):
+                vetoed += 1
+                if self.debug:
+                    probability = self.contact.last[1] if self.contact.last else float("nan")
+                    print(f"[contact] key={event.key_id} finger={FINGERS[event.finger]} "
+                          f"接触概率 {probability:.2f} < {self.contact.threshold:.2f}，"
+                          f"丢弃本次敲击（累计 {self.contact.vetoed}）", flush=True)
                 continue
             if index < len(pending):
                 sink.emit(*pending[index])
@@ -515,6 +543,7 @@ class CameraPlay:
                     sink.stop_all()
                     # 重新标定 = 换了一张纸/一个机位：否决层的计数与旧标定绑在一起，一起清零。
                     self.veto.reset()
+                    self.contact.reset()
                     calib_samples = []
                     partial_samples = []
                     marker_error = None
@@ -544,6 +573,7 @@ class CameraPlay:
                     tap = None
                     finished, feedback, unmatched = False, "", 0
                     self.veto.reset()  # 新一局从 0 开始：状态带上的“否决 n”只算这一局
+                    self.contact.reset()
 
             # 多帧标定采集：只在点过“标定琴键”后进入这个分支。
             if calib_samples is not None:
@@ -699,7 +729,11 @@ class CameraPlay:
                                if calibration else None),
                 world_use_rate=world_use_rate,
                 hand_age_s=hand_age_s, since_last_tap_s=since_last_tap_s,
-                vetoed=self.veto.vetoed)
+                vetoed=self.veto.vetoed,
+                # P3：现在到底是哪一种触键策略。`source` 会顺带把“还没试过加载”变成
+                # “试过一次并记住结果”，所以这一行在第一帧之后就不会再变。
+                contact_source=self.contact.source,
+                contact_note=self.contact.status)
             # 每秒一条链路健康日志：帧率、识别到的手/悬停键、时钟、已发声数。
             if self.debug and last_frame - last_log >= 1.0:
                 last_log = last_frame

@@ -108,7 +108,9 @@
     "depth_source": "auto",
     "image_depth_correction": false,
     "shadow_veto": true,
-    "shadow_veto_live_only": false
+    "shadow_veto_live_only": false,
+    "paper_contact_ai": false,
+    "paper_contact_threshold": 0.35
   },
   "keyboard_paper": {
     "page_mm": [

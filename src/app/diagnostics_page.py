@@ -341,10 +341,11 @@ class DiagnosticsPage:
         return self.runner.checks
 
     def layout(self, *, camera_text: str, width: int, height: int,
-               settings: tuple[str, str] = (), settings_note: str = "") -> tuple[Line, ...]:
+               settings: tuple[str, str] = (), settings_note: str = "",
+               contact_text: str = "") -> tuple[Line, ...]:
         key = (self.runner.checks, self.runner.environment, self.runner.running,
                self.runner.elapsed_s, self.runner.error, camera_text, width, height,
-               tuple(settings), settings_note)
+               tuple(settings), settings_note, contact_text)
         if key != self._layout_key:
             self._layout_key = key
             self._layout = build_layout(
@@ -352,7 +353,7 @@ class DiagnosticsPage:
                 running=self.runner.running, elapsed_s=self.runner.elapsed_s,
                 error=self.runner.error, camera_text=camera_text,
                 width=width, height=height, settings=settings,
-                settings_note=settings_note)
+                settings_note=settings_note, contact_text=contact_text)
         return self._layout
 
 
@@ -381,7 +382,8 @@ def summary_line(checks: tuple[Check, ...], *, running: bool,
 def build_layout(environment: Environment | None, checks: tuple[Check, ...], *,
                  running: bool, camera_text: str, width: int, height: int,
                  elapsed_s: float | None = None, error: str = "",
-                 settings: tuple[str, str] = (), settings_note: str = "") -> tuple[Line, ...]:
+                 settings: tuple[str, str] = (), settings_note: str = "",
+                 contact_text: str = "") -> tuple[Line, ...]:
     """整页的排版。纯函数：同输入同输出，测试不用起窗口也能断言每行的位置与颜色。
 
     纵向是从上往下累加的游标（`y`），因为自检项可能折成两行，总高度事先不可知；
@@ -389,6 +391,11 @@ def build_layout(environment: Environment | None, checks: tuple[Check, ...], *,
 
     `settings` / `settings_note` 是"user.json 现场读数"和"上一次点了什么"，
     不传就整段不画（老的调用点版面与之前逐字一致）。
+
+    `contact_text` 是 P3 的"现在用的是哪一种触键策略"（规则 / AI / AI 不可用）。
+    不传就整行不画——同样是为了让老的调用点版面逐字不变；传了就紧跟在
+    "摄像头（实时）"下面多一行，因为这两件事必须并排看：摄像头开着但 AI 没加载起来，
+    用户要能一眼看到。
     """
     right = width - MARGIN
     lines: list[Line] = []
@@ -431,7 +438,16 @@ def build_layout(environment: Environment | None, checks: tuple[Check, ...], *,
         y += ROW_STEP
     add("摄像头（实时）", MARGIN, y, .5, MUTED)
     add(camera_text, MARGIN + 320, y, .5, WHITE)
-    y += ROW_STEP + 14
+    y += ROW_STEP
+    if contact_text:
+        # P3：触键策略。灰标签 + 白值，与上面几行同一套读法；降级时值用 MUTED，
+        # 让"AI 不可用"看起来是"这台机器没开这条链路"而不是"出错了"。
+        add("触键策略 detector.paper_contact_ai", MARGIN, y, .5, MUTED)
+        column = right - MARGIN - 320
+        add(elide(contact_text, .5, column), MARGIN + 320, y, .5,
+            MUTED if contact_text.startswith("AI 不可用") else WHITE)
+        y += ROW_STEP
+    y += 14
 
     # -- 用户设置（只有调用方给了内容才画）-------------------------------
     # 挤成一行是刻意的：这一屏的下半截是自检表，版面多占一行，最下面那一两项

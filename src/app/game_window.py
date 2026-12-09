@@ -590,6 +590,25 @@ class GameView:
             return f"{shape[1]}×{shape[0]}（实时画面）"
         return "已开启，暂无画面"
 
+    def contact_text(self) -> str:
+        """诊断页里的"触键策略"读数：规则 / AI / AI 不可用，后缀是中文原因。
+
+        读数优先取**已经开着**的相机快照（`CameraSnapshot.contact_source` /
+        `contact_note`）——那才是真的加载结果，配置只说明"想用哪一个"。
+        相机没开时只能读配置：这里如实说是"尚未加载"，不冒充"不可用"
+        （没试过和试过失败是两件事）。
+        """
+        camera = self.camera
+        snapshot = getattr(camera, "snapshot", None) if camera is not None else None
+        source = str(getattr(snapshot, "contact_source", "") or "")
+        note = str(getattr(snapshot, "contact_note", "") or "")
+        if source:
+            return f"{source} · {note}" if note else source
+        detector = self.config.get("detector") or {}
+        if bool(detector.get("paper_contact_ai", False)):
+            return "AI（摄像头未开启，模型尚未加载）"
+        return "规则（开关关闭）"
+
     def diagnostics_frame(self):
         """诊断页的一帧：先非阻塞地收一次后台结果，再照着排版画。
 
@@ -601,7 +620,8 @@ class GameView:
         for line in self.selfcheck.layout(camera_text=self.camera_text(),
                                           width=STAGE_WIDTH, height=STAGE_HEIGHT,
                                           settings=self.settings_summary(),
-                                          settings_note=self.settings_note):
+                                          settings_note=self.settings_note,
+                                          contact_text=self.contact_text()):
             put_text(stage, line.text, line.x, line.baseline, line.size, line.color,
                      line.thickness, serif=line.serif)
         self.draw_button(stage, HOME_BUTTON, "返回主页")
