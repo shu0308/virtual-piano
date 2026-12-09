@@ -16,7 +16,7 @@ from PIL import Image, ImageTk
 
 from src.app.backdrop import PianoBackdrop
 from src.app.camera_play import CAMERA_PREVIEW_SIZE, CameraPlay, keybed_crop
-from src.app.practice import SCORE_HEIGHT, SONGS, PracticeRound, practice_frame
+from src.app.practice import SCORE_HEIGHT, SCORE_TOP, SONGS, PracticeRound, practice_frame
 from src.app.render import (
     APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, TOP, WHITE, WIDTH, put_text,
     text_width, tint_region,
@@ -66,6 +66,26 @@ SIDEBAR_SONG_TOP, SIDEBAR_SONG_STEP, SIDEBAR_SONG_HEIGHT = 470, 40, 34
 VIEW_BUTTON = (SIDEBAR_LEFT, 848, SIDEBAR_RIGHT, 884)
 # 合并视图下键盘下方只留一条状态带，不再重复显示一整块摄像头画面。
 STATUS_STRIP = 46
+
+# --- “系统看到的现状”翻译成一句可操作的话 -------------------------------------
+# 前面几轮把诊断做成了数字（落键/下压/帧率/残差/3D 使用率），但真人卡住时看的是
+# “屏幕上什么都没变”。这里给两条最常遇到的死路一句话提示。
+#
+# 阈值：
+# - HAND_LOST_S = 2.0s：真人去拿谱子通常是几秒；2s 足够滤掉一两次漏检（30fps 下
+#   约 60 帧全空才提示），又不会让人对着空画面猜太久。
+# - WORLD_USE_FLOOR = 0.60：与 status_detail 里那条“3D 使用率黄灯”同一条线，
+#   避免同一件事在状态带上出现两种判断。
+# 级别只有 "info"/"warn"，各配一支颜色：
+# - warn → TAP（暖琥珀，与主按钮标题/得分同一个强调色）：提醒“现在该动手”；
+# - info → HOVER（冷青，与状态带里那条偏低就变色的“3D xx%”同一个色）：说清原因。
+# 两种颜色在 46px 的状态带里一眼能分开，也都不与 MUTED 的读数混在一起。
+HAND_LOST_S = 2.0
+WORLD_USE_FLOOR = 0.60
+HINT_COLORS = {"info": HOVER, "warn": TAP}
+HINT_NO_HAND = "把手抬到镜头前，距纸面 20~40cm"
+HINT_HAND_LOST = "手离开画面了，把双手放回琴键上方"
+HINT_LOW_3D = "3D 跟踪不稳，把手掌摊平正对镜头"
 
 
 def sidebar_song_bounds(index):
@@ -406,8 +426,55 @@ class GameView:
             detail.append(("半键盘", None))
         return detail
 
+    def coach_hint(self, snapshot) -> tuple[str, str] | None:
+        """把“系统看到的现状”翻译成一句该做什么的话；没什么可说时返回 None。
+
+        返回 `(文案, 级别)`，级别是 "info"/"warn"。纯函数：只看传入的快照，
+        不读 self 的任何状态，所以能脱离渲染直接断言（无头像素里读不出中文）。
+
+        规则按优先级**从“人不在”到“跟踪差”**排：
+        1. 未标定 / 没有预览 → None（那种情况已经有标定提示，不抢）；
+        2. `hand_age_s is None`：这一局从没见过手 → 让他把手放进画面；
+        3. `hand_age_s > HAND_LOST_S`：刚才有手、现在走了 → 告诉他放回来；
+        4. `world_use_rate < WORLD_USE_FLOOR`：手在，但 3D 口径大半被门控拒掉，
+           真实原因是手掌角度（太侧/太斜）→ 让他摊平手掌；
+        5. 其余情况保持沉默：一直弹得好好的，不该被提示打扰。
+        第 2、3 条必须压过第 4 条：手都不在画面里，说“3D 不稳”是答非所问。
+        """
+        if snapshot is None or not snapshot.calibrated or snapshot.preview is None:
+            return None
+        age = getattr(snapshot, "hand_age_s", None)
+        if age is None:
+            return HINT_NO_HAND, "warn"
+        if age > HAND_LOST_S:
+            return HINT_HAND_LOST, "warn"
+        rate = snapshot.world_use_rate
+        if rate is not None and rate < WORLD_USE_FLOOR:
+            return HINT_LOW_3D, "info"
+        return None
+
+    def draw_items(self, stage, items, x, baseline, size) -> int:
+        """逐项画 `[(文本, 颜色)]`（而不是先 join 成一条），返回结束处的 x。
+
+        逐项画是为了让单项（3D 使用率偏低）能单独换色；返回 x 便于测试断言
+        一行文字有没有画出状态带的右边界。
+        """
+        separator = "   "
+        for index, (text, color) in enumerate(items):
+            if index:
+                put_text(stage, separator, x, baseline, size, MUTED)
+                x += text_width(separator, size)
+            put_text(stage, text, x, baseline, size, color or MUTED)
+            x += text_width(text, size)
+        return x
+
     def draw_status_strip(self, stage):
-        """合并视图下键盘下方的一条状态带（替代整块摄像头画面）。"""
+        """合并视图下键盘下方的一条状态带（替代整块摄像头画面）。
+
+        有 coach_hint 时**第一行只放那句提示**（warn 琥珀 / info 青），原来的数字
+        细节整体压成第二行小字——46px 高的带子里两行 12~13px 的字刚好放得下
+        （首行 y+4~y+17，次行 y+22~y+33），684px 宽也够（最满的一屏约 470px）。
+        """
         left, top, right, bottom = self.keybed_rect()
         y = bottom + 8
         snapshot = self.camera.snapshot if self.camera else None
@@ -419,20 +486,20 @@ class GameView:
         elif snapshot.preview is None:
             label = "等待角标入镜"
         detail = self.status_detail(snapshot)
-        if perf_counter() - self.depth_note_at < 4.0:
+        ab_active = perf_counter() - self.depth_note_at < 4.0
+        if ab_active:
             ab = "图像口径（改动前）" if self.depth_ab == "image" else "3D 口径"
             label = f"F2 → {ab}"
-        put_text(stage, label, left + 12, y + 25, .50, HOVER if snapshot and
-                 perf_counter() - self.depth_note_at < 4.0 else TAP if snapshot else MUTED)
-        # 逐项画（而不是先 join 成一条），这样 3D 使用率偏低时能单独用 HOVER 色提醒。
-        x = left + 130
-        separator = "   "
-        for index, (text, color) in enumerate(detail):
-            if index:
-                put_text(stage, separator, x, y + 25, .48, MUTED)
-                x += text_width(separator, .48)
-            put_text(stage, text, x, y + 25, .48, color or MUTED)
-            x += text_width(text, .48)
+        hint = self.coach_hint(snapshot)
+        if hint is None:
+            put_text(stage, label, left + 12, y + 25, .50, HOVER if ab_active else
+                     TAP if snapshot else MUTED)
+            self.draw_items(stage, detail, left + 130, y + 25, .48)
+            return
+        # 有提示：第一行说“该做什么”，读数让位到第二行。
+        text, level = hint
+        put_text(stage, text, left + 12, y + 17, .46, HINT_COLORS[level])
+        self.draw_items(stage, [(label, None), *detail], left + 12, y + 33, .38)
 
     def sidebar_song_bounds(self, index):
         return sidebar_song_bounds(index)
@@ -464,6 +531,27 @@ class GameView:
             self.view_mode = "split" if self.view_mode == "merged" else "merged"
             return f"view:{self.view_mode}"
         return None
+
+    def hint_line_baseline(self) -> int:
+        """键盘上方那行提示的基线 y（画在 panel 坐标系里）。
+
+        练习页：成绩带的副标题行（`SCORE_TOP + 51`）右侧是空的——标题行右边有
+        反馈文字、再上面一行是得分盒，只有这一行右半边一直空着；
+        教学页：标题行（`renderer.frame` 把模式名画在 y=74）右侧同样空着。
+        """
+        return SCORE_TOP + 51 if self.page == "practice" else 74
+
+    def draw_hint_line(self, panel, hint) -> int:
+        """练习/教学页在键盘上方补一行同一句提示，右对齐到键床右边缘。
+
+        状态带在画面最下方，人盯着琴键时容易看不到；键盘上方这一行是同一句话的
+        “就近复述”。返回结束处的 x，测试用它断言没有越过键床右边缘。
+        """
+        text, level = hint
+        size = .46
+        x = self.renderer.right - text_width(text, size)
+        put_text(panel, text, x, self.hint_line_baseline(), size, HINT_COLORS[level])
+        return x + text_width(text, size)
 
     def draw_sidebar(self, stage):
         """播放页右侧常驻侧边栏：模式、曲目、视图切换。"""
@@ -708,6 +796,14 @@ class GameView:
             panel = self.renderer.frame(0, 0, active, hover, level,
                                         shortcuts=self.renderer.shortcuts,
                                         footer=not self.merged_active)
+
+        # 练习/教学页：状态带之外，在键盘上方再复述一次同一句提示。
+        # 成绩表/节拍分析整页是另一套排版，那两屏不叠提示。
+        if (self.page in ("practice", "teaching") and self.practice is not None
+                and not self.practice.finished):
+            hint = self.coach_hint(self.camera.snapshot if self.camera else None)
+            if hint is not None:
+                self.draw_hint_line(panel, hint)
 
         stage = self.background.copy()
         height = panel.shape[0]

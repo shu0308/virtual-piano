@@ -73,6 +73,27 @@ class PianoSession:
         if not synth.clock.started:
             raise RuntimeError("Start the audio clock before opening a session")
         self.epoch = synth.clock.now()
+        # 会话自己的时间基（`frame.ts`）下的两个时刻，界面靠它们回答
+        # “多久没看到手了 / 多久没敲了”。`process()` 每帧都会被调用（包括无手帧），
+        # 所以手离开画面后 `last_hand_ts` 会停在原处，差值自然长起来。
+        self.last_hand_ts: float | None = None
+        self.last_tap_ts: float | None = None
+
+    def hand_age_s(self, now: float) -> float | None:
+        """距最近一次“真的有手”过了多少秒；从未见过手返回 None。
+
+        `now` 必须与会话同一时间基（相机线程用当帧的 `frame.ts`）。从未见过手
+        和“刚有手”是两件事，界面要分开提示（前者是“把手抬进来”，后者什么都不说）。
+        """
+        if self.last_hand_ts is None:
+            return None
+        return max(0.0, float(now) - self.last_hand_ts)
+
+    def since_last_tap_s(self, now: float) -> float | None:
+        """距最近一次敲击事件过了多少秒；还没敲过返回 None。"""
+        if self.last_tap_ts is None:
+            return None
+        return max(0.0, float(now) - self.last_tap_ts)
 
     def capture_timestamp(self):
         """Read at frame capture, before hand inference."""
@@ -104,6 +125,9 @@ class PianoSession:
         # 每帧推进一次“现在”（哪怕这一帧没有手）：手离开画面时 `depths()` 不会被调用，
         # 不推进的话状态带上的 3D 使用率会一直显示几秒前的读数。
         self._depth.advance(frame.ts)
+        # 只有“真的有手”才刷新：无手帧不更新它，界面才能算出“多久没看到手”。
+        if frame.hands:
+            self.last_hand_ts = frame.ts
         hands = []
         self.last_depths = {}
         for hand in frame.hands:
@@ -168,6 +192,9 @@ class PianoSession:
             velocity = min(1.0, max(0.0, tap.peak_velocity / 600.0))
             event = TapEvent(tap.t_down, FINGERS.index(tap.finger), tap.key,
                              velocity, tap.confidence)
+            # 记“最近一次敲击”的时刻：`tap.t_down` 是相对会话起点的秒数，
+            # 加上 epoch 就回到 `frame.ts` 那条时间基上。
+            self.last_tap_ts = self.epoch + float(tap.t_down)
             self.synth.play(event.key_id, event.velocity)
             if self.verbose:
                 print(f"[session] -> synth.play key={event.key_id} "

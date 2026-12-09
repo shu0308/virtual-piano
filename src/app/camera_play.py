@@ -214,6 +214,11 @@ class CameraSnapshot:
     # 还没有手进入过门控、或读数已过期（手离开画面超过 stale_after_s）。界面显示“3D —”，
     # 与 0%（有数据但全被拒了）分开。
     world_use_rate: float | None = None
+    # 距最近一次“真的有手”过了多少秒（会话时间基）。None = 这一局还从没见过手，
+    # 界面据此把“把手抬到镜头前”和“手刚才还在、现在走了”分成两句不同的话。
+    hand_age_s: float | None = None
+    # 距最近一次敲击过了多少秒；还没敲过为 None（首个音之前不该提示“很久没弹”）。
+    since_last_tap_s: float | None = None
 
 
 class CameraPlay:
@@ -495,6 +500,11 @@ class CameraPlay:
             depth_mm = None
             depth_channel = ""
             world_use_rate = None
+            # “手还在不在”“多久没敲了”：状态带靠这两个数把数字翻译成一句人话。
+            # 都取会话自己的时间基（当帧的 `ts`），不用墙钟——否则卡顿/丢帧时
+            # 界面上的秒数会和判定用的时间对不上。
+            hand_age_s = None
+            since_last_tap_s = None
             if calibration is not None:
                 if session is None:
                     session = PianoSession(self.config, sink, NoteTrack(), calibration)
@@ -535,6 +545,8 @@ class CameraPlay:
                     # 3D，算进去会把使用率显得比实际乐观。没有世界坐标、或读数已过期
                     # （手离开画面超过 stale_after_s）时保持 None，界面显示“3D —”。
                     world_use_rate = session.world_use_rate
+                    hand_age_s = session.hand_age_s(ts)
+                    since_last_tap_s = session.since_last_tap_s(ts)
                     values = [value for value in session.last_depths.values()
                               if value is not None]
                     if values:
@@ -580,7 +592,8 @@ class CameraPlay:
                 reproj_mm=(float(calibration.reproj_err_mm) if calibration else None),
                 elevation_deg=(float(calibration.plane_elevation_deg())
                                if calibration else None),
-                world_use_rate=world_use_rate)
+                world_use_rate=world_use_rate,
+                hand_age_s=hand_age_s, since_last_tap_s=since_last_tap_s)
             # 每秒一条链路健康日志：帧率、识别到的手/悬停键、时钟、已发声数。
             if self.debug and last_frame - last_log >= 1.0:
                 last_log = last_frame

@@ -197,6 +197,11 @@ def teaching_page(renderer, sound, snapshot):
 # --------------------------------------------------------------------------
 
 
+def practice_hint_page(renderer, sound, snapshot):
+    """练习页 + 一条“手离开画面”的提示：同时展示状态带首行与键盘上方那行小字。"""
+    return practice_page(renderer, sound, snapshot)
+
+
 def parse_window(value: str) -> tuple[int, int]:
     width, _, height = value.lower().partition("x")
     return int(width), int(height)
@@ -208,6 +213,9 @@ def main(argv=None) -> int:
     parser.add_argument("--window", default=f"{DEFAULT_WINDOW[0]}x{DEFAULT_WINDOW[1]}",
                         help="窗口尺寸，决定 Viewport（默认 1440x900）")
     parser.add_argument("--tilt", type=float, default=DEFAULT_TILT, help="合成纸面倾斜角")
+    parser.add_argument("--only", default="",
+                        help="只渲染名字前缀匹配的页面（逗号分隔，如 08,09）；"
+                             "此时不写 summary.json，避免覆盖全量摘要")
     args = parser.parse_args(argv)
 
     started = perf_counter()
@@ -234,6 +242,19 @@ def main(argv=None) -> int:
     raw_snapshot = fake_camera.fake_snapshot(
         calibration, paper, frame, calibrated=False, hover=None, message=UNINITIALISED,
     )
+    # 教练提示三种状态：从未见手 / 手离开 2.4s / 手在但 3D 口径只有 30% 用上。
+    no_hand_snapshot = fake_camera.fake_snapshot(
+        calibration, paper, frame, calibrated=True, hover=None,
+        message="已标定，还没有看到手", hand_age_s=None,
+    )
+    hand_lost_snapshot = fake_camera.fake_snapshot(
+        calibration, paper, frame, calibrated=True, hover=None,
+        message="已标定", hand_age_s=2.4, since_last_tap_s=9.0,
+    )
+    low_3d_snapshot = fake_camera.fake_snapshot(
+        calibration, paper, frame, calibrated=True, hover=12,
+        message="已标定", hand_age_s=0.3, since_last_tap_s=6.0, world_use_rate=0.3,
+    )
 
     jobs = (
         ("01_home", lambda: home_page(renderer, sound)),
@@ -243,7 +264,15 @@ def main(argv=None) -> int:
         ("05_free_已标定", lambda: free_page(renderer, sound, calibrated_snapshot)),
         ("06_practice", lambda: practice_page(renderer, sound, calibrated_snapshot)),
         ("07_teaching", lambda: teaching_page(renderer, sound, calibrated_snapshot)),
+        ("08_hint_nohand", lambda: free_page(renderer, sound, no_hand_snapshot)),
+        ("09_hint_handlost", lambda: practice_hint_page(renderer, sound,
+                                                        hand_lost_snapshot)),
+        ("10_hint_low3d", lambda: free_page(renderer, sound, low_3d_snapshot)),
     )
+    only = tuple(part.strip() for part in args.only.split(",") if part.strip())
+    if only:
+        jobs = tuple((name, build) for name, build in jobs
+                     if any(name.startswith(prefix) for prefix in only))
 
     records = []
     for name, build in jobs:
@@ -254,6 +283,14 @@ def main(argv=None) -> int:
         records.append(page_metrics(name, path, view, renderer, image, native, drawn=drawn))
         print(f"[page] {name}.png {image.shape[1]}x{image.shape[0]} "
               f"std={records[-1]['std']:.1f} camera={records[-1]['camera']}", flush=True)
+
+    if only:
+        # 局部重渲（比如只补几张新页面）：只报这一批的尺寸与亮度，不动 summary.json，
+        # 免得全量摘要被一份残缺清单覆盖。
+        for record in records:
+            print(json.dumps(record, ensure_ascii=False), flush=True)
+        print(f"[done] {len(records)} 张图 → {out}（--only，未写 summary.json）", flush=True)
+        return 0
 
     summary = {
         "python": sys.executable,

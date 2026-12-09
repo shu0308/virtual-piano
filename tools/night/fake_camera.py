@@ -278,11 +278,18 @@ def synthetic_camera(size=DEFAULT_SIZE, tilt_deg=DEFAULT_TILT, *,
 def fake_snapshot(calibration, paper: dict, frame: np.ndarray, *,
                   calibrated: bool = True, hover: int | None = 12,
                   message: str = "已标定",
-                  keybed_outline: bool = False) -> CameraSnapshot:
+                  keybed_outline: bool = False,
+                  hand_age_s: float | None = 0.4,
+                  since_last_tap_s: float | None = 3.0,
+                  world_use_rate: float | None = None) -> CameraSnapshot:
     """按 CameraPlay._frames 的写法生成预览图，返回 CameraSnapshot。
 
     已标定：draw_overlay → rectify_preview（俯视重投影，和 App 完全一致）；
     未标定：draw_overlay → fit_preview → _preview_notice（铺满 + 顶部提示条）。
+
+    `hand_age_s` 默认 0.4s（“手刚才还在”）：截图里 hover=12 表示有手在画面上，
+    默认给个新鲜的时间戳，页面不会平白多出一条“把手抬到镜头前”的提示——
+    要截提示态的画面时显式传 `hand_age_s=None`（从未见手）或 >2s（手走了）。
     """
     layout = load_layout(paper)
     active = hover if calibrated else None
@@ -301,6 +308,9 @@ def fake_snapshot(calibration, paper: dict, frame: np.ndarray, *,
         preview=preview,
         calibrated=bool(calibrated),
         hover=active,
+        hand_age_s=hand_age_s,
+        since_last_tap_s=since_last_tap_s,
+        world_use_rate=world_use_rate,
     )
 
 
