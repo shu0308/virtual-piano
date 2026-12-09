@@ -24,6 +24,7 @@ from src.core.types import Note, TapEvent
 from src.core.vision import (
     CameraCapture, CameraOpenError, HandTracker, VisionSmoother, detect_markers,
 )
+from src.core.vision.shadow_veto import ShadowVetoGate
 
 BPM = 72
 LEAD_IN = 3.0
@@ -149,6 +150,12 @@ class _NoteSink:
     这里把 ``play`` 直接转给界面线程持有的 ``PianoSound``，既沿用已经启动好的
     音频输出，又避免在摄像头线程里再开一条 ``sounddevice`` 流（两条流抢设备
     正是“偶尔有声、经常无声”的常见原因）。
+
+    为什么要“暂存/放行”（`hold` / `release` / `emit`）：
+    `PianoSession.process()` 内部就会调 `synth.play()`，等它把事件返回给我们时
+    声音已经出去了。阴影否决层偏偏只能**事后**判断（要拿到这一帧的事件与键号才能
+    问“这根手指当时是不是悬空”）。所以进门之前把 sink 切到暂存模式，判决出来之后
+    再逐条放行——被否决的那一条永远到不了声卡，而不必去改 `session.py` 的判定链路。
     """
 
     def __init__(self, clock: _VisionClock, on_note=None, verbose: bool = False) -> None:
@@ -156,8 +163,29 @@ class _NoteSink:
         self._on_note = on_note
         self.verbose = verbose
         self.sent = 0  # 已转发的音符数，供诊断日志使用
+        self._holding = False
+        self._pending: list[tuple[int, float]] = []
+
+    def hold(self) -> None:
+        """开始暂存：从现在到 `release()` 之间 `play()` 只入队，不出声。"""
+        self._holding = True
+        self._pending.clear()
+
+    def release(self) -> list[tuple[int, float]]:
+        """结束暂存并取走这一批待放行的音符（按 `play()` 的调用顺序）。"""
+        self._holding = False
+        pending = self._pending
+        self._pending = []
+        return pending
 
     def play(self, key_id: int, velocity: float = 1.0) -> None:
+        if self._holding:
+            self._pending.append((int(key_id), float(velocity)))
+            return
+        self.emit(key_id, velocity)
+
+    def emit(self, key_id: int, velocity: float = 1.0) -> None:
+        """真正把音符转给声音输出（原 `play` 的逻辑，暂存放行时也走这里）。"""
         self.sent += 1
         if self._on_note is None:
             if self.verbose:
@@ -219,6 +247,10 @@ class CameraSnapshot:
     hand_age_s: float | None = None
     # 距最近一次敲击过了多少秒；还没敲过为 None（首个音之前不该提示“很久没弹”）。
     since_last_tap_s: float | None = None
+    # 本局被阴影否决层丢掉的敲击条数（P2）。只统计**白键上、证据齐全**的那些：
+    # 黑键、标定不可用、点越界一律不否决，也就不会进这个数。状态带据此显示“否决 n”，
+    # 这是“判定器记过、但用户没听见”的唯一可见处（详见 shadow_veto 模块头）。
+    vetoed: int = 0
 
 
 class CameraPlay:
@@ -234,6 +266,12 @@ class CameraPlay:
         self.snapshot = CameraSnapshot("正在打开摄像头…")
         # 现场可切换的深度口径（"auto"/"world"/"image"），F2 键在 App 里切。
         self.depth_source = str((config.get("detector") or {}).get("depth_source", "auto"))
+        # P2 阴影否决层：只在白键上、只在“有暗带=没接触”的证据成立时否掉一次敲击。
+        # 开关在 config 的 detector.shadow_veto / shadow_veto_live_only（默认开 / 默认不限实时）。
+        # 布局与判定链路同一份（KeyboardLayout），所以“白键/黑键”不会两边各算一套。
+        paper = config.get("keyboard_paper")
+        self.veto = ShadowVetoGate.from_config(
+            config, layout=KeyboardLayout(paper) if paper else None)
         # “对齐节拍”估出来的系统偏移。只活在内存里：它是这台机器这一次运行的观测值，
         # 想让它永久生效得由用户自己写进 config/dev.json（界面提示里写了路径）。
         self.offset_ms = float(config.get("offset_ms", 0) or 0.0)
@@ -360,6 +398,46 @@ class CameraPlay:
                    "移动纸或相机后请重标")
         return candidate, message
 
+    def _run_events(self, session, sink, *, frame, hand_frame, calibration,
+                    width: int, height: int):
+        """跑一次 `session.process`，再用阴影否决层过滤它产出的事件。
+
+        为什么不把否决写进 `session.py`：判定链路（3D 深度门、键位滞回、按压状态机）
+        已经被 515 项测试钉住，否决层按设计是**外部过滤器**——它只决定“这次敲击要不要
+        发出去”，不参与“这一次算不算敲击”。因此这里只做三件事：暂存发声、逐条判决、
+        放行未被否决的那几条。
+
+        返回 `(kept, vetoed)`：`kept` 是继续交给界面的事件（`(event, judgement)` 原样），
+        `vetoed` 是本帧被丢掉的条数。被丢掉的那条**不发声**（sink 里对应的音符直接丢）、
+        **不亮键**（调用方拿不到它，就不会去设 `tap`/`triggered_finger`）、**不计入界面
+        判定**（不会进 `unmatched`，也不会变成“错键”提示）。
+
+        注意边界：`PianoSession.process()` 内部已经 `judge.submit()` 过这一笔，判定器
+        自己的计数会把它算进去——不动 `session.py` 是红线，这笔账的可见处是
+        `snapshot.vetoed`（状态带上的“否决 n”）。
+        """
+        sink.hold()
+        try:
+            results = session.process(hand_frame, width, height)
+        finally:
+            pending = sink.release()
+        kept = []
+        vetoed = 0
+        for index, item in enumerate(results):
+            event = item[0]
+            if self.veto.should_veto(event, image=frame, hand_frame=hand_frame,
+                                     calibration=calibration, width=width, height=height):
+                vetoed += 1
+                if self.debug:
+                    print(f"[veto] key={event.key_id} finger={FINGERS[event.finger]} "
+                          f"阴影显示未接触，丢弃本次敲击（累计 {self.veto.vetoed}）",
+                          flush=True)
+                continue
+            if index < len(pending):
+                sink.emit(*pending[index])
+            kept.append(item)
+        return kept, vetoed
+
     def _frames(self, source, tracker, clock, sink):
         paper = self.config["keyboard_paper"]
         layout = load_layout(paper)
@@ -435,6 +513,8 @@ class CameraPlay:
                     feedback = ""
                     smoother.reset()
                     sink.stop_all()
+                    # 重新标定 = 换了一张纸/一个机位：否决层的计数与旧标定绑在一起，一起清零。
+                    self.veto.reset()
                     calib_samples = []
                     partial_samples = []
                     marker_error = None
@@ -463,6 +543,7 @@ class CameraPlay:
                     self.image_gain = session.image_depth_gain
                     tap = None
                     finished, feedback, unmatched = False, "", 0
+                    self.veto.reset()  # 新一局从 0 开始：状态带上的“否决 n”只算这一局
 
             # 多帧标定采集：只在点过“标定琴键”后进入这个分支。
             if calib_samples is not None:
@@ -534,7 +615,10 @@ class CameraPlay:
                 # 检测也改用平滑后的点：旧代码把原始抖动用去判定、平滑点只用于预览，
                 # 等于"心里想稳、手上却按抖动的键"。新版平滑器对 y 几乎不拖尾，
                 # 不会削掉敲击速度，因此可以放心把平滑结果同时用于显示和判定。
-                for event, judgement in session.process(hand_frame, width, height):
+                kept, _vetoed = self._run_events(
+                    session, sink, frame=frame, hand_frame=hand_frame,
+                    calibration=calibration, width=width, height=height)
+                for event, judgement in kept:
                     shown_at = monotonic()
                     tap = (event.key_id, shown_at)
                     triggered_finger = FINGERS[event.finger]  # 本帧实际触发的手指
@@ -614,7 +698,8 @@ class CameraPlay:
                 elevation_deg=(float(calibration.plane_elevation_deg())
                                if calibration else None),
                 world_use_rate=world_use_rate,
-                hand_age_s=hand_age_s, since_last_tap_s=since_last_tap_s)
+                hand_age_s=hand_age_s, since_last_tap_s=since_last_tap_s,
+                vetoed=self.veto.vetoed)
             # 每秒一条链路健康日志：帧率、识别到的手/悬停键、时钟、已发声数。
             if self.debug and last_frame - last_log >= 1.0:
                 last_log = last_frame

@@ -172,6 +172,7 @@ def _summary(test_total: int, video: Path | None) -> None:
         run = json.loads(offline.read_text(encoding="utf-8"))
         slots = run.get("slot_stability") or {}
         events = (run.get("session") or {}).get("events") or {}
+        veto = (run.get("session") or {}).get("shadow_veto") or {}
         gaps = events.get("interval_ms") or {}
         timing = run.get("timing") or {}
         frame = timing.get("frame") or {}
@@ -186,7 +187,11 @@ def _summary(test_total: int, video: Path | None) -> None:
               f"手别翻转 {slots.get('handedness_flips')} 次"
               f"（{slots.get('handedness_flips_per_s')}/s）；"
               f"事件 {events.get('total')} 个（间隔中位数 {gaps.get('p50')}ms；"
-              f"当前默认 median_window={window}）")
+              f"当前默认 median_window={window}）"
+              # P2：事件数是**否决层过滤之后**的数字。带上是开了关、吃掉了多少，
+              # 否则下一个人拿这个数字和 §12 的 19 直接比会以为检测退化了。
+              + (f"；阴影否决{'开' if veto.get('enabled') else '关'}，"
+                 f"另丢掉 {veto.get('vetoed', 0)} 个" if veto else ""))
         print(f"   帧耗时 p50 {frame.get('p50')}ms / p99 {frame.get('p99')}ms，"
               f"超 {(timing.get('budget_ms') or 0):.1f}ms 的帧占 "
               f"{(over.get('ratio') or 0) * 100:.1f}%（{over.get('frames')} 帧）；"

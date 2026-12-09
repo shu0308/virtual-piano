@@ -95,7 +95,9 @@
     "velocity_smoothing": 0.45,
     "confidence_threshold": 0.3,
     "depth_source": "auto",
-    "image_depth_correction": false
+    "image_depth_correction": false,
+    "shadow_veto": true,
+    "shadow_veto_live_only": false
   },
   "keyboard_paper": {
     "page_mm": [

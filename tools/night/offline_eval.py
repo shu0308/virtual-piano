@@ -61,6 +61,8 @@
     python -m tools.night.offline_eval                 # 自动选 _output 里最大的录屏
     python -m tools.night.offline_eval --video _output/taps_xxx.mp4
     python -m tools.night.offline_eval --max-frames 537 # 只跑前 537 帧（与 live_check 对账用）
+    python -m tools.night.offline_eval --no-shadow-veto --out _output/veto_off
+                                                       # P2 否决层的 A/B：关掉这一侧拿基线
 """
 
 from __future__ import annotations
@@ -82,6 +84,7 @@ from src.core.audio.clock import AudioClock  # noqa: E402
 from src.core.audio.midi import NoteTrack  # noqa: E402
 from src.core.detector_types import FINGERS  # noqa: E402
 from src.core.session import PianoSession  # noqa: E402
+from src.app.keyboard import KeyboardLayout  # noqa: E402
 from src.core.vision.aruco import (  # noqa: E402
     calibration_from_marker_corners, detect_markers, merge_marker_corners,
 )
@@ -93,6 +96,7 @@ from src.core.vision.half_keyboard import trusted_band_mm  # noqa: E402
 from src.core.vision.hands import HandTracker  # noqa: E402
 from src.core.vision.partial import calibrate_partial  # noqa: E402
 from src.core.vision.schema import hand_key  # noqa: E402
+from src.core.vision.shadow_veto import ShadowVetoGate  # noqa: E402
 from scripts.vision_demo import load_layout  # noqa: E402
 # 分位数、累加器、平滑器构造、终端表格的宽度计算都直接用 live_check 的：
 # 两个脚本的数字要能并排对账，口径就只能有一份实现。
@@ -278,6 +282,11 @@ class EventLog:
     rejected: int = 0           # `_finish_press()` 结算时被拒收的按压（证据不足）
     by_hand: dict = field(default_factory=dict)
     by_slot: dict = field(default_factory=dict)
+    # P2 阴影否决层丢掉的事件。**与 `events` 分开记**：`events.total` 必须一直是
+    # "真的会走到发声调用"的那一份（开关关掉时它就是改动前的 19），被否决的那部分
+    # 单独列在这里，才看得出"19 里有多少条被阴影判成悬空"。
+    vetoed: int = 0
+    vetoed_events: list = field(default_factory=list)
 
     def add(self, event) -> None:
         """记一条会话事件（`src/core/types.py::TapEvent`）。"""
@@ -289,6 +298,19 @@ class EventLog:
             "velocity": round(float(getattr(event, "velocity", 0.0)), 3),
             "confidence": round(float(getattr(event, "confidence", 0.0)), 3),
         })
+
+    def note_veto(self, event, depth_mm=None) -> None:
+        """记一条被阴影否决层丢掉的事件（含它当时的 3D 下压深度）。"""
+        self.vetoed += 1
+        finger = int(getattr(event, "finger", -1))
+        row = {
+            "t": round(float(event.ts), 4),
+            "key_id": int(event.key_id),
+            "finger": FINGERS[finger] if 0 <= finger < len(FINGERS) else str(finger),
+        }
+        if depth_mm is not None:
+            row["peak_depth_mm"] = round(float(depth_mm), 2)
+        self.vetoed_events.append(row)
 
     def note_event(self, hand, slot) -> None:
         """检测器产生一条事件时的旁证（手别 / 槽位）。"""
@@ -327,12 +349,16 @@ class EventLog:
             "by_finger": dict(sorted(by_finger.items())),
             "by_hand": dict(sorted(self.by_hand.items())),
             "by_slot": dict(sorted(self.by_slot.items())),
+            # 逐条事件（时刻 / 键号 / 手指 / 力度）：A/B 对比时"哪几条不见了"要能对上，
+            # 光有总数分不清"少的是同一条"和"整体错位"。
+            "events": list(self.events),
             "drop": {
                 "events_from_detector": self.produced,
                 "palm_press_merged": self.palm_press_merged,
                 "frames_with_merge": self.frames_with_merge,
                 "aborted": self.aborted,
                 "rejected": self.rejected,
+                "shadow_vetoed": self.vetoed,
             },
         }
 
@@ -420,17 +446,39 @@ class FrameClock:
 class FrameSink:
     """`PianoSession` 需要的合成器最小接口：`clock` + `play()` + `stop_all()`。
 
-    为什么不能直接用真合成器：`src/core/audio/synth.py` 会开一条声卡输出流。离线评测
-    的硬约束是不出声（用户就在机器旁边），而且声卡打不开的环境下整条管线会被连带
-    拖死——那样测出来的就不是视觉/判定链路了。这里只记录"会话要发哪些音"，
+    为什么不能直接用真合成器：`src/core/audio/audio.py` 之外的东西会开一条声卡输出流。
+    离线评测的硬约束是不出声（用户就在机器旁边），而且声卡打不开的环境下整条管线会被
+    连带拖死——那样测出来的就不是视觉/判定链路了。这里只记录"会话要发哪些音"，
     顺带成为"事件真的走到了发声调用"的证据。
+
+    `hold()` / `release()` / `emit()` 与 App 那边 `_NoteSink` 同一套语义：`session.process()`
+    内部就会调 `play()`，阴影否决层只能事后判决，所以先暂存、判决完再逐条放行——
+    这样 `notes` 里记的就是"开关打开后真的会响的那些"，和 `events.total` 同步。
     """
 
     def __init__(self, clock: FrameClock) -> None:
         self.clock = clock
         self.notes: list = []
+        self._holding = False
+        self._pending: list = []
+
+    def hold(self) -> None:
+        self._holding = True
+        self._pending.clear()
+
+    def release(self) -> list:
+        self._holding = False
+        pending = self._pending
+        self._pending = []
+        return pending
 
     def play(self, key_id: int, velocity: float = 1.0) -> None:
+        if self._holding:
+            self._pending.append((int(key_id), float(velocity)))
+            return
+        self.emit(key_id, velocity)
+
+    def emit(self, key_id: int, velocity: float = 1.0) -> None:
         self.notes.append((round(self.clock.now(), 4), int(key_id), round(float(velocity), 3)))
 
     def stop_all(self) -> None:
@@ -733,12 +781,17 @@ def _geometry_probe(hands, session, width: int, height: int) -> tuple[int, int, 
 
 def evaluate(video: Path, config: dict, model: Path, *, max_frames: int = 0,
              calib_frames: int = DEFAULT_CALIB_FRAMES,
-             budget_ms: float = BUDGET_MS) -> dict:
+             budget_ms: float = BUDGET_MS, shadow_veto: bool | None = None) -> dict:
     """跑一遍完整评测，返回要写进 `_output/offline_eval.json` 的内容。
 
     帧序列只走一遍：检测 → 平滑 → 帧层统计/槽位 → 会话。标定另走一遍（只读开头
     `calib_frames` 帧，且只做角标检测），这样**计时窗口里没有角标检测的开销**，
     帧预算的数字才是会话管线的数字。
+
+    `shadow_veto` 是 P2 否决层的开关（`None` = 按 `config` 的 `detector.shadow_veto`）。
+    它**只过滤会话产出的事件**：`events.total` 是过滤后（真的会响）的那一份，
+    被丢掉的单独记在 `events.vetoed_events` 里，两边加起来才是判定器的账。
+    回放路径按 `live=False` 传给否决层，所以 `shadow_veto_live_only=true` 时这里不否决。
     """
     started_at = time.perf_counter()
     config = dict(config)
@@ -767,9 +820,25 @@ def evaluate(video: Path, config: dict, model: Path, *, max_frames: int = 0,
     clock = FrameClock()
     sink = FrameSink(clock)
     session = None
+    # P2 否决层：布局与判定链路同一份（`PianoSession` 内部也是 `KeyboardLayout(paper)`）。
+    gate = ShadowVetoGate.from_config(
+        config, layout=KeyboardLayout(config["keyboard_paper"]))
+    if shadow_veto is not None:
+        gate.enabled = bool(shadow_veto)
+    # 每帧"检测器真正产生了哪些 tap"——否决报告要写出当时的下压深度，只有检测器知道。
+    taps_this_frame: list = []
     if calibration is not None:
         session = PianoSession(config, sink, NoteTrack(), calibration)
         instrument(session.detector, events)
+        original_process = session.detector.process
+
+        def recording_process(motion):
+            taps = original_process(motion)
+            taps_this_frame.clear()
+            taps_this_frame.extend(taps)
+            return taps
+
+        session.detector.process = recording_process
     # 有没有"只信任一半键床"的受限带，由标定决定（两角标同侧才有）。
     geometry = {"hands": 0, "on_keybed": 0, "in_band": 0, "tips": 0,
                 "has_band": getattr(session, "trusted_band", None) is not None}
@@ -847,6 +916,7 @@ def evaluate(video: Path, config: dict, model: Path, *, max_frames: int = 0,
                 t3 = time.perf_counter()
                 session_ms = None
                 if session is not None:
+                    sink.hold()
                     try:
                         results = session.process(hand_frame, width, height)
                     except Exception as exc:  # noqa: BLE001 - 同上
@@ -854,7 +924,18 @@ def evaluate(video: Path, config: dict, model: Path, *, max_frames: int = 0,
                         results = []
                         print(f"[warn] 第 {frames} 帧会话失败，已跳过："
                               f"{type(exc).__name__}: {exc}", flush=True)
-                    for event, _judgement in results:
+                    pending = sink.release()
+                    for index, (event, _judgement) in enumerate(results):
+                        # 回放路径按 live=False 传：`shadow_veto_live_only` 打开时这里不否决。
+                        if gate.should_veto(event, image=frame, hand_frame=hand_frame,
+                                            calibration=calibration, width=width,
+                                            height=height, live=False):
+                            depth = (getattr(taps_this_frame[index], "peak_depth", None)
+                                     if index < len(taps_this_frame) else None)
+                            events.note_veto(event, depth)
+                            continue
+                        if index < len(pending):
+                            sink.emit(*pending[index])
                         events.add(event)
                     session_ms = (time.perf_counter() - t3) * 1000.0
                 t4 = time.perf_counter()
@@ -945,6 +1026,20 @@ def evaluate(video: Path, config: dict, model: Path, *, max_frames: int = 0,
                     if geometry["has_band"] and geometry["hands"] else None),
             },
             "events": events.summary(span_s),
+            # P2 阴影否决层：开关状态 + 它丢掉了哪些事件（含当时的下压深度）。
+            # 五个计数按"事件走到哪一步停下"分工：`checked` = `no_finger` + `black_key`
+            # + `shadow_checks`，只有 `shadow_checks` 那部分真的算了阴影证据。
+            "shadow_veto": {
+                "enabled": bool(gate.enabled),
+                "live_only": bool(gate.live_only),
+                "live": False,
+                "checked": int(gate.checked),
+                "no_finger": int(gate.no_finger),
+                "black_key": int(gate.black_key),
+                "shadow_checks": int(gate.shadow_checks),
+                "vetoed": int(gate.vetoed),
+                "events": list(events.vetoed_events),
+            },
             "notes_played": len(sink.notes),
             "note_sink": "FrameSink（不发声，只记录）",
             "clock": "FrameClock(AudioClock@%d) 由视频 pts 推进" % CLOCK_RATE,
@@ -1042,6 +1137,7 @@ def render_table(report: dict, json_path: Path | None = None) -> str:
         ("被丢弃的按压", f"手掌合并 {int(drop.get('palm_press_merged') or 0)} · "
                          f"放弃 {int(drop.get('aborted') or 0)} · "
                          f"结算拒收 {int(drop.get('rejected') or 0)}"),
+        ("阴影否决", _veto_row(session.get("shadow_veto"))),
         ("端到端帧耗时", f"p50 {_num(frame.get('p50'))} / p95 {_num(frame.get('p95'))} / "
                          f"p99 {_num(frame.get('p99'))} ms（n={int(frame.get('n') or 0)}）"
                          f" · 超 {_num(timing.get('budget_ms'), 1)}ms 的帧占 "
@@ -1078,6 +1174,27 @@ def _share(rate, part, whole, noun: str) -> str:
     return f"{float(rate or 0.0) * 100:.1f} %（{int(part or 0)}/{whole} {noun}）"
 
 
+def _veto_row(veto) -> str:
+    """摘要表里"阴影否决"那一行。没有这一段（老报告/没跑会话）时显示“—”。"""
+    if not veto:
+        return "—（这份报告没有否决层数据）"
+    state = "开" if veto.get("enabled") else "关"
+    if veto.get("live_only"):
+        state += "·只认实时"
+    depths = [row["peak_depth_mm"] for row in (veto.get("events") or [])
+              if row.get("peak_depth_mm") is not None]
+    text = (f"{state} · 否决 {int(veto.get('vetoed') or 0)} 条 · "
+            f"走过 {int(veto.get('checked') or 0)} 条（认不出手指 "
+            f"{int(veto.get('no_finger') or 0)} · 黑键 "
+            f"{int(veto.get('black_key') or 0)} · 真算阴影 "
+            f"{int(veto.get('shadow_checks') or 0)}）")
+    if depths:
+        values = sorted(depths)
+        text += (f" · 被否决时深度中位 {float(percentile(values, 50)):.1f}mm"
+                 f"（{values[0]:.1f}~{values[-1]:.1f}）")
+    return text
+
+
 # ---------------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------------
@@ -1097,6 +1214,14 @@ def _parse_args(argv=None) -> argparse.Namespace:
                              f"默认 {DEFAULT_CALIB_FRAMES}）")
     parser.add_argument("--budget-ms", type=float, default=BUDGET_MS,
                         help=f"帧预算（毫秒，默认 {BUDGET_MS:.2f} = 30fps）")
+    # P2 阴影否决层的 A/B：不给开关时按 config 的 detector.shadow_veto（默认 true）。
+    # 关掉这一侧是为了拿到"没有否决层时这段录屏本来有多少事件"的基线——
+    # 两边的数字对着看，才知道否决层到底吃掉了多少。
+    veto_group = parser.add_mutually_exclusive_group()
+    veto_group.add_argument("--shadow-veto", dest="shadow_veto", action="store_true",
+                            default=None, help="强制打开阴影否决层（默认按 config）")
+    veto_group.add_argument("--no-shadow-veto", dest="shadow_veto", action="store_false",
+                            default=None, help="关掉阴影否决层，拿改动前的基线")
     return parser.parse_args(argv)
 
 
@@ -1124,7 +1249,8 @@ def main(argv=None) -> int:
         report = evaluate(Path(video), config, model,
                           max_frames=max(0, int(args.max_frames)),
                           calib_frames=max(1, int(args.calib_frames)),
-                          budget_ms=float(args.budget_ms))
+                          budget_ms=float(args.budget_ms),
+                          shadow_veto=args.shadow_veto)
     except RuntimeError as exc:  # 文件打不开/不是视频：给一句可读的话，不要甩栈
         print(f"打不开录屏：{exc}", flush=True)
         return 2

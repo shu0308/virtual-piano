@@ -969,6 +969,12 @@ class GameView:
             # 宽度预算紧（含 3D 使用率后最坏情况只剩几 px），这里只留短标签：
             # “只认靠角标的一半”的完整解释由标定提示语给出（camera_play 的 message）。
             detail.append(("半键盘", None))
+        # 阴影否决层丢掉了多少次敲击（P2）。只在真的有否决时出现：0 的时候占位会挤掉
+        # 上面几条更该看的读数；一旦出现就说明"你听见的音比判定器记的少"，
+        # 这是那笔账唯一的可见处（解释见 src/core/vision/shadow_veto.py 模块头）。
+        vetoed = int(getattr(snapshot, "vetoed", 0) or 0)
+        if vetoed:
+            detail.append((f"否决 {vetoed}", HOVER))
         return detail
 
     def coach_hint(self, snapshot) -> tuple[str, str] | None:
