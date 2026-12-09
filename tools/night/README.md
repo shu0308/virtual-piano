@@ -123,10 +123,11 @@ eal_hand_check.py | 用录屏里的**真实相机画面**跑真 MediaPipe，查�
 | collect_taps.py | 真机敲击采集：敲的同时按空格标注，落盘 JSON；--save-video 可同时录原始帧供离线复算 | python -m tools.night.collect_taps --camera 0 --seconds 60 --save-video |
 | 	ap_metrics.py | 把采集结果算成 TP / 漏检 / 错键 / 误触 | python -m tools.night.tap_metrics --latest |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
+| make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
 
 产物都在 _output/：	ilt_sweep.json、sensitivity.json、geometry_check.json、
 session_compare.json、partial_calib.json、
-eal_hand_check.json、pages/*.png、	aps_*.json。
+eal_hand_check.json、pages/*.png、	aps_*.json、release/VirtualPiano-<版本>-win64/（发布目录）。
 
 ## 一条容易踩的坑（写在这里免得再踩）
 

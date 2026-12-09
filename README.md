@@ -25,7 +25,23 @@ $env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
 ```
 
 - 起 App：`& $py -X utf8 -m src.app.main`（等价双击原包的 `Start-Piano.bat`）
-- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 150 项）
+- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 227 项）
+- 看版本：`& $py -X utf8 -m src.app.main --version`
+- 看能不能跑：`& $py -X utf8 -m src.app.main --selfcheck`（加 `--camera` 才真探摄像头）
+
+## 发布物（工作副本里双击 `Start-Piano.bat` 会失败，这是设计如此）
+
+`Start-Piano.bat` 调的是 `%~dp0runtime\python.exe`，而仓库**不含** `runtime/` 与 `models/`
+（内嵌 Python 与 7.8MB 手部模型都在原始便携版里，`models/` 被 .gitignore 排除）。要双击运行，
+先组装一个发布目录：
+
+```powershell
+& $py -X utf8 -m tools.night.make_release --no-runtime           # 只组装代码（秒级，联调用）
+& $py -X utf8 -m tools.night.make_release --zip --force           # 完整组装（约 7 分钟 / 391MB）
+```
+
+产物在 `_output/release/VirtualPiano-<版本>-win64/`，根目录的 `build_info.json` 记着实算的
+版本、提交号与文件数；进目录双击 `Start-Piano.bat` 即可，`SelfCheck.bat` 是同一套自检的 GUI-free 入口。
 
 ## 两个现场开关
 

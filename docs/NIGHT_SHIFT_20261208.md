@@ -132,3 +132,160 @@
 | `tests/test_calibration_fallback.py` | 新增 | 5 项：App 兜底标定接线 |
 | `tools/night/*` | 新增 | 合成相机/无头渲染/角度模型/对照实验/真实帧检查/角标子集实验 |
 | `docs/晨报-20261209.md` | 新增 | 晨报 |
+
+## 6. 第 9 轮（夜间自主迭代）：打包/发布物 + 版本与构建信息 + 启动自检
+
+> 前 8 轮把"能不能用、准不准"做完了，但**交付形态**一直是个缺口：仓库里没有 `runtime/`
+> 与 `models/`（内嵌 Python 与 7.8MB 手部模型都在原始便携版里，`models/` 被 .gitignore 排除），
+> 所以 `Start-Piano.bat` 在工作副本里双击**必然失败**；用户报障时也没有"这是哪个版本"可问。
+
+### 6.1 版本号为什么定 1.1.0
+
+原始包是 V7（内部标签），而 8 轮改动已经明显超出它的能力（3D 世界坐标深度口径、部分角标标定、
+半键盘模式、合并视图、教练提示、槽位化状态记忆……），**但也不是重写**——入口、判定主干、
+界面骨架都还是 V7 那一套。语义化版本里"新增能力、不改既有接口"对应次版本号，故 `1.1.0`：
+比 V7 的原始行为高一层，又明确不是 2.x（没有换架构、没有换依赖）。
+
+### 6.2 做了什么
+
+| 文件 | 类型 | 行为变化 |
+| --- | --- | --- |
+| `src/core/build_info.py` | 新增 | 版本常量 `1.1.0`；`read_build_info()` 先读发布目录 `build_info.json`，读不到回落 dev 信息（git 短哈希/脏标记，**所有异常都吞掉**）；`describe()` 输出一行摘要 |
+| `src/app/selfcheck.py` | 新增 | `Check(name/ok/detail)` + `collect_checks(root, *, probe_camera=False)` 纯函数自检表（Python 版本、numpy/cv2/mediapipe 版本、模型大小、配置可解析、曲谱用项目自己的 `midi.load` 试载、中文字体走 `render.chinese_font`、可选摄像头探测）；`check_camera()` 的 opener/clock 可注入 |
+| `src/app/main.py` | 改 | 新增 `--version` / `--selfcheck` / `--camera`，与启动模式放进同一个互斥组；两条命令**不开窗口、不初始化摄像头**，退出码 0 全通过 / 1 有失败；GUI 相关 import 移到启动分支里 |
+| `Start-Piano.bat` | 改 | 参数透传：`"%~dp0runtime\python.exe" -E -s -B -m src.app.main %*`（原来 `%*` 丢失，用户加不了任何参数）；保留 `pushd`/`if errorlevel 1 pause`/`popd` |
+| `SelfCheck.bat` | 新增 | 直接调 python 跑 `--selfcheck` 再 `pause`（不走 `Start-Piano.bat`，避免它那个条件 pause 卡住非交互调用） |
+| `tools/night/make_release.py` | 新增 | 组装可发布目录：`--base`（默认自动探测原始便携版）/`--out`/`--zip`/`--no-runtime`/`--force`；写 `build_info.json`（实算文件数与字节数）；三道校验（关键文件、无字节码残留、数字对得上），任一不过就删掉半成品并非零退出 |
+| `tests/test_build_info.py` | 新增 | 14 项：三种 `build_info.json` 形态（有/无/坏）、git 探测注入、`describe()` 不出现 `None`、`probe_git` 在非 git 目录不抛 |
+| `tests/test_release.py` | 新增 | 29 项：组装/统计/排除项/覆盖策略/半成品清理、`.bat` 的 `%*`+ASCII+CRLF、自检表在"干净根/空根"下的通过失败分布、假相机三条失败路径、退出码、`--version` 输出 |
+| `README.md` / `README.txt` / `tools/night/README.md` | 改 | 写清两条诊断命令、`Start-Piano.bat` 的参数透传、以及"工作副本要自己组发布目录" |
+
+### 6.3 依据
+
+- **自检项从哪儿来**：全部对应真机上确实会出现的失败——便携版最怕"双击没反应"，成因就那几处
+  （Python 版本、依赖缺失、模型没拷全、配置被改坏、系统缺中文字体）。所以每一项都写成
+  "失败时告诉用户下一步干什么"，而不是打印 traceback。
+- **曲谱检查复用 `src/core/audio/midi.py` 的 `load()`**：那份载入代码里有 velocity 0 的 note_on、
+  变速点、伴奏轨取舍等坑，自检要验的是"项目这套代码在这台机器上能不能跑"，不是自己写个解析器。
+- **字体检查复用 `src/app/render.py:chinese_font()`**：界面渲染就靠它，缺字体是真会崩。
+- **摄像头沿用 `CameraCapture`**（与 App 同一套"多分辨率多后端依次试"的打开逻辑），但只
+  `read()` 一帧就 `close()`，5s 上限，不落盘、不推理。
+- **`.bat` 只写 ASCII + CRLF**：cmd 里 UTF-8 中文会乱码，LF 行尾会让 `if errorlevel` 失灵；
+  中文提示一律由 Python 打印。
+
+### 6.4 结果（都是本轮实跑，数字为实算）
+
+> 数字口径：①②的数字是**各次组装那一刻的快照**（含当时 `docs/` 里的文档正文，所以本节的
+> 文档字数一变，`docs` 那一栏就会差几十字节）。复跑命令在下面每一小节里，数字应能对上——
+> 对不上就是有了新改动，按新输出更新本节。
+
+**① `--no-runtime` 组装（`_output/release/VirtualPiano-1.1.0-win64`）**
+
+载荷 **93 个文件 / 1,423,212 字节**；目录合计 **94 个文件 / 1,423,458 字节**（含 `build_info.json` 246 字节）。
+顶层条目：assets 6/136,611、config 1/3,363、docs 6/573,346、fixtures 2/725、README.md 1/2,870、
+README.txt 1/543、scripts 9/59,792、SelfCheck.bat 1/282、src 43/409,499、Start-Piano.bat 1/244、tests 22/235,937。
+独立复核（PowerShell 直接数文件）：`files=94 bytes=1423458`，与工具自报一致。
+`build_info.json`：
+
+```json
+{"app": "纸上虚拟钢琴", "version": "1.1.0", "channel": "release", "platform": "win64",
+ "commit": "f43f666", "dirty": true, "built_at": "2026-12-09T02:13:51Z",
+ "file_count": 93, "bytes": 1423212, "with_runtime": false}
+```
+
+**② 完整组装（`--base` 指向 391MB 原始便携版 → `_output/release_full/VirtualPiano-1.1.0-win64`）**
+
+用时 **365.9s**。载荷 **7,279 个文件 / 409,594,649 字节**，目录合计 **7,280 / 409,594,898**。
+其中 `runtime` **7,185 个文件 / 400,352,332 字节**、`models` 1 / 7,819,105 —— 与原始便携版的
+`runtime/`（同样 7,185 / 400,352,332）**逐字节数目相等**，`runtime/python.exe` 与
+`models/hand_landmarker.task` 都在输出目录里。
+
+**③ 发布目录里真跑自检（用发布物自己的 `runtime\python.exe`，`-E` 屏蔽外部 PYTHONPATH）**
+
+```
+> cd _output\release_full\VirtualPiano-1.1.0-win64
+> .\runtime\python.exe -E -s -B -m src.app.main --version
+纸上虚拟钢琴 1.1.0 (release, commit f43f666, dirty, built 2026-12-09T02:19:32Z)
+仓库根：...\_output\release_full\VirtualPiano-1.1.0-win64
+配置：...\config\dev.json（存在）
+模型：...\models\hand_landmarker.task（存在，7.5 MB）   exit=0
+
+> cmd /c "Start-Piano.bat --selfcheck"      # 真跑批处理，验证 %* 透传
+纸上虚拟钢琴 1.1.0 (release, commit f43f666, dirty, built 2026-12-09T02:19:32Z)
+[OK]   Python 版本 —— 3.13.15（需要 ≥3.10）
+[OK]   numpy —— 2.5.5
+[OK]   cv2 —— 5.0.0
+[OK]   mediapipe —— 1.1.0
+[OK]   手部模型 —— models\hand_landmarker.task 7,819,105 字节
+[OK]   配置文件 —— config/dev.json 12 个顶层键
+[OK]   曲谱 —— 4 份 .mid 全部载入，共 364 个音符
+[OK]   中文字体 —— msyh.ttc
+自检通过：8 项全部 OK。      exit=0（耗时 6.35s）
+```
+
+**④ "没有 models/" 形态下的失败分支（退出码 1）**
+
+任务书假设开发副本里没有 `models/`；**实测并非如此**——`vp-night/models/hand_landmarker.task`
+存在（7,819,105 字节，前几轮跑真 MediaPipe 时留下的副本，gitignore 挡住不入库）。所以
+`vp-night` 里 8 项全通过、退出 0（耗时 2.8s）。失败分支改用 `--no-runtime` 组装出来的目录实测
+（它就是"有代码、没有 models/"的形态）：
+
+```
+> cd _output\release\VirtualPiano-1.1.0-win64
+> <便携版 python> -X utf8 -m src.app.main --selfcheck
+[OK]   Python 版本 / numpy / cv2 / mediapipe ...（同上一屏）
+[失败] 手部模型 —— models\hand_landmarker.task 缺失。目录里没有 models/hand_landmarker.task：
+       工作副本不含它（.gitignore 排除 models/），发布目录也不能用 make_release --no-runtime 组装；
+       或先跑 scripts/fetch_models.py
+[OK]   配置文件 / 曲谱 / 中文字体
+自检未通过：1 项失败 / 共 8 项，逐项见上。
+摄像头这一项默认跳过；要真探一次加 --camera（会读到一帧就释放，不落盘）。   exit=1
+```
+
+> **修订（主 Agent 验收时）**：上面这段是当时的原文。验收时发现那句提示语把
+> "全新克隆的仓库没有 models/" 说成了"工作副本不含它"——与本轮自己的实测结论（④ 开头那句）
+> 自相矛盾，已改为"全新克隆的仓库不含它（.gitignore 排除 models/），用 `make_release --no-runtime`
+> 组装的目录也没有；先跑 `scripts/fetch_models.py`，或直接用 `make_release` 从原始便携版拷贝模型"。
+> 原文保留在此，便于对照。
+
+**⑤ 一个被实测推翻的取舍：`runtime/` 里的 `.pyc` 不能删**
+
+最初按"排除 `__pycache__`/`*.pyc`"一刀切，连内嵌运行时的 526 个 `.pyc`（14,232,713 字节）也删了。
+同一条 import 微基准（`import json, logging, numpy, cv2, mediapipe`，本机前后相邻两分钟、同一份代码）：
+
+| 运行时 | 耗时 |
+| --- | --- |
+| 原始（带 `.pyc`） | **2.04s** |
+| 删掉 `.pyc` 后 | **3.79s** |
+
+批处理用的是 `-B`（永不写回字节码缓存），所以这笔钱每次启动都要重付。同一发布目录里
+`--selfcheck` 的墙钟时间也从 15.6s（删过 `.pyc` 的那次）降到 6.35s（原样带 `.pyc`）——
+15.6s→6.35s 里还混着首次冷读磁盘，只能算量级；上面 2.04/3.79 是受控对照。
+现行规则：**只删本仓库源码的字节码，运行时目录原样拷**；校验函数也据此放过 `runtime/`。
+
+**⑥ 全量测试**：22 个文件 / **227 项全绿**（基线 184 + 新增 43：`test_build_info.py` 14 项、
+`test_release.py` 29 项），逐文件 `Ran N ... OK` 汇总，无一失败。
+
+### 6.5 边界（下一步的入口）
+
+- **摄像头探测只做了注入式验证**：`--camera` 的默认实现（真开一次 `CameraCapture`）**没有在本机真跑**
+  ——用户就在机器旁边，夜间任务不许点亮摄像头。三条失败路径（读不到帧/打不开/超 5s）与成功路径都用
+  假相机 + 假时钟钉住了，但"真机能打开并读到一帧"**待真机复验**。
+- **真实 GUI 没有起过**：`--version`/`--selfcheck` 都是无窗口命令；发布目录里双击 `Start-Piano.bat`
+  （不带参数）会开窗口+摄像头，本轮没做，属于"待真机复验"。
+- **`--zip` 只在代码量级跑过**：`--no-runtime --zip`（→ `_output/release_zip/`）实跑通过，
+  zip 里 94 个条目、535,504 字节，解压后顶层目录是 `VirtualPiano-1.1.0-win64/`；
+  390MB 那份完整 zip 没打（要再压几分钟，且本机没有第二台机器可验证"解压即用"）。
+- **`--base` 自动探测只验证了默认那一条路径**：`BASE_CANDIDATES` 里第一个是相对工作副本的
+  `../_v7_extract/...`，本机恰好命中；换机器要显式传 `--base`（探测不到时给的就是这条中文提示）。
+- **`build_info.json` 里 `dirty: true` 是如实记录**：本轮改动按要求没有提交，工作区确实是脏的；
+  主 Agent 提交后重跑一次组装即可得到 `dirty: false`。
+- **`_output/release_full/`（约 391MB）暂时留在盘上**：它是"能双击的发布物"证据，`_output/` 已 gitignore，
+  随时可删（删掉后重跑 `python -m tools.night.make_release --out _output\release_full` 约 7 分钟）。
+
+### 6.6 下一步（按优先级）
+
+1. 真机跑一次 `SelfCheck.bat`（含 `--camera`），确认摄像头那一行的真实输出与 5s 上限是否合适；
+2. 双击 `Start-Piano.bat` 验一次 GUI 冷启动（这轮只验了无窗口命令）；
+3. 打一次 zip 并在**另一台机器**上解压运行（验证"没有 Python 环境也能跑"这条承诺）；
+4. 把 `build_info.json` 的 `commit/dirty` 接到界面的"关于"里，让用户截图时自带版本信息。
