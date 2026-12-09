@@ -130,15 +130,28 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `latency_study.py` | 离线评估“对齐节拍”的偏移估计器：回收精度 / 人类抖动 / 离群鲁棒性 / 少样本，四组各 200 次试验，固定种子 | python -m tools.night.latency_study |
 | `offline_eval.py` | 录屏端到端评测：跑完整 `PianoSession`，出规模与解码 / 帧层 / 槽位稳定性 / 事件 / 帧预算五组数字，写 `_output/offline_eval.json` | python -m tools.night.offline_eval |
 | `frame_profile.py` | 每帧开销剖析：按 App 的帧循环拆 9 个阶段分别计时（`read`/`pre`/`infer`/`post`/`smooth`/`depth`/`other`/`overlay`/`preview`），背靠背多次取中位数，出 p50/p95/p99 与占比、前 3 热点，写 `_output/frame_profile.json`；`--fingerprint A B` 对账两份 `offline_eval.json` 的行为指纹；`--tradeoff`（默认不开）另跑「缩小推理 / 隔帧推理 vs 现状」的时延–质量实验，写 `_output/frame_tradeoff.json` | python -m tools.night.frame_profile |
+| `smooth_check.py` | 平滑器两个最小实验：**静态手 30 帧后 x 是否收敛到输入**、**单点突变是否只影响自己**。输入是 `fixtures/real_hand_frame.json`（录屏第 695 帧的真实 21 点），偏差同时换算成 px / mm / 白键，写 `_output/smooth_check.json`。判据只看因果明确的真值，不看抖动统计 | python -m tools.night.smooth_check |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
-| `run_all.py` | 一键复跑：26 个测试文件 + 7 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析，最后打印可对账的摘要 | python -m tools.night.run_all |
+| `run_all.py` | 一键复跑：27 个测试文件 + 7 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析，最后打印可对账的摘要 | python -m tools.night.run_all |
 
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
 `session_compare.json`、`partial_calib.json`、`keymap_audit.json`、`real_hand_check.json`、
 `live_check.json`、`offline_eval.json`、`frame_profile.json`、`latency_study.json`、
-`pages/*.png`、`taps_*.json`、
+`smooth_check.json`、`pages/*.png`、`taps_*.json`、
 `release/VirtualPiano-<版本>-win64/`（发布目录）。
+
+## `smooth_check.py` 的口径（数字进报告前先看这段）
+
+| 项目 | 定义 |
+| --- | --- |
+| 输入 | `fixtures/real_hand_frame.json` = 录屏 `taps_20261209-000321.mp4` 第 695 帧的真实 21 点（score 0.9998、visibility 全 0.9998）。不用合成手，是为了"输入真值"本身没有建模假设 |
+| 实验 A | 同一组点连喂 30 帧。静止输入 ⇒ 输出必须收敛到输入。判据：非拇指点 \|Δx\| < 0.1px（0.1px = 2.17e-4 归一化）。拇指按 `thumb_median_window=1` 不做中值，不参与判据 |
+| 实验 B | 30 帧静止喂到收敛 → 只让 5 号点 x 跳 0.1（1 帧）→ 再 10 帧静止。判据：4/6 号邻居与其余无关点的 max\|Δx\| < 1e-6。**这一条没有"手姿依赖"，是纯粹的"窗口里装的是不是同一个点"** |
+| px | = 归一化 x × 460（输入那帧录屏的宽度） |
+| mm / 键 | 走这段录屏自己的标定：键床纸面宽 352.5mm，在 460×252 里横向占 171.447px ⇒ 0.48637 px/mm。白键 23.5mm、黑键 13.7mm（`config/dev.json` 的 `keyboard_paper`）。标定由 `offline_eval.calibrate_from_video` 给出（四角标、残差 2.365mm），`_check_scale()` 每次跑都把这条换算再验一遍（不一致会写进 `scale.consistency`） |
+| 退出码 | 两个实验都过才 0。所以它可以直接当"中值历史必须按点分"的回归门 |
+
 
 ## `frame_profile.py` 的口径（数字进报告前先看这段）
 

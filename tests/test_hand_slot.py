@@ -256,12 +256,23 @@ class SmootherSlotTest(unittest.TestCase):
         self.assertEqual(set(smoother.smoother._filters), {"h0", "h1"})
 
     def test_without_slot_the_points_collapse(self) -> None:
-        """对照：没有槽位时两只手共用一套滤波状态，点会被拉到一起。"""
+        """对照：没有槽位时两只手共用一套滤波状态，点会被拉到一起。
+
+        塌陷的方向要按实际情况写：帧内两只手共用 `_prev` 和同一批 OneEuro 实例，
+        而后一只手的 `dt` 恰为 0（同帧同一 ts），于是**运动的那只手**直接沿用静止手
+        这一帧的输出——B 被拖到 A 的 0.30，A 自己不动。
+
+        这条以前断言的是"静止的 A 被带偏"，那其实是中值历史按手存放（把上一帧
+        18/19 号点混进本帧 0/1 号点）的副产物，是另一个 bug；中值历史改成按
+        (手, 关键点) 分开后就没了。塌陷本身仍然存在，只是要看被拖走的那一侧。
+        """
         out, smoother = _smoother_run(None, None)
         still = out.hands[0].landmarks[:, 0]
         moving = out.hands[1].landmarks[:, 0]
-        self.assertGreater(float(np.max(np.abs(still - 0.30))), 0.1,
-                           msg=f"没有槽位时本应被带偏：{still[:4]}")
+        # 运动的那只手被拽到静止手的位置：0.60/0.70 → 0.30
+        self.assertLess(float(np.max(np.abs(moving - 0.30))), 1e-6,
+                        msg=f"没有槽位时运动手本应被拖到 0.30：{moving[:4]}")
+        self.assertGreater(float(np.max(np.abs(moving - 0.65))), 0.3)
         self.assertLess(float(np.min(np.abs(still - moving))), 0.05)
         # 回退路径：状态 key 就是 handedness
         self.assertEqual(set(smoother.smoother._filters), {"Left"})

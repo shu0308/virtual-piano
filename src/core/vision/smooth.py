@@ -129,6 +129,8 @@ class LandmarkSmoother:
        结果 x 没压住、y 又被拖慢。
     2. **x 方向 3 帧中值**：MediaPipe 偶尔会单帧跳 10~20px，OneEuro 对这种
        孤立尖峰不敏感。先用中值把尖峰剔掉，再做 OneEuro。
+       中值的历史必须是**同一个关键点跨帧**的序列——这一点见 `_history` 的注释，
+       写成「逐关键点循环里往同一个 deque 里 append」就变成了空间中值，是错的。
     3. **单帧最大位移钳制**：物理上 30~60fps 内指尖不可能瞬移超过画面 18%，
        超过就按最大步长截断，防止一次误检把滤波状态带跑偏。
     4. **断流重置**：手离开画面超过 reset_after_s，旧的滤波状态已经没有意义；
@@ -169,7 +171,17 @@ class LandmarkSmoother:
         self.thumb_median_window = max(1, int(thumb_median_window))
         self._filters: dict[str, tuple[list[OneEuroFilter], list[OneEuroFilter]]] = {}
         self._prev: dict[str, np.ndarray] = {}
-        self._history: dict[str, deque[np.ndarray]] = {}
+        # 中值历史的键是 **手**，每个值是一张「21 个关键点各自一条 deque」的表。
+        #
+        # 为什么必须按 (手, 关键点) 分开存：
+        # 中值滤波的前提是窗口里装的是「同一个量在不同时刻的取值」。同一个 deque
+        # 如果在 21 点的循环里每点 append 一次，那么对 i>=2 来说，窗口里装的是
+        # **同一帧里 i-2 / i-1 / i 三个相邻关键点**的 x——它们长在手指的不同关节
+        # 上（实测相邻关节的 x 能差 0.02~0.05），中值于是把指尖的 x 拉向旁边那个
+        # 关节，i<2 时还要混进上一帧尾巴（18、19 号点）。结果不是「去掉尖峰」，
+        # 而是「把整只手的键位横向拉偏」，且单帧尖峰照样能穿过窗口污染 5/6/7 号点。
+        # 所以历史只能按点分：每个点一条 deque，每帧对这个点 append 一次。
+        self._history: dict[str, list[deque[float]]] = {}
         self._last_t: dict[str, float] = {}
 
     def reset(self) -> None:
@@ -213,21 +225,25 @@ class LandmarkSmoother:
         fx, fy = self._ensure(key)
         lm = np.asarray(hand.landmarks, dtype=np.float64)
         vis = np.asarray(hand.visibility, dtype=np.float64)
-        history = self._history.get(key)
-        if history is None:
-            history = deque(maxlen=self.median_window)
-            self._history[key] = history
+        histories = self._history.get(key)
+        if histories is None:
+            # 拇指用 thumb_median_window、其余点用 median_window；窗口为 1 的 deque
+            # 里只有一个数，中值就是它本身，因此「不做中值」= maxlen 1，无需另开分支。
+            histories = [
+                deque(maxlen=(self.thumb_median_window if index in THUMB_LANDMARKS
+                              else self.median_window))
+                for index in range(21)
+            ]
+            self._history[key] = histories
 
         filtered = np.empty_like(lm)
         for i in range(21):
-            history.append(lm[i, :2].copy())
+            # 每帧每个点只 append 一次，窗口里装的才是这个点最近 N 帧的 x。
+            histories[i].append(float(lm[i, 0]))
             # x：先中值去尖峰，再 OneEuro；y：直接 OneEuro，保留敲击速度。
             # 拇指默认不做 3 帧中值（thumb_median_window=1）：中值会额外滞后一帧，
             # 而拇指本来就因为摆动大而更容易“拖尾”。
-            if i in THUMB_LANDMARKS and self.thumb_median_window <= 1:
-                mx = float(lm[i, 0])
-            else:
-                mx = float(np.median([p[0] for p in history]))
+            mx = float(np.median(list(histories[i])))
             filtered[i, 0] = fx[i].call_scalar(mx, ts)
             filtered[i, 1] = fy[i].call_scalar(float(lm[i, 1]), ts)
             filtered[i, 2] = lm[i, 2]  # z 不参与键位/敲击判定，保持原值
