@@ -112,13 +112,19 @@ class PianoSession:
             pixels = np.column_stack([xs * width, hand.landmarks[:, 1] * height])
             desk = self.calibration.to_desk(pixels)
             side = str(hand.handedness)
+            # 槽位（本帧第几只，h0/h1…）：双手被标成同一侧时，它是把两只手的
+            # “按手记忆”分开的唯一依据。没有槽位（老调用方构造的 Hand）时退回手别，
+            # 键与改动前完全一致。
+            slot = getattr(hand, "slot", None)
+            state_key = str(slot) if slot else side.lower()
             score = float(getattr(hand, "score", 1.0) or 1.0)
             # 3D 世界坐标 → 五指下压深度（毫米）。与机位角度无关，是主口径；
             # 拿不到（老模型/异常帧/手别置信度过低）时给出空字典，逐点退回图像口径。
             depths = {}
             if self.depth_source != "image" and score >= 0.35:
-                depths = self._depth.depths(getattr(hand, "world", None), side, frame.ts)
-            self.last_depths.update({(side.lower(), finger): value
+                depths = self._depth.depths(getattr(hand, "world", None), side, frame.ts,
+                                            slot=slot)
+            self.last_depths.update({(state_key, finger): value
                                      for finger, value in depths.items()})
             self.last_depth_channel = "world" if depths else "image"
             points = []
@@ -130,7 +136,7 @@ class PianoSession:
                 depth_scale = 1.0
                 press_mm = None
                 if finger is not None:
-                    tracker_key = (side.lower(), finger)
+                    tracker_key = (state_key, finger)
                     last_key = self._last_tip_key.get(tracker_key)
                     # 键位滞回：指尖压在两键交界处时，只要还没离开上一个键
                     # 外扩 hysteresis_mm 的范围，就继续算上一个键，避免左右乱跳。
@@ -153,7 +159,7 @@ class PianoSession:
                         press_mm,
                     )
                 )
-            hands.append(Hand(points, side, score=score))
+            hands.append(Hand(points, side, score=score, slot=slot))
         motion = HandFrame(frame.ts - self.epoch, hands, frame.interpolated)
         results = []
         for tap in self.detector.process(motion):

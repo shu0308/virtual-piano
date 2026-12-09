@@ -62,8 +62,11 @@ class _Press:  # 一次进行中的按压过程
 class _Tracker:  # 指尖跟踪状态
     """单个 (手, 手指) 的跨帧跟踪器。"""
 
-    hand: str  # 左手或右手
+    hand: str  # 左手或右手（解剖学手别，事件里要显示它）
     finger: str  # 手指名称
+    # 这只手在本帧的槽位（h0/h1…）。跟踪器的 key 用槽位，`hand` 仍保留手别：
+    # 双手被标成同一侧时，只有槽位能把两只手的跟踪器分开。
+    slot: str | None = None
     rest_y: float | None = None  # 指尖静止时的纵坐标（基线），首次出现时初始化
     last_t: float | None = None  # 最近一次有效样本的时刻，用于算速度
     last_depth: float | None = None  # 最近一次有效样本的深度（毫米）
@@ -119,11 +122,16 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             return []  # 整帧不可信，不作为敲击证据
         events: list[TapEvent] = []  # 收集本帧的敲击事件
         for hand in frame.hands:  # 遍历本帧检测到的每一只手
+            # 跟踪器的 key 取**槽位**（有的话）：两只手被标成同一侧时，只按 side 取 key
+            # 会让它们共用一套基线/速度/按压状态，同名手指互相抑制，一次下压都出不来。
+            # 没有槽位时 key 就是 side，行为与改动前一致。
+            slot = getattr(hand, "slot", None)
+            key = slot or hand.side
             # 只遍历启用集合里的手指；每根手指各自维护独立的基线/深度状态，
             # 因此食指按下后换中指，也能从各自的状态机里正确产生事件。
             for finger in self._active_fingers:
                 tip = hand.landmarks[TIP_INDEX[finger]]  # 取出该手指的指尖关键点
-                tracker = self._get_tracker(hand.side, finger)  # 取出或创建跟踪器
+                tracker = self._get_tracker(key, finger, side=hand.side, slot=slot)
                 event = self._update_tracker(tracker, frame.timestamp, tip)  # 更新状态机
                 if event is not None:  # 本次更新产生了一次敲击
                     events.append(event)  # 收集事件
@@ -137,14 +145,17 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         真实和弦通常不会让 3 根以上指尖在同一两帧内一起越过进入阈值；
         而手掌拍下去时全部指尖一起下沉，会把一次动作拆成好几声。这里按手分组，
         达到 ``palm_press_fingers`` 且时间跨度不超过两帧的事件只留一个。
+
+        分组按 (手别, 槽位)：两只手被标成同一侧时只按手别分组，会把两只手的
+        和弦并成一组、只留一个音。没有槽位时分组键与改动前等价。
         """
         threshold = int(getattr(self._config, "palm_press_fingers", 3))
         if threshold <= 1 or len(events) < threshold:
             return events
         window = 2.0 * float(getattr(self._config, "frame_dt_hint", 1.0 / 30.0))
-        by_hand: dict[str, list[TapEvent]] = {}
+        by_hand: dict[tuple[str, str | None], list[TapEvent]] = {}
         for event in events:
-            by_hand.setdefault(event.hand, []).append(event)
+            by_hand.setdefault((event.hand, event.slot), []).append(event)
         kept: list[TapEvent] = []
         for group in by_hand.values():
             if len(group) >= threshold and max(e.t_down for e in group) - min(
@@ -189,17 +200,23 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
     # 内部：跟踪器生命周期
     # ------------------------------------------------------------------
 
-    def _get_tracker(self, side: str, finger: str) -> _Tracker:  # 取出或创建跟踪器
-        """按 (手, 手指) 取跟踪器，不存在则新建。"""
-        key = (side, finger)  # 字典键
-        tracker = self._trackers.get(key)  # 尝试取出已有跟踪器
+    def _get_tracker(self, key: str, finger: str, side: str | None = None,
+                     slot: str | None = None) -> _Tracker:  # 取出或创建跟踪器
+        """按 (手 key, 手指) 取跟踪器，不存在则新建。
+
+        `key` 有槽位时是槽位（h0/h1…），否则就是手别；`side` 是解剖学手别，只用来填
+        跟踪器与事件里的 `hand`/`slot` 字段，不参与 key。
+        """
+        tracker_key = (key, finger)  # 字典键
+        tracker = self._trackers.get(tracker_key)  # 尝试取出已有跟踪器
         if tracker is None:  # 第一次看到这个指尖
             tracker = _Tracker(  # 新建跟踪器
-                hand=side,
+                hand=side or key,
                 finger=finger,
+                slot=slot,
                 warmup=self._config.baseline_warmup_frames,  # 先观察几帧再判定
             )
-            self._trackers[key] = tracker  # 登记到字典
+            self._trackers[tracker_key] = tracker  # 登记到字典
         return tracker  # 返回跟踪器
 
     def _log(self, message: str) -> None:  # 诊断日志（默认关闭）
@@ -482,6 +499,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             peak_depth=press.depth_peak,  # 最大深度
             peak_velocity=press.velocity_peak,  # 最大下压速度
             confidence=confidence,  # 综合可信度
+            slot=tracker.slot,  # 手的槽位（同侧双手去重要用）
         )
 
     def _abort(self, tracker: _Tracker, now: float) -> None:  # 丢弃当前按压

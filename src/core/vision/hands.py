@@ -128,6 +128,9 @@ class HandTracker:
         result = self._landmarker.detect_for_video(mp_image, ms)
         hands: list[Hand] = []
         world_hands = list(getattr(result, "hand_world_landmarks", []) or [])
+        # 槽位按**本帧序号**赋（h0/h1…）：不承诺跨帧身份跟踪，只保证同一帧里两只手
+        # 不同槽位。下游据此把“按手记忆”的状态分开——MediaPipe 会把两只手都标成
+        # 同一侧，只靠 handedness 分不开。顺带用 index 取对应的世界坐标。
         for index, (landmarks, categories) in enumerate(zip(result.hand_landmarks,
                                                             result.handedness)):
             arr = np.array(
@@ -167,7 +170,7 @@ class HandTracker:
                 world = np.array(
                     [[lm.x, lm.y, lm.z] for lm in world_hands[index]], dtype=np.float32)
             hands.append(Hand(landmarks=arr, handedness=label, visibility=vis,
-                              score=score, world=world))
+                              score=score, world=world, slot=f"h{index}"))
         return hands
 
     def detect_frame(self, bgr, ts: float = 0.0):

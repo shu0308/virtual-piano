@@ -22,12 +22,12 @@
 - `world_rate`：检出手里带 MediaPipe 世界坐标（`Hand.world`）的占比。
 - `depth_rate`：世界坐标能算出五指下压深度的手占比（掌长须落在 MIN_PALM_MM~MAX_PALM_MM
   内、深度不过界）。区间本身在 `src/core/vision/depth.py`，这里不重复写死数字。
-- `palm_jump`：**同一只手**（按 `handedness` 分）相邻两帧的掌长变化率
-  `|palm_t − palm_{t−1}| / palm_{t−1}` 的分布，只在两帧**都有世界坐标**且间隔
+- `palm_jump`：**同一只手**（按 `Hand.slot` 分，没有槽位时退回 `handedness`）相邻两帧的
+  掌长变化率 `|palm_t − palm_{t−1}| / palm_{t−1}` 的分布，只在两帧**都有世界坐标**且间隔
   ≤ `vision.world_depth_gap_s` 时计。单位是**百分比**（p99=34.8 表示 34.8%）。
   它是 `PalmDepthEstimator` 那道“帧间掌长跳变门”（`vision.world_depth_max_jump`）
   的**输入分布**：门就该开在这条分布的 p99 之上，而不是凭感觉挑一个数。
-  与门同一把钥匙（按 handedness 分），所以“换手”也会体现成一次大跳变——这正是要看到的。
+  与门同一把钥匙（同样按槽位分），所以“换手”也会体现成一次大跳变——这正是要看到的。
 - `ms_detect / ms_smooth`：每帧均值；`ms_depth`：**只统计有手的帧**的均值。
 
 两种数据源
@@ -140,7 +140,7 @@ class LiveStats:
     ms_depth: list[float] = field(default_factory=list)
 
     def note_palms(self, palms_by_side, ts: float) -> None:
-        """按 `handedness` 配对相邻两帧的掌长，记一次变化率。
+        """按“同一只手”（槽位优先，无槽位时手别）配对相邻两帧的掌长，记一次变化率。
 
         只收**两次都有世界坐标**、间隔 ≤ `jump_gap_s`、且两次掌长都为正的配对：
         断流/换手之后的前一帧没有“上一帧”可比，硬算会把换手当成崩坏。
@@ -455,11 +455,15 @@ def _observe_frame(stats: LiveStats, tracker: HandTracker, smoother: VisionSmoot
             if world is None:
                 continue
             with_world += 1
+            # 与 `PalmDepthEstimator` 用**同一把钥匙**：槽位优先，没有槽位才退回手别。
+            # 否则这里测出来的掌长跳变分布与门实际上看到的不是同一个口径。
+            slot = getattr(hand, "slot", None)
+            hand_id = str(slot) if slot else str(hand.handedness)
             # MediaPipe 世界坐标单位是米，`palm_size_mm` 要毫米。
             palm = palm_size_mm(world * 1000.0)
             palms.append(palm)
-            palms_by_side.append((hand.handedness, palm))
-            if estimator.depths(world, hand.handedness, ts):
+            palms_by_side.append((hand_id, palm))
+            if estimator.depths(world, hand.handedness, ts, slot=slot):
                 with_depth += 1
         ms_depth = (time.perf_counter() - started) * 1000.0
 

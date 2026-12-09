@@ -39,6 +39,13 @@ class Hand:
     world: (21, 3) float32，**以手为中心的米制 3D 坐标**（MediaPipe 的
            hand_world_landmarks）。它不含相机投影，与机位角度无关，是判断
            “手指是否蜷曲下压”最干净的一层信号；老版本/异常帧可能为 None。
+    slot: 这一帧里“第几只手”的稳定标识（"h0"/"h1"…），由 HandTracker.detect 按帧内
+           序号赋。双手/双人场景 MediaPipe 会把两只手标成同一侧（实测录屏出现过
+           Left+Left），而下游所有“按手记忆”的状态（平滑滤波、掌长门限与滞回、键位
+           滞回、指尖跟踪器）原先都以 handedness 作 key——两只同侧的手会共用同一份
+           状态。以 slot 作 key 后它们天然分开。单只手且手别标签不变时，行为与没有
+           slot 时逐帧一致（录屏 20s 实测：平滑输出最大坐标差 0）。为 None 表示
+           “没有槽位”，下游退回 handedness。
     """
 
     landmarks: np.ndarray
@@ -46,6 +53,7 @@ class Hand:
     visibility: np.ndarray = field(default_factory=lambda: np.ones(21, dtype=np.float32))
     score: float = 1.0
     world: np.ndarray | None = None
+    slot: str | None = None
 
     def __post_init__(self) -> None:
         self.landmarks = np.asarray(self.landmarks, dtype=np.float32)
@@ -66,6 +74,17 @@ class Hand:
 
     def tip(self, finger: str = "index") -> np.ndarray:
         return self.point(FINGER_TIPS[finger])
+
+
+def hand_key(hand) -> str:
+    """“按手记忆”的状态 key：有槽位用槽位，没有就退回 handedness。
+
+    下游凡是按手维护长期状态的地方（平滑滤波、掌长滞回、键位滞回…）都必须走这个
+    函数取值，否则两只被标成同一侧的手会共用一份状态。`getattr` 是为了让鸭子类型的
+    手（单测里构造的假对象）也能用；没有槽位的老路径返回值与改动前完全相同。
+    """
+    slot = getattr(hand, "slot", None)
+    return str(slot) if slot else str(hand.handedness)
 
 
 @dataclass

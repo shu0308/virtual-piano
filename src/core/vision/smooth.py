@@ -24,7 +24,7 @@ from collections import deque
 
 import numpy as np
 
-from .schema import FINGER_TIPS, Hand, HandFrame  # noqa: F401
+from .schema import FINGER_TIPS, Hand, HandFrame, hand_key  # noqa: F401
 
 # 拇指链（腕点之外）的四个关键点。拇指横向摆幅大、常被手掌遮挡，
 # 用默认的强平滑会明显滞后，单独给一组更“跟手”的滤波参数。
@@ -165,7 +165,9 @@ class LandmarkSmoother:
         return self._filters[key]
 
     def update(self, hand: Hand, ts: float) -> Hand:
-        key = hand.handedness
+        # 按“槽位→手别”取 key：两只手被标成同一侧时必须各有一套滤波器，
+        # 否则它们的点会被同一个 OneEuro 状态拉在一起（静止的那只被拖得来回晃）。
+        key = hand_key(hand)
         last_t = self._last_t.get(key)
         # 手消失太久：旧状态全部作废，避免重新出现时沿旧轨迹"瞬移"
         if last_t is not None and float(ts) - last_t > self.reset_after_s:

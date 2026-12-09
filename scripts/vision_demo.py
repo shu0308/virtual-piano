@@ -164,7 +164,10 @@ class FingertipFocus:
             return None
         tips = []  # (手下标, 手指名, 键号, x, y, 相对深度)
         for hand_index, hand in enumerate(hand_frame.hands):
-            side = str(getattr(hand, "handedness", "")) or f"hand{hand_index}"
+            # 基线与键缝滞回都按“同一只手”记忆：槽位优先，没有槽位才退回手别。
+            # 双手被标成同一侧时只按手别取 key，两只手会共用一套基线，画面会来回跳。
+            side = (str(getattr(hand, "slot", None) or "")
+                    or str(getattr(hand, "handedness", "")) or f"hand{hand_index}")
             for finger in self._fingers:
                 landmark = FINGER_TIPS[finger]
                 x = float(hand.landmarks[landmark, 0]) * width

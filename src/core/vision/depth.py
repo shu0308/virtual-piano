@@ -312,9 +312,17 @@ class PalmDepthEstimator:
         self._last_palm[side_key] = palm
         return None
 
-    def depths(self, world, side: str, ts: float) -> dict[str, float]:
-        """返回 {手指: 深度毫米}。`world` 为 (21,3) 的米制坐标；不可用时返回 {}。"""
+    def depths(self, world, side: str, ts: float, *, slot: str | None = None) -> dict[str, float]:
+        """返回 {手指: 深度毫米}。`world` 为 (21,3) 的米制坐标；不可用时返回 {}。
+
+        `slot` 是这一帧里“第几只手”的稳定标识（见 `vision.schema.Hand.slot`）。本方法
+        所有“按手记忆”的状态——掌心方向、掌长滞回、帧间跳变基准、深度平滑——都以
+        `slot or side` 为 key：两只手被标成同一侧时，只有槽位能把它们分开，否则一只手的
+        90mm 会成为另一只 130mm 的跳变基准，被 `bad_shape` 一直拒。不传 slot 时退回
+        `side`，行为与改动前逐帧一致。
+        """
         self.advance(ts)
+        side_key = str(slot) if slot else str(side)
         if world is None:
             return self._reject("no_world", world_present=False)
         arr = np.asarray(world, dtype=np.float64)
@@ -325,7 +333,7 @@ class PalmDepthEstimator:
         if not np.isfinite(palm):
             return self._reject("bad_shape", world_present=False)
         # 到这里才算“这一帧拿到了世界坐标”——下面的拒绝都是“有但被门控拒了”。
-        reason = self._palm_gate(str(side), palm, ts)
+        reason = self._palm_gate(side_key, palm, ts)
         if reason is not None:
             return self._reject(reason, world_present=True)
         raw = raw_depths_mm(arr_mm)
@@ -340,7 +348,6 @@ class PalmDepthEstimator:
             return self._reject("depth_outlier", world_present=True)
         # 掌心方向：静止时五指同号。信号够强才更新符号，否则沿用上一次。
         # 均值的输入用**排掉异常指之后**的读数，免得一根崩掉的手指把整只手翻号。
-        side_key = str(side)
         mean = float(np.mean(list(kept.values())))
         current = self.sign.get(side_key, 0.0)
         if abs(mean) > 1.5 or current == 0.0:

@@ -41,6 +41,10 @@ class Hand:
     side: str
     score: float = 1.0
     interpolated: bool = False
+    # 这一帧里“第几只手”的稳定标识（h0/h1…），由 A 侧 `HandTracker.detect` 按帧内序号赋。
+    # 双手被标成同一侧时（MediaPipe 实测会这样），侧别不足以区分两只手，跟踪器/去重
+    # 必须以槽位为 key；为 None 表示没有槽位，下游退回 side，行为与改动前一致。
+    slot: str | None = None
 
     def __post_init__(self):
         self.side = normalize_side(self.side)
@@ -76,6 +80,9 @@ class TapEvent:
     peak_depth: float
     peak_velocity: float
     confidence: float
+    # 事件来自哪只手的槽位（见 `Hand.slot`）。`hand` 仍是解剖学手别，供下游显示；
+    # 槽位只用于“同一只手”的内部去重（掌心下压抑制），不改变手别语义。
+    slot: str | None = None
 
     @property
     def duration(self):
