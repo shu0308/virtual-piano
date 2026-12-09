@@ -22,6 +22,21 @@ SCORE_SPRING_STIFFNESS = 300
 SCORE_SPRING_DAMPING = 10
 SCORE_PARTICLES = 8
 
+# --- 节拍器（第 18 轮）------------------------------------------------------
+# 40～200 拍/分：40 是"慢练一个音一个音掰"的下限，200 是这台琴的键位跨度上还能
+# 跟上的上限（再快，30fps 的摄像头连一个音都落不下来）。步进 5：旋钮式调法的
+# 常规粒度，40→200 一共 33 档，点击几次就能到目标值。
+METRONOME_MIN_BPM = 40
+METRONOME_MAX_BPM = 200
+METRONOME_STEP_BPM = 5
+METRONOME_DEFAULT_BPM = 100
+# 4/4：现在八首曲子都是 4/4（`SONGS` 只存每个音的拍数，没有拍号），所以固定
+# 4 拍一组；将来真要唱 3/4 的曲子，把拍号加进 `Song` 再把它传进来就行。
+METRONOME_BEATS_PER_BAR = 4
+# 一帧里最多补几拍。界面卡了一段（拖窗口、切页回来）时，攒下的拍**不补**：
+# 一帧里炸出十声嘀比漏掉这十拍更糟。超了就重新起拍（见 `Metronome.advance`）。
+METRONOME_MAX_CATCHUP = 2
+
 
 @dataclass(frozen=True)
 class Song:
@@ -50,6 +65,104 @@ SONGS = (
 )
 
 
+def clamp_bpm(value) -> int:
+    """把任意输入夹到 40～200，非数值退回默认值（配置读入与界面调档共用）。"""
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError):
+        return METRONOME_DEFAULT_BPM
+    return min(max(number, METRONOME_MIN_BPM), METRONOME_MAX_BPM)
+
+
+@dataclass(frozen=True)
+class Beat:
+    """一声嘀。"""
+
+    index: int      # 本次启动以来的第几拍（0 起，重音看它对小节取模）
+    accent: bool    # 是否小节第一拍
+    at: float       # **实际**发声时刻（帧时刻，秒），不是标称网格时刻
+
+
+@dataclass
+class Metronome:
+    """按界面帧推进的节拍器：不读时钟、不排线程、不在音频线程里排计划。
+
+    做法与理由跟 ``src/core/latency.py`` 的 ``BeatAlignment`` 完全一致：
+
+    * 标称网格是精确的 ``anchor + k * interval``，发声发生在**第一个越过它的帧
+      边界**上。所以每一声最多晚一帧（24ms，≤1 帧量化），但**不会累积漂移**——
+      某一声晚了，后面的拍仍然落在自己的标称时刻上；
+    * 时间由调用方每帧交给 :meth:`advance`，界面帧循环是唯一的节拍来源。放进
+      音频线程反而会多出一个时钟：声卡回调的频率与帧循环不同，两边一对不上，
+      "这一拍该在哪一帧闪"和"这一拍实际什么时候响"就分成两件事了。
+
+    默认关（``running=False``）：练习页的主语义是"跟着谱子弹"，节拍器是外加的
+    参考；默认开会让每个第一次进来的人都被嘀声带着走一遍。
+    """
+
+    bpm: int = METRONOME_DEFAULT_BPM
+    beats_per_bar: int = METRONOME_BEATS_PER_BAR
+    running: bool = False
+    beat: int = 0                       # 已发过几拍（单调递增，用来数小节）
+    fired_at: float | None = None       # 上一声的实际发声时刻，界面据此闪一下
+    _next_at: float = 0.0               # 下一拍的标称网格时刻
+
+    @property
+    def interval(self) -> float:
+        """一拍多少秒。"""
+        return 60.0 / self.bpm
+
+    def start(self, now: float) -> None:
+        """开：第一拍就在这一刻响，让人立刻听到速度。"""
+        self.running = True
+        self.beat = 0
+        self.fired_at = None
+        self._next_at = float(now)
+
+    def stop(self) -> None:
+        self.running = False
+        self.fired_at = None
+
+    def set_bpm(self, bpm: int, now: float) -> int:
+        """改速度：夹到 40～200，并从"这一刻 + 新间隔"重新排下一拍。
+
+        不重排也可以（下一拍仍按旧间隔到点），但那样调档之后要等满一个旧的
+        间隔才听得出变化；旋钮式节拍器都是"拨完就按新速度走"。
+        """
+        self.bpm = clamp_bpm(bpm)
+        if self.running:
+            self._next_at = float(now) + self.interval
+        return self.bpm
+
+    def reanchor(self, now: float) -> None:
+        """从这一刻重新起拍（不发这一拍）：不在练习页时用它，免得回来时补一串。"""
+        self._next_at = float(now) + self.interval
+
+    def advance(self, now: float) -> list[Beat]:
+        """推进到 ``now``，返回这一帧该响的拍（可能 0 声，最多 ``METRONOME_MAX_CATCHUP``）。"""
+        if not self.running:
+            return []
+        interval = self.interval
+        if now - self._next_at > METRONOME_MAX_CATCHUP * interval:
+            # 界面卡了一段（拖窗口、切页、主线程被别的活占住）：这段里的拍丢掉，
+            # 从这一帧重新起拍。补发只会得到一串挤在同一帧里的嘀声。
+            self._next_at = float(now)
+        fired = []
+        while self._next_at <= now:
+            fired.append(Beat(self.beat, self.beat % self.beats_per_bar == 0, float(now)))
+            self.beat += 1
+            self._next_at += interval
+        if fired:
+            self.fired_at = float(now)
+        return fired
+
+    def pulse(self, now: float) -> float:
+        """这一拍还剩多少"亮度"（1=刚响，0=已经过去了一整拍），给界面上的点用。"""
+        if not self.running or self.fired_at is None:
+            return 0.0
+        return min(1.0, max(0.0, 1.0 - (float(now) - self.fired_at) / self.interval))
+
+
 @dataclass
 class Attempt:
     correct_at: float | None = None
@@ -75,6 +188,13 @@ class PracticeRound:
         self.score = 0
         self.finished = False
         self.feedback = ""
+        # A-B 循环（第 18 轮）：A/B 都是"当前待弹音的下标"，None = 没设。
+        # `restart()` 是"重开这一局"，所以连 A/B 一起清掉——留着上一轮的区间
+        # 会让人以为新的一局一开始就只练那一小段。
+        self.loop_a: int | None = None
+        self.loop_b: int | None = None
+        self.looping = False
+        self.loop_count = 0        # 已经回到 A 几次（不重置 score，靠它说明涨分来源）
 
     def tap(self, event: TapEvent) -> None:
         if self.finished:
@@ -96,12 +216,73 @@ class PracticeRound:
             self.advance()
 
     def advance(self) -> None:
+        """进到下一个待弹音。
+
+        不开循环时与第 17 轮逐位一致（``index += 1``，走到末尾就 ``finished``）。
+        开了循环、且 B 已设：越过 B 的下一次推进回到 A，**不动** attempts / score，
+        只把 ``loop_count`` 加一——练琴的人要的是"A 到 B 反复弹"，不是每一圈重新
+        计分；但分数一直涨也需要一个说明它为什么会涨过总音数的东西。
+        """
         self.index += 1
-        if self.index == len(self.song.pitches):
+        if self.looping and self.loop_b is not None and self.index > self.loop_b:
+            self.index = self.loop_a or 0
+            self.loop_count += 1
+            return
+        if self.index >= len(self.song.pitches):
             self.finished = True
 
     def finish(self) -> None:
         self.finished = True
+
+    # -- A-B 循环 ---------------------------------------------------------
+    def loop_range(self) -> tuple[int, int] | None:
+        """当前的循环区间 ``(a, b)``；B 没设时返回 ``None``（循环无效）。"""
+        if self.loop_b is None:
+            return None
+        return (self.loop_a or 0, self.loop_b)
+
+    def set_loop_a(self) -> str:
+        """把 A 设在当前待弹音上，返回一行给界面看的中文说明。"""
+        last = len(self.song.pitches) - 1
+        self.loop_a = min(max(self.index, 0), last)
+        if self.loop_b is not None and self.loop_b < self.loop_a:
+            # A 越过 B：区间会失效，把 B 顶到 A（只剩这一个音）而不是拒绝这次点击。
+            self.loop_b = self.loop_a
+            return f"A 设在第 {self.loop_a + 1} 音（B 一并夹到第 {self.loop_b + 1} 音）"
+        return f"A 设在第 {self.loop_a + 1} 音"
+
+    def set_loop_b(self) -> str:
+        """把 B 设在当前待弹音上；B 小于 A 时夹到 A 并说明。"""
+        last = len(self.song.pitches) - 1
+        floor = self.loop_a or 0
+        wanted = min(max(self.index, 0), last)
+        if wanted < floor:
+            self.loop_b = floor
+            return f"B 夹到第 {floor + 1} 音（B 不能小于 A）"
+        self.loop_b = wanted
+        return f"B 设在第 {self.loop_b + 1} 音"
+
+    def toggle_loop(self) -> str:
+        """开关循环，返回一行说明。B 没设时不开（并说清为什么）。"""
+        if self.looping:
+            self.looping = False
+            return "循环关闭"
+        span = self.loop_range()
+        if span is None:
+            return "先点「设 B」，循环才有终点"
+        first, last = span
+        if not first <= self.index <= last:
+            # 人在区间外（比如已经弹过 B 才想起开循环）：直接挪回 A。
+            self.index = first
+        self.looping = True
+        return f"循环第 {first + 1}~{last + 1} 音"
+
+    def loop_note(self) -> str:
+        """成绩带标题行上那句循环说明；没开循环时是空串。"""
+        span = self.loop_range()
+        if not self.looping or span is None:
+            return ""
+        return f"循环第 {span[0] + 1}~{span[1] + 1} 音 · 第 {self.loop_count + 1} 轮"
 
     def rhythm(self) -> Rhythm:
         return analyze_rhythm(self.song, self.attempts)
@@ -188,6 +369,12 @@ def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcut
     canvas = np.concatenate((frame[:SCORE_TOP], band, frame[SCORE_TOP:]), axis=0)
     put_text(canvas, trial.song.title, 28, SCORE_TOP + 28, .68, WHITE, 2)
     put_text(canvas, "依次弹奏，按标注拍数留出间隔", 28, SCORE_TOP + 51, .52, MUTED)
+    loop_note = trial.loop_note() if isinstance(trial, PracticeRound) else ""
+    if loop_note:
+        # 循环区间与第几轮挂在歌名右边：那一带（标题行 110~500px）本来是空的，
+        # 反馈文字从 520px 起、对齐提示右对齐，三者互不相压。
+        title_end = 28 + text_width(trial.song.title, .68, 2) + 14
+        put_text(canvas, loop_note, title_end, SCORE_TOP + 28, .52, TAP)
     if notice:
         # 对齐节拍的进度/结果：右对齐占成绩带右侧两行（标题行 + 副标题行）。
         # 这两行右半边本来就是空的；此时不画练习反馈——跟节拍时弹错音是常态，

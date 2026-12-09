@@ -32,7 +32,8 @@ import fake_camera  # noqa: E402 - 同目录模块，路径要先就位
 from src.app import diagnostics_page as diagnostics  # noqa: E402
 from src.app import selfcheck  # noqa: E402
 from src.app.game_window import (  # noqa: E402
-    PANEL_X, STAGE_HEIGHT, STAGE_WIDTH, GameView, Viewport,
+    LOOP_A_BUTTON, LOOP_B_BUTTON, LOOP_TOGGLE_BUTTON, METRONOME_BUTTON, PANEL_X,
+    STAGE_HEIGHT, STAGE_WIDTH, GameView, Viewport,
 )
 from src.app.practice import SCORE_HEIGHT  # noqa: E402
 from src.app.render import TOP as KEYBED_TOP, PianoRenderer  # noqa: E402
@@ -68,6 +69,12 @@ class StubSound:
 
     def close(self) -> None:
         self.stream = None
+
+
+def _center(bounds: tuple[int, int, int, int]) -> tuple[int, int]:
+    """按钮矩形中心（点击路径都按这个点命中，与真鼠标同一套 `contains`）。"""
+    left, top, right, bottom = bounds
+    return (left + right) // 2, (top + bottom) // 2
 
 
 def fake_camera_state(snapshot, *, alive: bool = True, stopping: bool = False):
@@ -277,6 +284,41 @@ def latency_page(renderer, sound, snapshot, *, taps: int, delay_ms: float):
     return view, now + 0.1, True
 
 
+def metronome_page(renderer, sound, snapshot):
+    """练习页 + 节拍器（100 拍/分，开）+ A-B 循环（第 4~7 音，已经在第 2 轮）。
+
+    全部用按钮走过来，图上每一个字都是真状态：先弹对前 3 个音（得分非零），
+    点「节拍器」开嘀声，点「设A」把 A 定在第 4 音，再弹到第 7 音点「设B」，
+    点「循环」开区间，然后弹完第 7 音——advance 自己回到 A，`loop_count` 变成 1。
+    之后按界面帧间隔（24ms）推进 9 秒：节拍器真的响过一串嘀声，"第 2 轮"也留得住，
+    同时越过对齐提示的 8 秒时效，图上不会挂一条已经过期的确认语。
+    最后一帧停在某一拍刚响过（点正亮着），`pulse > .85` 才收手——同样是真状态。
+    """
+    view = GameView(renderer, sound, "home")
+    view.open_library("practice")
+    view.choose_song(0)
+    view.camera = fake_camera_state(snapshot)
+    song = view.practice.song
+    # 时间基取真时钟（`accept_tap` 记的是 perf_counter），这样"得分 +1"的弹跳动画
+    # 会按真实时间走完，图上不会永远停在 age=0 那一帧（粒子盖住"得分"两个字）。
+    now = started = perf_counter()
+    for index in range(3):
+        view.accept_tap(TapEvent(now, 1, song.pitches[index], .8, 1.0))
+    view.click_practice_tools(_center(METRONOME_BUTTON), now)
+    view.click_practice_tools(_center(LOOP_A_BUTTON), now)       # A = 第 4 音（下标 3）
+    for index in range(3, 6):
+        view.accept_tap(TapEvent(now, 1, song.pitches[index], .8, 1.0))
+    view.click_practice_tools(_center(LOOP_B_BUTTON), now)       # B = 第 7 音（下标 6）
+    view.click_practice_tools(_center(LOOP_TOGGLE_BUTTON), now)
+    view.accept_tap(TapEvent(now, 1, song.pitches[6], .8, 1.0))  # 弹完 B → 回到 A
+    for _ in range(600):
+        now += FRAME_STEP_S
+        view.advance_metronome(now)
+        if now > started + 9.0 and view.metronome.pulse(now) > .85:
+            break
+    return view, now, True
+
+
 def parse_window(value: str) -> tuple[int, int]:
     width, _, height = value.lower().partition("x")
     return int(width), int(height)
@@ -352,6 +394,9 @@ def main(argv=None) -> int:
         ("13_diagnostics", lambda: diagnostics_page_view(renderer, sound, config)),
         ("14_diagnostics_fail", lambda: diagnostics_page_view(renderer, sound, config,
                                                               inject_failure=True)),
+        # 节拍器 + A-B 循环：100 拍/分开着，循环区间第 4~7 音、已经在第 2 轮。
+        ("15_practice_metronome", lambda: metronome_page(renderer, sound,
+                                                         calibrated_snapshot)),
     )
     only = tuple(part.strip() for part in args.only.split(",") if part.strip())
     if only:

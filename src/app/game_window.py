@@ -17,7 +17,10 @@ from PIL import Image, ImageTk
 from src.app.backdrop import PianoBackdrop
 from src.app.camera_play import CAMERA_PREVIEW_SIZE, CameraPlay, keybed_crop
 from src.app.diagnostics_page import DiagnosticsPage
-from src.app.practice import RED, SCORE_HEIGHT, SCORE_TOP, SONGS, PracticeRound, practice_frame
+from src.app.practice import (
+    METRONOME_BEATS_PER_BAR, METRONOME_DEFAULT_BPM, METRONOME_STEP_BPM, RED, SCORE_HEIGHT,
+    SCORE_TOP, SONGS, Metronome, PracticeRound, clamp_bpm, practice_frame,
+)
 from src.app.render import (
     APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, TOP, WHITE, WIDTH, put_text,
     text_width, tint_region,
@@ -110,6 +113,32 @@ LATENCY_NOTICE_SECONDS = 8.0
 # 失败=红（同练习页“请重试”）。与状态带/练习页既有配色一致，不新增色号。
 LATENCY_ACTIVE_COLOR = HOVER
 
+# --- 练习页的“节拍器 / A-B 循环”（第 18 轮）-----------------------------------
+# 都放在「跳过此音」「对齐节拍」同一行（y=94~141）里 x=300 往右的空白段。
+# 为什么整条挤在 380~728 而不是摊到 944：
+#   * 开纸键时面板整体下移（panel_y≈192），这一行在面板上方的黑底里，右边全是空的；
+#   * 没开纸键时面板贴顶（panel_y≈20），这一行正好压在面板头部——而“得分”盒在
+#     x=736~902、y=59~109。整条止步在 728 就与它留了 8px，两种布局都不打架。
+# 按钮宽度是按 .56 字号的中文标签算的最小值（14px 左内边距 + 标签 + 余量），
+# 数量多、每个都要点得中，所以不加副标题、不摆第二行。
+METRONOME_BUTTON = (326, 94, 404, 141)
+TEMPO_DOWN_BUTTON = (410, 94, 440, 141)
+TEMPO_UP_BUTTON = (482, 94, 512, 141)
+# 速度读数：数字在上、单位在下（两行都塞在按钮这一行的高度里，不占新行）。
+TEMPO_VALUE = (448, 122)           # (左端 x, 基线 y)，字号 .56
+TEMPO_UNIT = (448, 136)            # "BPM"，字号 .36
+LOOP_A_BUTTON = (518, 94, 584, 141)
+LOOP_B_BUTTON = (590, 94, 656, 141)
+LOOP_TOGGLE_BUTTON = (662, 94, 730, 141)
+PRACTICE_TOOL_BUTTONS = (METRONOME_BUTTON, TEMPO_DOWN_BUTTON, TEMPO_UP_BUTTON,
+                         LOOP_A_BUTTON, LOOP_B_BUTTON, LOOP_TOGGLE_BUTTON)
+# 拍点的“闪”不用额外的点：直接在节拍器按钮上体现（见 draw_practice_tools），
+# 所以加这套按钮没有为动效预留任何像素。
+BEAT_FLASH_FLOOR = .35             # 拍点亮到多少算“这一拍还在响”
+# 弱拍比重音低一个八度（C5）：同一条输出流、同一个包络，只差音高，
+# 一耳朵就能分出“这是小节头”。
+METRONOME_BEAT_KEY_ID = 12
+
 
 def sidebar_song_bounds(index):
     top = SIDEBAR_SONG_TOP + index * SIDEBAR_SONG_STEP
@@ -160,6 +189,15 @@ class Viewport:
 
 def contains(bounds: tuple[int, int, int, int], point: tuple[int, int] | None) -> bool:
     return point is not None and bounds[0] <= point[0] <= bounds[2] and bounds[1] <= point[1] <= bounds[3]
+
+
+def _beats_per_bar(value) -> int:
+    """每小节几拍（1～8），非法值退回 4/4。只从 config 读，界面不暴露。"""
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError):
+        return METRONOME_BEATS_PER_BAR
+    return number if 1 <= number <= 8 else METRONOME_BEATS_PER_BAR
 
 
 def escape_action(page: str, *, fullscreen: bool) -> str:
@@ -248,6 +286,13 @@ class GameView:
         self.offset_ms = 0.0          # 当前生效的判定偏移（config 里的值，或对齐结果）
         self._notice: tuple[tuple[str, tuple[int, int, int]], ...] = ()
         self._notice_at: float | None = None
+        # 节拍器（第 18 轮）：默认**关**，只发声，不喂判定、不进 attempts。
+        # 速度可以在 config 的 ui.metronome_bpm 里给个默认值（缺省 100）。
+        ui = self.config.get("ui") or {}
+        self.metronome = Metronome(
+            bpm=clamp_bpm(ui.get("metronome_bpm", METRONOME_DEFAULT_BPM)),
+            beats_per_bar=_beats_per_bar(ui.get("metronome_beats_per_bar")),
+        )
         self.background = np.full((STAGE_HEIGHT, STAGE_WIDTH, 3), APP_BACKGROUND, dtype=np.uint8)
 
     def button_scale(self, bounds):
@@ -392,7 +437,7 @@ class GameView:
         sidebar = self.sidebar_controls()
         if self.page == "practice" and self.practice is not None and not self.practice.finished:
             return (HOME_BUTTON, SKIP_BUTTON, ALIGN_BUTTON, ROUND_BUTTON,
-                    *self.camera_controls(), *sidebar)
+                    *PRACTICE_TOOL_BUTTONS, *self.camera_controls(), *sidebar)
         if self.practice is not None:
             return (HOME_BUTTON, ROUND_BUTTON, *self.camera_controls(), *sidebar)
         return (HOME_BUTTON, *self.camera_controls(), *sidebar)
@@ -525,6 +570,125 @@ class GameView:
     def _expire_notice(self, now: float) -> None:
         if self._notice_at is not None and now - self._notice_at >= LATENCY_NOTICE_SECONDS:
             self._notice, self._notice_at = (), None
+
+    # ------------------------------------------------------------------
+    # 节拍器 / A-B 循环（第 18 轮）
+    # ------------------------------------------------------------------
+
+    def advance_metronome(self, now: float) -> None:
+        """推进节拍器：这一帧该响几拍就响几拍。由 `frame()` 每帧调用。
+
+        只在**练习页、且这一局还没结束**时发声；其余时候只把网格重新锚到当前帧，
+        免得切页回来后把这段时间攒成一串嘀声。
+
+        它**只发声**：不喂 `Judge`、不写 `attempts`、不碰分数——节拍器是参考，
+        不是输入。默认关的时候这个方法连门都不会进（`running` 为假直接返回），
+        这也是"不开就没有任何副作用"的结构性保证。
+        """
+        metronome = self.metronome
+        if not metronome.running:
+            return
+        if (self.page != "practice" or not isinstance(self.practice, PracticeRound)
+                or self.practice.finished):
+            metronome.reanchor(now)
+            return
+        for beat in metronome.advance(now):
+            self.play_tick(beat.accent)
+
+    def play_tick(self, accent: bool) -> None:
+        """响一声节拍：重音走「对齐节拍」那支嘀声（最高键），弱拍低一个八度。"""
+        if self.sound is None:
+            return
+        key = METRONOME_KEY_ID if accent else METRONOME_BEAT_KEY_ID
+        self.sound.play(min(key, len(self.renderer.names) - 1))
+
+    def toggle_metronome(self, now: float) -> bool:
+        """开关节拍器，返回开完之后的开关状态。"""
+        if self.metronome.running:
+            self.metronome.stop()
+        else:
+            self.metronome.start(now)
+        return self.metronome.running
+
+    def set_metronome_bpm(self, bpm: int, now: float) -> int:
+        """调档（自动夹到 40～200），返回生效的速度。"""
+        return self.metronome.set_bpm(bpm, now)
+
+    def set_loop_mark(self, which: str, now: float) -> str:
+        """「设A」/「设B」/「循环」三个按钮的共同入口，返回要显示的那行中文。"""
+        if not isinstance(self.practice, PracticeRound):
+            return ""
+        if which == "a":
+            line = self.practice.set_loop_a()
+        elif which == "b":
+            line = self.practice.set_loop_b()
+        else:
+            line = self.practice.toggle_loop()
+        self._set_notice(((line, TAP),), now)
+        return line
+
+    def click_practice_tools(self, point, now: float) -> str | None:
+        """练习页工具条的点击 → 动作名；没点中返回 None。
+
+        抽成方法（而不是写在 `run_game` 的闭包里）与 `click_sidebar` / `click_home`
+        同一个理由：离屏测试能直接断言"点一下会发生什么"。
+        """
+        if self.page != "practice" or not isinstance(self.practice, PracticeRound):
+            return None
+        if self.practice.finished:
+            return None
+        for action, bounds in (("metronome", METRONOME_BUTTON),
+                               ("tempo-down", TEMPO_DOWN_BUTTON),
+                               ("tempo-up", TEMPO_UP_BUTTON),
+                               ("loop-a", LOOP_A_BUTTON),
+                               ("loop-b", LOOP_B_BUTTON),
+                               ("loop-toggle", LOOP_TOGGLE_BUTTON)):
+            if not contains(bounds, point):
+                continue
+            if action == "metronome":
+                self.toggle_metronome(now)
+            elif action == "tempo-down":
+                self.set_metronome_bpm(self.metronome.bpm - METRONOME_STEP_BPM, now)
+            elif action == "tempo-up":
+                self.set_metronome_bpm(self.metronome.bpm + METRONOME_STEP_BPM, now)
+            elif action == "loop-a":
+                self.set_loop_mark("a", now)
+            elif action == "loop-b":
+                self.set_loop_mark("b", now)
+            else:
+                self.set_loop_mark("loop", now)
+            return action
+        return None
+
+    def draw_practice_tools(self, stage, now: float) -> None:
+        """练习页工具条：节拍器开关 / −速度+ / 设A / 设B / 循环。
+
+        「开着」的样子沿用「开启纸键」那一套：`primary` + `accent`（暖琥珀标题 +
+        琥珀描边），与现有按钮同一个语汇，不新增色号。**拍点就闪在这颗按钮上**：
+        这一拍还在响的那几十毫秒里，填充从 SURFACE 提到 button 的 primary 档、
+        标题跟着转暖——不用额外的点，也就没有为动效预留任何布局。
+        """
+        metronome = self.metronome
+        lit = metronome.running and metronome.pulse(now) > BEAT_FLASH_FLOOR
+        # 两种状态叠在同一颗按钮上：开=琥珀描边（accent），这一拍正响=填充提亮、
+        # 标题转暖（primary）。关掉时两者都没有，与其它按钮一模一样。
+        self.draw_button(stage, METRONOME_BUTTON, "节拍器",
+                         primary=lit, accent=metronome.running)
+        self.draw_button(stage, TEMPO_DOWN_BUTTON, "−")
+        self.draw_button(stage, TEMPO_UP_BUTTON, "+")
+        put_text(stage, str(metronome.bpm), TEMPO_VALUE[0], TEMPO_VALUE[1], .56,
+                 TAP if metronome.running else MUTED)
+        put_text(stage, "BPM", TEMPO_UNIT[0], TEMPO_UNIT[1], .36, MUTED)
+        practice = self.practice
+        if not isinstance(practice, PracticeRound):
+            return
+        first = "—" if practice.loop_a is None else str(practice.loop_a + 1)
+        last = "—" if practice.loop_b is None else str(practice.loop_b + 1)
+        self.draw_button(stage, LOOP_A_BUTTON, f"设A {first}")
+        self.draw_button(stage, LOOP_B_BUTTON, f"设B {last}")
+        self.draw_button(stage, LOOP_TOGGLE_BUTTON,
+                         "循环中" if practice.looping else "循环",
+                         primary=practice.looping, accent=practice.looping)
 
     def target_key(self) -> int | None:
         """当前这一局要求弹的键（教学/看谱），自由练习没有目标键。"""
@@ -999,6 +1163,7 @@ class GameView:
 
         self._expire_notice(now)
         self.advance_latency(now)
+        self.advance_metronome(now)
         panel_y = self.panel_y
         # 相机链路算出的指尖落键要回传给主键盘高亮（见 hover_key）。
         hover = self.hover_key()
@@ -1048,6 +1213,7 @@ class GameView:
             if not self.practice.finished:
                 self.draw_button(stage, SKIP_BUTTON, "跳过此音")
                 self.draw_button(stage, ALIGN_BUTTON, "对齐节拍")
+                self.draw_practice_tools(stage, now)
         elif self.page == "teaching":
             title = "再学一次" if self.practice.finished else "从头练习"
             self.draw_button(stage, ROUND_BUTTON, title, primary=True)
@@ -1228,6 +1394,8 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
                 view.practice.skip()
             elif view.page == "practice" and contains(ALIGN_BUTTON, view.pointer):
                 view.start_latency_check(now)
+            elif view.click_practice_tools(view.pointer, now) is not None:
+                pass
             else:
                 key_id = view.key_under_pointer()
                 if key_id is not None:
