@@ -47,6 +47,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from src.core.vision.depth_baseline import DepthBaseline
+
 # MediaPipe 21 点：腕、五指 MCP、五指指尖
 WRIST = 0
 MCPS = {"thumb": 2, "index": 5, "middle": 9, "ring": 13, "pinky": 17}
@@ -148,6 +150,9 @@ class PalmDepthEstimator:
     - `stats_window`：门控计数的滑窗长度（最近多少次调用）。
     - `max_palm_jump`：掌长帧间变化率上限，超了按 `bad_shape` 拒掉并重来。
     - `stale_after_s`：多久没有 world_present 就把 `world_use_rate` 判为过期（None）。
+    - `baseline`：可选的**逐指自适应零点**（`vision.depth_baseline`，默认 None = 不装）。
+      装了之后 `depths()` 返回的是“扣掉该手指零点”的深度，且只在无按压时学习零点；
+      装与不装的差别只在这一层的输出，平滑、符号、门控完全一致。
 
     另带一组**只读计数**（`stats`）：最近 `stats_window` 次 `depths()` 里，`calls` 是调用
     次数、`world_present` 是其中真的拿到世界坐标的次数、`used` 是门控放行的次数，返回空
@@ -164,6 +169,8 @@ class PalmDepthEstimator:
     max_palm_jump: float = MAX_PALM_JUMP
     stale_after_s: float = STALE_AFTER_S
     stats_window: int = STATS_WINDOW
+    # 逐指自适应零点（默认 None：整层不存在，输出与没有这一层时逐位相同）。
+    baseline: DepthBaseline | None = None
     _calls: int = field(default=0, init=False, repr=False)
     _used: int = field(default=0, init=False, repr=False)
     _world_present: int = field(default=0, init=False, repr=False)
@@ -192,6 +199,8 @@ class PalmDepthEstimator:
         self._palm_ok.clear()
         self._seen_at.clear()
         self._last_palm.clear()
+        if self.baseline is not None:
+            self.baseline.reset()
 
     @property
     def stats(self) -> dict[str, int]:
@@ -359,14 +368,18 @@ class PalmDepthEstimator:
             depth = value * current
             previous = self._state.get(key)
             last_t = self._last_t.get(key)
-            if previous is None or last_t is None or ts - last_t > self.gap_reset_s:
+            gap = previous is None or last_t is None or ts - last_t > self.gap_reset_s
+            if gap:
                 smoothed = depth
             else:
                 alpha = float(min(0.95, max(0.0, self.smoothing)))
                 smoothed = previous + (1.0 - alpha) * (depth - previous)
+            # 平滑状态里存的是**扣零点之前**的深度：零点只作用在输出上，不回灌进平滑，
+            # 否则“减法 + 一阶低通”会互相拖动（零点一变，平滑值跟着变，零点再跟着变）。
             self._state[key] = smoothed
             self._last_t[key] = float(ts)
-            out[finger] = smoothed
+            out[finger] = (smoothed if self.baseline is None
+                           else self.baseline.apply(key, finger, smoothed, ts, reset=gap))
         # 排掉单指但仍有读数的帧算“用上了 3D”，同时记一次 depth_outlier，
         # 这样状态带上既不会假装一切正常，也不会因为这根手指退回图像口径。
         if outliers:

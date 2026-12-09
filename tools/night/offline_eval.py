@@ -1,4 +1,4 @@
-"""录屏端到端评测：把一段录屏当"真实世界样本"，跑完整会话管线，产出一张可对账的 JSON。
+﻿"""录屏端到端评测：把一段录屏当"真实世界样本"，跑完整会话管线，产出一张可对账的 JSON。
 
 这是什么
 --------
@@ -781,7 +781,8 @@ def _geometry_probe(hands, session, width: int, height: int) -> tuple[int, int, 
 
 def evaluate(video: Path, config: dict, model: Path, *, max_frames: int = 0,
              calib_frames: int = DEFAULT_CALIB_FRAMES,
-             budget_ms: float = BUDGET_MS, shadow_veto: bool | None = None) -> dict:
+             budget_ms: float = BUDGET_MS, shadow_veto: bool | None = None,
+             depth_baseline: bool | None = None) -> dict:
     """跑一遍完整评测，返回要写进 `_output/offline_eval.json` 的内容。
 
     帧序列只走一遍：检测 → 平滑 → 帧层统计/槽位 → 会话。标定另走一遍（只读开头
@@ -792,12 +793,20 @@ def evaluate(video: Path, config: dict, model: Path, *, max_frames: int = 0,
     它**只过滤会话产出的事件**：`events.total` 是过滤后（真的会响）的那一份，
     被丢掉的单独记在 `events.vetoed_events` 里，两边加起来才是判定器的账。
     回放路径按 `live=False` 传给否决层，所以 `shadow_veto_live_only=true` 时这里不否决。
+
+    `depth_baseline` 是第 23 轮那层**逐指自适应零点**的开关（`None` = 按 `config` 的
+    `vision.world_depth_baseline`，默认 false）。它只改 `PianoSession` 里那一个
+    `PalmDepthEstimator`，帧层探针（`depth_probe`）仍旧不带零点——这样两边的
+    帧层数字是同一份，“事件数变了”只可能来自会话这一侧。
     """
     started_at = time.perf_counter()
     config = dict(config)
     config["debug_taps"] = False   # 逐帧日志会盖住摘要表
     camera_cfg = dict(config.get("camera") or {})
     vision_cfg = dict(config.get("vision") or {})
+    if depth_baseline is not None:
+        vision_cfg["world_depth_baseline"] = bool(depth_baseline)
+        config["vision"] = vision_cfg
     meta = probe_video(video)
     calibration, calib_info = calibrate_from_video(video, config, frames=calib_frames)
 
@@ -1043,6 +1052,9 @@ def evaluate(video: Path, config: dict, model: Path, *, max_frames: int = 0,
             "notes_played": len(sink.notes),
             "note_sink": "FrameSink（不发声，只记录）",
             "clock": "FrameClock(AudioClock@%d) 由视频 pts 推进" % CLOCK_RATE,
+            # 第 23 轮：逐指自适应零点层的开关与它学到的零点（关着时 zeros_mm 为空字典）。
+            # 只放"开关 + 学到了什么"，事件数在 `events` 里，两边对着看就是 A/B。
+            "depth_baseline": _baseline_report(session),
         },
         "timing": {
             "budget_ms": round(float(budget_ms), 4),
@@ -1138,6 +1150,7 @@ def render_table(report: dict, json_path: Path | None = None) -> str:
                          f"放弃 {int(drop.get('aborted') or 0)} · "
                          f"结算拒收 {int(drop.get('rejected') or 0)}"),
         ("阴影否决", _veto_row(session.get("shadow_veto"))),
+        ("深度零点", _baseline_row(session.get("depth_baseline"))),
         ("端到端帧耗时", f"p50 {_num(frame.get('p50'))} / p95 {_num(frame.get('p95'))} / "
                          f"p99 {_num(frame.get('p99'))} ms（n={int(frame.get('n') or 0)}）"
                          f" · 超 {_num(timing.get('budget_ms'), 1)}ms 的帧占 "
@@ -1199,6 +1212,40 @@ def _veto_row(veto) -> str:
 # 入口
 # ---------------------------------------------------------------------------
 
+def _baseline_report(session) -> dict:
+    """第 23 轮那层逐指自适应零点的快照：开关 + 它学到的零点。
+
+    关着（或没有会话）时只写 `{"enabled": false}`——报告里留一个明确的位置说明
+    “这一轮跑了什么”，而不是让人猜这段数字是哪一套配置产出的。
+    """
+    layer = getattr(session, "depth_baseline", None) if session is not None else None
+    if layer is None:
+        return {"enabled": False, "fingers": 0, "zeros_mm": {}}
+    zeros = {f"{key[0]}/{key[1]}": round(float(value), 3)
+             for key, value in layer.zeros().items()}
+    values = sorted(zeros.values())
+    return {
+        "enabled": bool(layer.enabled),
+        "fingers": len(zeros),
+        "zeros_mm": zeros,
+        "p50_mm": float(percentile(values, 50)) if values else None,
+        "min_mm": values[0] if values else None,
+        "max_mm": values[-1] if values else None,
+    }
+
+
+def _baseline_row(baseline) -> str:
+    """摘要表里“深度零点”那一行。"""
+    if not baseline or not baseline.get("enabled"):
+        return "关（world_depth_baseline=false，深度是绝对量）"
+    zeros = baseline.get("zeros_mm") or {}
+    if not zeros:
+        return "开 · 还没学到零点"
+    return (f"开 · {int(baseline.get('fingers') or 0)} 根手指"
+            f" · 零点中位 {_num(baseline.get('p50_mm'))}mm"
+            f"（{_num(baseline.get('min_mm'))}~{_num(baseline.get('max_mm'))}mm）")
+
+
 def _parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="录屏端到端评测：跑完整会话管线，产出槽位稳定性/事件/帧预算。")
@@ -1222,6 +1269,15 @@ def _parse_args(argv=None) -> argparse.Namespace:
                             default=None, help="强制打开阴影否决层（默认按 config）")
     veto_group.add_argument("--no-shadow-veto", dest="shadow_veto", action="store_false",
                             default=None, help="关掉阴影否决层，拿改动前的基线")
+    # 第 23 轮：逐指自适应零点的 A/B。不给开关时按 config 的 vision.world_depth_baseline
+    # （默认 false）。两边的帧层数字是同一份，事件数变了只可能来自会话这一侧。
+    baseline_group = parser.add_mutually_exclusive_group()
+    baseline_group.add_argument("--depth-baseline", dest="depth_baseline",
+                                action="store_true", default=None,
+                                help="强制打开逐指自适应零点（默认按 config）")
+    baseline_group.add_argument("--no-depth-baseline", dest="depth_baseline",
+                                action="store_false", default=None,
+                                help="关掉逐指自适应零点，拿改动前的基线（默认）")
     return parser.parse_args(argv)
 
 
@@ -1250,7 +1306,8 @@ def main(argv=None) -> int:
                           max_frames=max(0, int(args.max_frames)),
                           calib_frames=max(1, int(args.calib_frames)),
                           budget_ms=float(args.budget_ms),
-                          shadow_veto=args.shadow_veto)
+                          shadow_veto=args.shadow_veto,
+                          depth_baseline=args.depth_baseline)
     except RuntimeError as exc:  # 文件打不开/不是视频：给一句可读的话，不要甩栈
         print(f"打不开录屏：{exc}", flush=True)
         return 2

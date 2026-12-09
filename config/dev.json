@@ -66,7 +66,18 @@
     "world_depth_gap_s": 0.35,
     "world_depth_stats_window": 240,
     "world_depth_max_jump": 0.45,
-    "world_depth_stale_s": 1.5
+    "world_depth_stale_s": 1.5,
+    "world_depth_baseline": false,
+    "world_depth_baseline_window_s": 2.5,
+    "world_depth_baseline_quantile": 0.2,
+    "world_depth_baseline_hold_enter": 4.0,
+    "world_depth_baseline_hold_exit": 2.0,
+    "world_depth_baseline_press_speed": 30.0,
+    "world_depth_baseline_max_hold_s": 3.0,
+    "world_depth_baseline_deadband": 0.6,
+    "world_depth_baseline_max_step": 0.5,
+    "world_depth_baseline_alpha": 0.1,
+    "world_depth_baseline_min_samples": 8
   },
   "detector": {
     "active_fingers": [

@@ -11,6 +11,7 @@ from src.core.judge.rules import Judge
 from src.core.tap_detector import TapDetector
 from src.core.types import TapEvent
 from src.core.vision.depth import MAX_PALM_JUMP, STALE_AFTER_S, PalmDepthEstimator
+from src.core.vision.depth_baseline import from_config as baseline_from_config
 from src.core.vision.half_keyboard import band_from_meta
 
 # 指尖下标 → 手指名，用于给每个指尖单独维护“上一次命中的键”
@@ -47,6 +48,9 @@ class PianoSession:
             stats_window=int(vision_cfg.get("world_depth_stats_window", 240)),
             max_palm_jump=float(vision_cfg.get("world_depth_max_jump", MAX_PALM_JUMP)),
             stale_after_s=float(vision_cfg.get("world_depth_stale_s", STALE_AFTER_S)),
+            # 逐指自适应零点：默认关闭（`vision.world_depth_baseline = false`）时这里是
+            # None，`PalmDepthEstimator` 走原来的分支、输出逐位不变。
+            baseline=baseline_from_config(vision_cfg),
         )
         self.depth_source = str((config.get("detector") or {}).get("depth_source", "auto"))
         # 没有 3D 世界坐标时的替代口径：把“纸面投影位移”按 tan(仰角) 换算回垂直下落。
@@ -125,6 +129,15 @@ class PianoSession:
         界面据此显示“—”而不是旧百分比。
         """
         return self._depth.world_use_rate
+
+    @property
+    def depth_baseline(self):
+        """逐指自适应零点层（`vision.world_depth_baseline` 关着时是 None）。
+
+        只读用途：诊断页/离线评测要读“现在每根手指的零点是多少毫米”，据此判断
+        零点有没有在正常工作，而不是再去反推深度。写入口在 `DepthBaseline` 自己身上。
+        """
+        return self._depth.baseline
 
     def process(self, frame, width, height, *, mirrored=False):
         """Consume A's frame stamped with capture_timestamp()."""
