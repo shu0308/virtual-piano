@@ -3764,3 +3764,78 @@ python -m tools.night.tap_protocol --plan "hover:5,tap:20x10"
   那会把"曲目"这一块撑成两截，本轮选了统一行距。
 - 没有 `git commit`（按要求）。
 
+## 25. 第 28 轮：与远端仓库的差异地图（只读分析）
+
+> 本轮不改代码，只把“我们这份到底和 GitHub 上那份是什么关系”一次性查清。
+> 数据来自 `git fetch origin` + `git diff f09327c origin/main`，全部可复跑。
+
+### 25.1 远端有几条线
+
+| 分支 | 提交数 | 最新提交 |
+| --- | --- | --- |
+| `origin/main` | 48 | f696d2f 2026-12-08 Improve paper piano input and calibration |
+| `origin/integration/delivery` | 48 | f696d2f 2026-12-08 Improve paper piano input and calibration |
+| `origin/feature/vision` | 12 | 86f9e01 2026-11-29 Add files via upload |
+| `origin/feature/judge` | 2 | c659f43 2026-11-30 B敲击判定 |
+| `origin/feature/game-ui` | 6 | c1200b1 2026-11-16 feat(ui): refine piano interface and animations |
+| `origin/feature/audio` | 21 | fbddc13 2026-11-22 fix(audio): 修正 loop 函数名不一致并统一速率缩放 |
+| `origin/night-iterations` | 67 | 8b0a2a2 2026-12-10 let the practice library reach the four MIDI charts already in the repo |
+
+`main` 与 `integration/delivery` 指向同一个提交（`f696d2f`），也就是说**集成分支没有超前 main**。
+我们推上去的 `night-iterations` 是独立的一条线。
+
+### 25.2 我们的基线不是 main 的祖先
+
+基线 `f09327c` 来自便携包 `V2_261202VirtualPiano-Windows-x64-TapFix`，与 `main` 的差异是
+**58 files changed, 6709 insertions(+), 2331 deletions(-)**。两边各有对方没有的东西：
+
+| 只在 `main` 有 | 说明 |
+| --- | --- |
+| `src/core/vision/paper_contact.py`、`fingertip_shadow.py`、`scripts/train_paper_contact.py` | 接触 CNN 与阴影启发式（P1 已收进 `src/core/vision/`，P2 已把阴影接成否决层） |
+| `tests/*.py`（13 个 pytest 文件） | 他们那条线的测试，已收进 `tests/teammate/`（不参与我们的 unittest 扫描） |
+| `docs/分工与计划.md`、`选题分析.md`、`调研报告.md`、`C模块设计.md` 等 13 篇 | 团队计划/调研文档，已收进 `docs/teammate/` |
+| `BPart.py`、`requirements.txt`、`pytest.ini` | 参考与依赖清单，已收进 `contrib/teammate/` |
+
+| 只在我们的基线有 | 说明 |
+| --- | --- |
+| `Start-Piano.bat`、`README.txt` | 便携包结构（双击启动、内嵌 runtime） |
+| `tests/test_camera_alignment.py`、`test_game_pipeline.py`、`test_handedness.py`、`test_tap_detection.py` | 我们这条线的测试（现在已被后续 20 轮扩到 37 个文件） |
+| 之后的 60+ 个提交 | ArUco 透视标定、3D 掌面法向深度、槽位化解耦、部分角标/半键盘、诊断页、节拍器/A-B 循环、设置持久化…… |
+
+### 25.3 结论：不需要“合并”，需要“各取所长”
+
+两条线**没有共同祖先**，所以 git 意义上的合并（`git merge`）只会得到一堆无关历史冲突。
+真正该做的是：把 `main` 独有的东西**按价值逐项吸收**进来（已经做了），而不是把两条历史焊在一起。
+
+已完成的吸收：
+1. `paper_contact.py` / `fingertip_shadow.py` 原样进 `src/core/vision/`（顶层只依赖 numpy）；
+2. 阴影启发式接成否决层（`shadow_veto.py`，默认开但只做否决）；
+3. CNN 接口层（`contact_model.py`，默认关、缺 TF/权重自动降级）；
+4. 13 篇文档 + 13 个他们的测试进侧目录（`docs/teammate/`、`tests/teammate/`）。
+
+明确**不吸收**的：他们的 `tap_detector.py`（图像归一化深度、`press_depth_enter=0.009`）、
+`session.py`、`smooth.py`——那些是他们分支在 11 月的状态，正是我们这 20 轮改掉的口径。
+
+### 25.4 推送状态
+
+| 项 | 状态 |
+| --- | --- |
+| 远端 | `origin` = `https://github.com/shu0308/virtual-piano.git` |
+| 我们推的分支 | `night-iterations`（= 本地 `master`，独立历史） |
+| `main` | **未改动**（仍为 `f696d2f`） |
+| 强制推送 | 没有做，也不计划做 |
+
+推送需要走本机代理（`github.com` 的 443 在本机被 RST，`api.github.com` 与代理可用）：
+
+```powershell
+$env:GIT_CONFIG_GLOBAL = "NUL"     # 绕开全局那条失效的 ghfast 改写
+git -c safe.directory="*" remote add origin https://github.com/shu0308/virtual-piano.git
+git -c safe.directory="*" -c http.proxy="http://127.0.0.1:7993" `
+    push origin master:night-iterations
+```
+
+### 25.5 下一步（如果要真正并回 main）
+
+1. 在 GitHub 上从 `night-iterations` 开 PR 到 `main`，让他们审——**不要**本地 force push；
+2. 他们若只想取某个功能（例如只取 3D 深度口径），用 `docs/patches/` 里的补丁挑着打；
+3. 每次改动后重跑 `run_all`（11 步）与三套指纹工具（`offline_eval` / `median_study` / `keymap_audit`）。
