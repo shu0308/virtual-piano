@@ -6043,3 +6043,66 @@ python -m tools.night.make_release --verify <发布目录>
 2. 「`shadow_veto` / `contact_model` 守卫链抽基类」——§36.7 记着的那笔账，前置条件是把
    两层的行为契约先写成断言。
 3. 三份 `percentile` 合并，并附一份"合并前后所有已发表数字逐字相同"的复核。
+
+---
+
+## 39. 收尾自查补遗：工具表漏了 6 个脚本
+
+### 39.1 怎么发现的
+
+第 20 轮我在 §36.9 与 §37.6 里写过两句承诺：「README 的工具表缺 5 个脚本
+（`shadow_probe`、`baseline_study`、`threshold_curve`、`thumb_anchor_compare`、
+`thumb_motion_axes`），一个都没提 → 收口轮补齐」。收口轮（§38）我没有补表，而是把根目录
+`README.md` 的索引指向了附录 §4——理由写的是"那里每行都有复跑命令"。
+
+这个替代不成立：**附录是按"实验编号"索引的，不是按工具名**。所以"`shadow_probe` 到底
+干什么的"这个问题，根 README 答不了、附录也答不了。工具表的位置其实是
+`tools/night/README.md`（我在 §36.9 里笼统写成"README"，是第二个错），而那张表**确实**
+停在十一轮之前。
+
+交付完之后你问了一句"确定都提交完了吗"，我因此回头把 `tools/night/*.py` 与那张表逐条
+对照了一遍，缺口如下（按表里的"文件 / 作用 / 命令"三列）：
+
+| 脚本 | 表里原来有什么 | 状态 |
+| --- | --- | --- |
+| `threshold_curve.py` | 无 | **缺** |
+| `baseline_study.py` | 无 | **缺** |
+| `shadow_probe.py` | 无 | **缺** |
+| `thumb_motion_axes.py` | 无 | **缺** |
+| `thumb_anchor_compare.py` | 无 | **缺** |
+| `thumb_landmark_quality.py` | 无 | **缺**（连"口径"节都没有） |
+| `thumb_study.py` | 有「`thumb_study.py` 的口径」一整节，**但没有表行** | 半缺 |
+
+顺带发现同一张表里还有两行过期：`render_pages.py` 写"渲染 15 个页面"（实际 **16**）、
+`run_all.py` 写"12 步"（实际 **13** 步）。
+
+### 39.2 补了什么（提交 `73525b7`）
+
+- 6 个缺失脚本各补一行：**测什么 / 那个让它值得写的数字 / 命令**。例如
+  `thumb_anchor_compare` 那行写"实测 MCP p50 11.77mm → CMC 22.18mm"，因为那个数字就是
+  改参照点的依据。
+- `thumb_study` 补表行（它原来只有口径节，从表里点不到）。
+- `render_pages` 15 → **16** 页；`run_all` 12 → **13** 步，并把 13 步都列出来
+  （11 组实验/构建 + 录屏评测 + 帧剖析）。
+- 产物清单补齐：`threshold_curve.json`、`baseline_study.json`、`shadow_probe.json`、
+  `tap_protocol.json`、`thumb_study.json`、`thumb_motion_axes.json`、
+  `thumb_anchor_compare.json`、`thumb_landmark_quality.json`、`frame_tradeoff.json`。
+- 表尾加一句指路：数字与口径看 `docs/附录-实验汇总.md`，不能引用的数字看它的 §3。
+
+复查方式：把 `tools/night/*.py` 的 31 个文件名逐个回搜 `tools/night/README.md`，
+**31 个全部命中**（原来是 25/31）。
+
+### 39.3 一处需要更正的表述
+
+提交 `73525b7` 的标题写的是"the six tools"，实际新增的是 **7 行**（6 个真缺失 +
+`thumb_study` 的半缺）。按本项目"不 amend 已提交记录"的规矩没有改那次提交，以本节为准。
+
+### 39.4 这一轮的教训
+
+**"把承诺改成指向别处"不算兑现承诺。** §36.9 说"收口轮补齐工具表"，§38 却把它换成了
+"根 README 指向附录"——这看起来像完成，实际是换了个说法绕过去。如果不是被追问
+一句"确定都提交完了吗"，这个缺口会一直留在交付物里。
+
+另一条：文档里写"README"这种笼统指代时，要说清是哪个 README。这个仓库里有
+根 `README.md`、根 `README.txt`（发布物里给人看的）、`tools/night/README.md`
+（工具表）三份，混着叫必然出错。
