@@ -25,7 +25,7 @@ from src.core.vision import CameraCapture, HandTracker, VisionSmoother, detect_m
 
 BPM = 72
 LEAD_IN = 3.0
-# B confirms a press on release, but grades the original downstroke.
+# Allow late release-only events to be graded by the original downstroke.
 RELEASE_GRACE = DETECTOR_CONFIG.max_press_duration + .1
 
 # 游戏界面里摄像头画面的目标尺寸：宽度刚好等于上方键盘的绘制宽度。
@@ -192,9 +192,11 @@ class CameraSnapshot:
     fps: float = 0.0
     failed: bool = False
     unmatched: int = 0
-    # 当前指尖悬停命中的键号；主界面键盘用它做高亮（旧版只有鼠标悬停，相机链路
-    # 算出来的键根本没有传给主键盘，表现就是“标定成功了但键盘不亮”）。
+    # 悬停只作诊断/麦克风候选，不能当成实际敲击。
     hover: int | None = None
+    frame_age_ms: float | None = None
+    inference_ms: float | None = None
+    decision_ms: float | None = None
 
 
 class CameraPlay:
@@ -268,24 +270,7 @@ class CameraPlay:
         paper = self.config["keyboard_paper"]
         layout = load_layout(paper)
         vision_cfg = self.config.get("vision", {})
-        # 平滑参数从配置来：x 强平滑、y 弱平滑，避免把敲击速度一起抹平。
-        smoother = VisionSmoother(
-            min_cutoff=float(vision_cfg.get("x_min_cutoff", 2.5)),
-            beta=float(vision_cfg.get("x_beta", 8.0)),
-            d_cutoff=float(vision_cfg.get("d_cutoff", 1.0)),
-            y_min_cutoff=float(vision_cfg.get("y_min_cutoff", 10.0)),
-            y_beta=float(vision_cfg.get("y_beta", 20.0)),
-            median_window=int(vision_cfg.get("median_window", 3)),
-            max_step=float(vision_cfg.get("max_step", 0.18)),
-            reset_after_s=float(vision_cfg.get("reset_after_s", 0.5)),
-            hold_s=float(vision_cfg.get("hold_s", 0.5)),
-            # 拇指（4 号点）横向摆幅大、滤波滞后明显，单独用更“跟手”的参数。
-            thumb_min_cutoff=float(vision_cfg.get("thumb_x_min_cutoff", 6.0)),
-            thumb_beta=float(vision_cfg.get("thumb_x_beta", 16.0)),
-            thumb_y_min_cutoff=float(vision_cfg.get("thumb_y_min_cutoff", 16.0)),
-            thumb_y_beta=float(vision_cfg.get("thumb_y_beta", 30.0)),
-            thumb_median_window=int(vision_cfg.get("thumb_median_window", 1)),
-        )
+        smoother = VisionSmoother.from_config(vision_cfg)
         calibration = session = chart = tap = None
         # 高亮跟随当前“实际在敲 / 压得最深”的指尖，而不是固定画在食指上。
         # 传入纸面键位布局：黑键优先用 key_at_stable 判定，避免高亮卡在白键。
@@ -299,6 +284,7 @@ class CameraPlay:
         last_frame = monotonic()
         last_log = last_frame
         interval_start, frame_count, fps = last_frame, 0, 0.0
+        decision_ms = None
         message = "让纸上四个角标全部入镜，再点击「标定琴键」"
         feedback = ""
         finished = False
@@ -310,6 +296,8 @@ class CameraPlay:
                     raise RuntimeError("未收到摄像头画面，请检查连接后重新打开")
                 continue
             frame, ts = item
+            frame_age_ms = max(0.0, clock.now() - ts) * 1000
+            inference_ms = None
             last_frame = monotonic()
             frame_count += 1
             if last_frame - interval_start >= .5:
@@ -328,8 +316,10 @@ class CameraPlay:
                     command, song = self.commands.get_nowait()
                 except Empty:
                     break
-                if command == "play":
-                    sink.play(song)
+                if command == "note_played":
+                    # 键鼠已直接发声，麦克风不应把回放当成新的纸键输入。
+                    if mic is not None:
+                        mic.note_played(clock.now())
                 elif command == "calibrate":
                     calibration = session = chart = tap = None
                     focus.reset()
@@ -341,10 +331,11 @@ class CameraPlay:
                     marker_error = None
                     calib_started = monotonic()
                     message = "正在多帧采集角标，请保持纸和手不动…"
-                elif command == "round" and calibration is not None:
+                elif command == "round" and (calibration is not None or calib_samples is not None):
                     chart = song_track(song) if song is not None else None
                     sink.stop_all()
-                    session = PianoSession(self.config, sink, chart or NoteTrack(), calibration)
+                    # 标定过程中收到的曲目保留到标定成功，倒计时从首个可用帧算起。
+                    session = None
                     tap = None
                     finished, feedback, unmatched = False, "", 0
 
@@ -397,13 +388,18 @@ class CameraPlay:
             tap_results = []
             if calibration is not None:
                 if session is None:
-                    session = PianoSession(self.config, sink, NoteTrack(), calibration)
+                    session = PianoSession(self.config, sink, chart or NoteTrack(), calibration, start_ts=ts)
+                    decision_ms = None
+                inference_start = monotonic()
                 raw_hands = tracker.detect(frame, ts)
+                inference_ms = (monotonic() - inference_start) * 1000
                 hand_frame = smoother.process(raw_hands, ts)
                 # 检测也改用平滑后的点：旧代码把原始抖动用去判定、平滑点只用于预览，
                 # 等于"心里想稳、手上却按抖动的键"。新版平滑器对 y 几乎不拖尾，
                 # 不会削掉敲击速度，因此可以放心把平滑结果同时用于显示和判定。
                 for event, judgement in session.process(hand_frame, width, height):
+                    # 采集时钟内的越阈→确认等待，不包含模型计算或声卡缓冲。
+                    decision_ms = max(0.0, ts - session.epoch - event.ts) * 1000
                     tap_results.append((event, judgement))
                     triggered_finger = FINGERS[event.finger]  # 本帧实际触发的手指
                     if mic is not None:
@@ -416,14 +412,17 @@ class CameraPlay:
                     focus_tip = picked[3]
                 # 麦克风辅助：只有“视觉上确实有手指压向某个键”时才允许补音。
                 # 这样环境噪声、说话声不会被当成敲击；补出的音与视觉音走同一条下游。
-                if mic is not None and mic.active and picked is not None:
+                if mic is not None and mic.active and (picked is None or hand_frame.interpolated):
+                    # 没有真实指尖时清掉旧敲击，避免在下一帧给刚入镜的手补出假首音。
+                    mic.poll(None)
+                elif mic is not None and mic.active:
                     depth_mm = self._tip_depth_mm(picked[4], picked[3], calibration, height)
                     # 只有“指尖确实落在键床上”的候选才允许麦克风补音；
                     # 键床边缘吸附出来的键仅用于高亮，不能据此发声。
                     pending = (picked[2], depth_mm) if picked[5] else None
-                    for key, _onset in mic.poll(pending):
+                    for key, onset in mic.poll(pending):
                         injected = session.inject_tap(
-                            key, .85, FINGERS.index(picked[1]))
+                            key, .85, FINGERS.index(picked[1]), captured_at=onset)
                         if injected is None:
                             continue
                         tap_results.append(injected)
@@ -437,7 +436,8 @@ class CameraPlay:
                               f"vel={event.velocity:.2f} conf={event.confidence:.2f}",
                               flush=True)
                     self.taps.put(TapEvent(
-                        shown_at - max(0.0, ts - session.epoch - event.ts),
+                        # 用采集时钟还原落键时刻，避免把本帧推理耗时计入节拍。
+                        shown_at - max(0.0, clock.now() - session.epoch - event.ts),
                         event.finger, event.key_id, event.velocity, event.confidence,
                     ))
                     if chart is not None and not finished and event.ts >= LEAD_IN - .2:
@@ -490,7 +490,9 @@ class CameraPlay:
                 preview = _preview_notice(cv2, preview, message)
             self.snapshot = CameraSnapshot(message, preview, calibration is not None,
                                            tap, chart, elapsed, stats, feedback, finished, fps,
-                                           unmatched=unmatched, hover=hover)
+                                           unmatched=unmatched, hover=hover,
+                                           frame_age_ms=frame_age_ms, inference_ms=inference_ms,
+                                           decision_ms=decision_ms if session else None)
             # 每秒一条链路健康日志：帧率、识别到的手/悬停键、时钟、已发声数。
             if self.debug and last_frame - last_log >= 1.0:
                 last_log = last_frame

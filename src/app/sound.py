@@ -56,6 +56,10 @@ class PianoSound:
         self.error = False
         self.last_error = ""
         self.device_name = ""
+        self.prefer_wasapi = bool(cfg.get("prefer_wasapi", True))
+        self.backend = ""
+        self.output_ms = None
+        self.queue_ms = None
         self.rate = 0
         self.tones: list[np.ndarray] = []
         self.pending = SimpleQueue()
@@ -68,31 +72,65 @@ class PianoSound:
         self._open()
 
     # ------------------------------------------------------------------
+    def _outputs(self):
+        """只尝试与默认扬声器同名的 WASAPI 共享设备，保留原输出作回退。"""
+        default = sd.query_devices(kind="output")
+        backend = "Default"
+        if "hostapi" in default:
+            try:
+                apis = sd.query_hostapis()
+                backend = apis[default["hostapi"]]["name"]
+                if self.prefer_wasapi and backend in ("MME", "Windows DirectSound"):
+                    for api in apis:
+                        if api["name"] != "Windows WASAPI":
+                            continue
+                        index = api["default_output_device"]
+                        if index < 0:
+                            continue
+                        device = sd.query_devices(index)
+                        if (device["name"] == default["name"]
+                                and device["max_output_channels"] > 0):
+                            yield index, device, "WASAPI"
+            except Exception as exc:
+                if self.verbose:
+                    print(f"[audio] WASAPI 枚举失败，使用默认输出：{exc}")
+        yield None, default, backend
+
     def _open(self) -> bool:
-        """打开（或重建）输出流。失败时只记录错误，绝不抛给调用方。"""
+        """低延迟输出无法打开时，在同一次调用内尝试系统默认设备。"""
         try:
-            info = sd.query_devices(kind="output")
-            rate = int(info["default_samplerate"])
-            self.tones = [piano_tone(name, rate) for name in self.names]
-            self.rate = rate
-            t = np.arange(round(rate*.036))/rate
-            self.clicks = [(.36*np.sin(2*np.pi*f*t)*np.exp(-135*t)).astype(np.float32)
-                           for f in (1050, 1600)]
-            self._clock = None
-            self.stream = sd.OutputStream(
-                samplerate=rate, channels=1, dtype="float32", latency="low", callback=self.mix
-            )
-            self.stream.start()
-            self.device_name = str(info.get("name", ""))
-            self.rate = rate
-            self.error = False
-            self.last_error = ""
-            return True
-        except Exception as exc:  # noqa: BLE001 - 没声卡也要能把界面跑起来
-            self.close()
+            for index, info, backend in self._outputs():
+                try:
+                    rate = int(info["default_samplerate"])
+                    self.tones = [piano_tone(name, rate) for name in self.names]
+                    self.rate = rate
+                    t = np.arange(round(rate*.036))/rate
+                    self.clicks = [(.36*np.sin(2*np.pi*f*t)*np.exp(-135*t)).astype(np.float32)
+                                   for f in (1050, 1600)]
+                    self._clock = None
+                    opts = {} if index is None else {"device": index}
+                    self.stream = sd.OutputStream(
+                        samplerate=rate, channels=1, dtype="float32", latency="low",
+                        callback=self.mix, **opts
+                    )
+                    self.stream.start()
+                    self.device_name = str(info.get("name", ""))
+                    self.backend = backend
+                    latency = getattr(self.stream, "latency", None)
+                    self.output_ms = 1000 * latency if isinstance(latency, (int, float)) else None
+                    self.error = False
+                    self.last_error = ""
+                    return True
+                except Exception as exc:
+                    self.close()
+                    if index is None:
+                        raise
+                    if self.verbose:
+                        print(f"[audio] {backend} 打开失败，切回默认设备：{exc}")
+        except Exception as exc:
             self.error = True
             self.last_error = f"{type(exc).__name__}: {exc}"
-            return False
+        return False
 
     def _recover(self) -> bool:
         """输出流掉线后限频重建（1.5s 内最多一次），避免每帧都重开设备。"""
@@ -123,7 +161,7 @@ class PianoSound:
         if stream is None or not stream.active:
             if not self._recover():
                 return  # 没有可用输出：保持静音，但 error 已置位，界面会提示
-        self.pending.put(key)
+        self.pending.put((key, monotonic()))
 
     def transpose(self, names):
         self.names = list(names)
@@ -136,9 +174,10 @@ class PianoSound:
         try:
             while True:
                 try:
-                    key = self.pending.get_nowait()
+                    key, queued_at = self.pending.get_nowait()
                 except Empty:
                     break
+                self.queue_ms = (monotonic() - queued_at) * 1000
                 if 0 <= int(key) < len(self.tones):
                     self.voices.append((self.tones[int(key)], 0))
             remaining = []
@@ -175,6 +214,8 @@ class PianoSound:
 
     def close(self) -> None:
         stream, self.stream = self.stream, None
+        self.backend = ""
+        self.output_ms = self.queue_ms = None
         if stream is not None:
             try:
                 stream.close()

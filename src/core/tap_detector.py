@@ -15,7 +15,7 @@
    单帧向上跳变不会把基线抬高，避免随后的真实下压被吃掉。
 4. **滑音抑制**：按下期间如果横向漂移超过“键宽 × slide_x_ratio”，或者
    同一次按压覆盖了多个键且单一键占比不足，就判定为“指尖划过键位”并丢弃。
-5. **时长约束**：太短是抖动，太长是按住不放，都不是“敲击”。
+5. **时长约束**：保留最短按压时长，证据充分可提前发声，回弹前不重复触发。
 6. **可见性/插值门控**：A 部分插值出来的点或低 visibility 的点不能作为证据。
 7. **丢失结算**：按压已成立但回弹帧丢失时，只要证据够也照常发声
    （``settle_on_loss``），而不是整次丢弃——否则快速敲击会“按下去了却没声音”。
@@ -99,12 +99,15 @@ class _Tracker:  # 指尖跟踪状态
     last_depth: float | None = None  # 最近一次有效样本的深度（毫米）
     smooth_v: float = 0.0  # 一阶低通后的纵向速度（毫米/秒）
     prev_depth: float | None = None  # 上一有效帧的深度，用于亚帧插值与“新一次下压”判定
+    prev_key: int | None = None  # 上一有效样本所在纸键
+    prev_x: float = 0.0
     prev_t: float | None = None  # 上一有效帧的时刻，用于亚帧插值
     state: _State = _State.IDLE  # 当前状态
     press: _Press | None = None  # 进行中的按压（仅 PRESSING 时非空）
     missing: int = 0  # 连续不可见/丢失的帧数
     last_seen: float | None = None  # 最近一次出现在画面中的时刻
     cooldown_until: float = -1e9  # 冷却截止时刻，丢弃后短时间内不再触发
+    needs_release: bool = False  # 提前结算后，必须先观察到回弹再允许同指起音
     warmup: int = 0  # 还剩多少帧用于建立静止基线
     warmup_min_y: float | None = None  # 预热期间见过的最高指尖位置（y 最小）
     # --- 多指/和弦相关：手部相对深度 ---
@@ -204,6 +207,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         for tracker in self._trackers.values():  # 遍历所有跟踪器
             tracker.state = _State.IDLE  # 回到空闲状态
             tracker.press = None  # 丢弃未闭合的按压
+            tracker.needs_release = False
             tracker.missing = 0  # 清空丢失计数
             tracker.prev_t = None  # 断开跨帧插值链路
             tracker.prev_depth = None  # 断开新下压的证据链
@@ -277,6 +281,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         if tracker.last_t is not None and now - tracker.last_t > cfg.baseline_reset_gap:
             tracker.rest_y = None
             tracker.rest_rel = None
+            tracker.needs_release = False
             tracker.warmup = cfg.baseline_warmup_frames
             tracker.warmup_min_y = None
             tracker.warmup_min_rel = None
@@ -321,6 +326,8 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             tracker.prev_depth = None  # 断开“连续两次观测”的证据链
             tracker.smooth_v = 0.0  # 速度清零，避免跨不可见帧累积
             return event  # 直接返回（可能为空）
+        tracker.prev_x = tip.x
+        tracker.prev_key = tip.key_id
         tracker.prev_t = now  # 记录本帧时刻，供下次亚帧插值
         tracker.prev_depth = depth  # 记录本帧深度，供下次亚帧插值
         tracker.last_t = now  # 记录有效样本时刻
@@ -339,7 +346,14 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         # 预热：刚看到指尖时，用户可能已经把手指按在纸上。
         # 如果直接把第一帧当“静止高度”，之后永远压不到阈值（基线太低）。
         # 先观察几帧，取最高点（y 最小）作为悬停基线，再开始判定。
-        if tracker.warmup > 0:
+        # 首个真实样本只能建基线。预热中若已出现相对掌心的明确下压，
+        # 把它交给正常的按压状态机，仍须后续帧确认，绝不直接发声。
+        early_stroke = (
+            valid and tracker.prev_depth is not None and tracker.prev_depth < enter <= depth
+            and velocity >= cfg.min_down_velocity
+            and (relative_depth is None or relative_depth >= enter * .65)
+        )
+        if tracker.warmup > 0 and not early_stroke:
             if valid:
                 if tracker.warmup_min_y is None or tip.y < tracker.warmup_min_y:
                     tracker.warmup_min_y = tip.y
@@ -353,6 +367,11 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             return None
         if not valid:  # 不可信样本
             return None  # 不作为按下证据
+        tracker.warmup = 0
+        if tracker.needs_release:
+            if depth > self._exit_threshold(tracker.finger):
+                return None
+            tracker.needs_release = False
         # 基线要能跟手整体上下移动，但必须“上快下慢”：
         # - 手指抬得比基线还高（> baseline_lift_mm）：说明基线估计偏低，快速跟上去；
         # - 手指在基线附近/略低：慢慢跟，避免把真正的下压当成基线漂移吃掉。
@@ -414,7 +433,28 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         tracker.missing = 0  # 重置丢失计数
         self._log(f"越阈进入按压 {tracker.hand}/{tracker.finger} "
                   f"depth={depth:.1f}mm v={velocity:.0f}mm/s key={key}")
-        return None  # 按下瞬间不产生事件，等回弹后再输出
+        # 低帧率下，两帧之间可能已完成大部分下压。必须在上一帧已有
+        # 明确下沉、这一帧继续主动弯曲且键位稳定时，才使用越阈前的证据。
+        # 只有一个突变样本、整手平移或未标定时仍等待下一帧。
+        if (cfg.hold_commit_seconds > 0 and self._calibrated
+                and key is not None and key == tracker.prev_key
+                and tracker.prev_t is not None and now - tracker.prev_t <= .1
+                and tracker.prev_depth >= .5 * enter and tracker.smooth_v >= velocity_floor
+                and abs(tip.x - tracker.prev_x) <= self._layout.key_width * .35
+                and velocity >= 2 * cfg.min_down_velocity
+                and relative_depth is not None and relative_depth >= 2 * enter):
+            return self._commit_held(tracker, now)
+        return None
+
+    def _commit_held(self, tracker: _Tracker, now: float) -> TapEvent | None:
+        # _finish_press 仍检查最短时长、帧数、键位、置信度和被动联动。
+        event = self._finish_press(tracker, now, now)
+        if event is not None:
+            tracker.needs_release = True
+            tracker.state = _State.IDLE
+            tracker.press = None
+            tracker.missing = 0
+        return event
 
     def _handle_pressing(self, tracker: _Tracker, now: float, tip: Landmark, depth: float, relative_depth: float | None, velocity: float, valid: bool) -> TapEvent | None:  # 按压态逻辑
         """按压态：累积证据，判断滑音/超时，或在回弹时输出事件。"""
@@ -459,26 +499,30 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             # 起始帧在纸面上方，透视偏移最大，旧代码却用它一票否决，是错键主因。
             press.key_votes[key] = press.key_votes.get(key, 0.0) + max(depth, 1e-6)
         if depth > exit_:  # 还没回到抬起阈值
-            # 按住不抬：钢琴演奏里手指经常停在键上。旧逻辑只在回弹时结算，
-            # 一直按着会被 max_press_duration 丢掉 → 表现为“按了不响”。
-            # 压下超过 hold_commit_seconds 且证据足够就先结算一次；
-            # 结算后回到 IDLE，下一帧 prev_depth 仍 >= enter，不会按住重复触发。
-            hold = float(getattr(cfg, "hold_commit_seconds", 0.10))
-            if hold > 0 and now - press.t_start >= max(hold, cfg.min_press_duration):
-                event = self._finish_press(tracker, now, now)
-                if event is not None:
-                    tracker.state = _State.IDLE
-                    tracker.press = None
-                    tracker.missing = 0
-                    tracker.cooldown_until = now + cfg.refractory_seconds
-                    return event
-            return None  # 继续等待回弹
+            # 连续两帧落在同一键、下压充分且横向稳定时提前确认。
+            # 轻按、手腕整体下沉、跨键等仍等回弹或完整的 hold 窗口。
+            enter = self._enter_threshold(tracker.finger)
+            firm = (
+                key is not None and key == press.key_start
+                and len(press.key_votes) == 1 and len(press.keys) == press.frames
+                and tracker.prev_depth is not None and tracker.prev_depth >= enter
+                and depth >= enter and press.depth_peak >= 1.25 * enter
+                and press.velocity_peak >= cfg.min_down_velocity
+                and abs(tip.x - press.x_start) <= self._layout.key_width * .35
+                and (press.rel_depth_peak is None or press.rel_depth_peak >= .65 * enter)
+            )
+            hold = cfg.hold_commit_seconds
+            if hold > 0 and (firm or now - press.t_start >= hold):
+                return self._commit_held(tracker, now)
+            return None
         t_end = self._crossing_time(tracker.prev_t, now, tracker.prev_depth, depth, exit_)  # 亚帧插值求回弹时刻
         event = self._finish_press(tracker, t_end, now)  # 结算这次按压
         tracker.state = _State.IDLE  # 回到空闲态
         tracker.press = None  # 清空按压记录
         tracker.missing = 0  # 清空丢失计数
-        tracker.cooldown_until = now + cfg.refractory_seconds  # 同一指尖短暂冷却，避免抖出第二次
+        # 已确认的音按按下时间去重；抬起后不再为同一根手指额外叠加一个冷却窗。
+        if event is None:
+            tracker.cooldown_until = now + cfg.refractory_seconds
         return event  # 返回可能为 None 的事件
 
     # ------------------------------------------------------------------
@@ -525,7 +569,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         # 不再用 key != key_start 否决：按下开始瞬间指尖还在纸面上方，
         # 透视会让横坐标偏 1~2 个键宽，旧逻辑会把正确的敲击直接丢掉。
         last = self._last_tap_time.get(key)  # 该琴键上一次敲击的按下时刻
-        if last is not None and press.t_start - last < cfg.refractory_seconds:  # 间隔过短
+        if last is not None and press.t_start - last + 1e-9 < cfg.refractory_seconds:  # 间隔过短
             self._log(f"丢弃 {tracker.hand}/{tracker.finger}：同键冷却 "
                       f"{press.t_start - last:.3f}s < {cfg.refractory_seconds}s")
             return None  # 去抖，避免同一次敲击被相邻手指重复触发
@@ -583,7 +627,8 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         同键冷却、可信度），所以不会因为放宽放弃策略而放大误响。
         """
         event = None
-        if settle and self._config.settle_on_loss and tracker.state is _State.PRESSING:
+        if (settle and self._config.settle_on_loss and tracker.state is _State.PRESSING
+                and tracker.press is not None and tracker.press.frames >= 2):
             event = self._finish_press(tracker, now, now)  # 以当前时刻作为抬起时刻结算
         tracker.state = _State.IDLE  # 回到空闲
         tracker.press = None  # 清空按压记录

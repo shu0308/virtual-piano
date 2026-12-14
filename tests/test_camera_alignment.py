@@ -128,16 +128,15 @@ class CameraAlignmentTest(unittest.TestCase):
         self.assertLessEqual(abs(int(xs.min()) - (PANEL_X + self.renderer.left)), 4)
         self.assertLessEqual(abs(int(xs.max()) - (PANEL_X + self.renderer.right)), 4)
 
-    def test_camera_hover_reaches_main_keyboard(self) -> None:
-        # 旧版主键盘只认鼠标，相机算出的 hover 不传给主键盘 → 标定成功也不亮。
-        # 现在 hover_key() 应优先采用相机快照里的指尖落键。
+    def test_camera_hover_alone_does_not_light_a_key(self) -> None:
+        # 悬停用于诊断和选键；正式演奏只给目标音和已触发的音亮灯。
         view = GameView(self.renderer, None, "free")
-        view.pointer = None
-        view.camera = SimpleNamespace(snapshot=CameraSnapshot("已标定", hover=12))
-        self.assertEqual(view.hover_key(), 12)
-        # 没有相机时退回原来的鼠标逻辑（这里鼠标也不在键上 → None）
-        view.camera = None
-        self.assertIsNone(view.hover_key())
+        view.camera = SimpleNamespace(snapshot=CameraSnapshot("已标定", hover=None),
+                                      stop_event=SimpleNamespace(is_set=lambda: False))
+        before = view.frame(1.)
+        view.camera.snapshot = CameraSnapshot("已标定", hover=12)
+        after = view.frame(1.)
+        np.testing.assert_array_equal(before, after)
 
     def test_practice_page_preview_fits_below_keyboard(self) -> None:
         view = GameView(self.renderer, None, "practice")

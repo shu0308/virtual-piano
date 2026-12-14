@@ -62,7 +62,7 @@ class TapDetectionTest(unittest.TestCase):
         t = 0.0
         frames = _hover_frames(t, {"index": (0.50, 0.50, 5)})
         t += 5 * DT
-        # 只在 1.6mm 内轻微浮动，低于 4mm 深度阈值；速度下限也挡不住悬停，
+        # 只在 1.6mm 内轻微浮动，低于 3mm 深度阈值；速度下限也挡不住悬停，
         # 因为深度始终没越阈。
         for value in (0.500, 0.504, 0.500, 0.504, 0.500, 0.504, 0.500, 0.504):
             frames.append(_frame(t, {"index": (0.50, value, 5)}))
@@ -351,9 +351,8 @@ class MultiFingerRecallTest(unittest.TestCase):
         self.assertEqual(events, [])
 
     def test_lost_release_frames_still_sound(self) -> None:
-        # 快速敲击只被拍到 2 帧（< hold_commit_seconds），随后回弹帧 visibility 掉线。
-        # 旧逻辑会直接把整次按压丢掉 → “按下去了却没声音”。
-        config = replace(DETECTOR_CONFIG, active_fingers=("index",))
+        # 禁止提前结算，确保测试真正覆盖回弹帧丢失后的补发路径。
+        config = replace(DETECTOR_CONFIG, active_fingers=("index",), hold_commit_seconds=0)
         detector = TapDetector(config, calibrated=True)
         t, events = 0.0, []
         for _ in range(6):
@@ -362,6 +361,7 @@ class MultiFingerRecallTest(unittest.TestCase):
         for _ in range(2):
             events += detector.process(self._palm_frame(t, {"index": (0.50, 5, 5.0)}))
             t += DT
+        self.assertEqual(events, [])
         for _ in range(4):  # 回弹期指尖全部被判为不可见
             events += detector.process(
                 self._palm_frame(t, {"index": (0.50, 5, 2.0)}, visibility=0.1))

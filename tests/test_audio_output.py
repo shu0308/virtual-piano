@@ -9,6 +9,7 @@ from __future__ import annotations
 import unittest
 
 import numpy as np
+import pytest
 
 import src.app.sound as sound_module
 
@@ -126,6 +127,46 @@ class PianoSoundTest(unittest.TestCase):
         out = self._render(snd, 8)
         self.assertEqual(float(np.max(np.abs(out))), 0.0)
         self.assertTrue(snd.error)
+
+
+@pytest.mark.parametrize("prefer, same, fail, expected", [
+    (True, True, False, [8]),          # same physical output, shared WASAPI
+    (True, True, True, [8, None]),     # open error, recover on the same play attempt
+    (True, False, False, [None]),      # different output: leave the user’s choice alone
+    (False, True, False, [None]),      # explicit opt-out
+])
+def test_windows_output_selection(monkeypatch, prefer, same, fail, expected):
+    class Devices(_FakeSD):
+        def query_hostapis(self):
+            return [{"name": "MME"}, {"name": "Windows WASAPI", "default_output_device": 8}]
+
+        def query_devices(self, device=None, kind=None):
+            return {"hostapi": int(device == 8), "max_output_channels": 2,
+                    "name": "speakers" if same or device is None else "other",
+                    "default_samplerate": 48000 if device == 8 else 44100}
+
+        def OutputStream(self, *, device=None, **kwargs):
+            attempts.append(device)
+            if device == 8 and fail:
+                raise RuntimeError("Unsupported format")
+            stream = super().OutputStream(**kwargs)
+            stream.latency = .022 if device == 8 else .091
+            return stream
+
+    attempts = []
+    monkeypatch.setattr(sound_module, "sd", Devices())
+    snd = sound_module.PianoSound(["C4"], {"audio": {"prefer_wasapi": prefer}})
+    try:
+        assert attempts == expected
+        assert snd.stream.active and not snd.error
+        assert snd.rate == (48000 if expected[-1] == 8 else 44100)
+        assert snd.output_ms == (22 if expected[-1] == 8 else 91)
+        snd.play(0)
+        data = np.zeros((256, 1), dtype=np.float32)
+        snd.mix(data, 256, None, None)
+        assert np.any(data) and snd.queue_ms >= 0
+    finally:
+        snd.close()
 
 
 if __name__ == "__main__":

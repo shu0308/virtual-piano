@@ -168,6 +168,7 @@ class GameView:
         self.camera_index = 0
         self.camera_error = ''
         self.flash_at = 0.0
+        self.show_latency = False
         self.debug_taps = False  # 由 run_game 按 config.debug_taps 打开链路日志
         self.background = np.full((STAGE_HEIGHT, STAGE_WIDTH, 3), APP_BACKGROUND, dtype=np.uint8)
 
@@ -372,19 +373,6 @@ class GameView:
         guide = SCORE_HEIGHT if self.page in ("practice","teaching") else 0
         return self.renderer.key_at_pixel(x - PANEL_X, y - self.panel_y - guide)
 
-    def hover_key(self):
-        """主键盘当前要高亮的键：相机指尖优先，没有手时退回鼠标。
-
-        旧版 frame() 只调用 key_under_pointer()，相机链路算出的 hover 只画在
-        145px 的缩略预览里，主键盘永远不亮——这是“标定成功但没有高亮”的直接断点。
-        """
-        hover = self.key_under_pointer()
-        if self.camera is not None:
-            snapshot = self.camera.snapshot
-            if snapshot is not None and snapshot.hover is not None:
-                hover = snapshot.hover
-        return hover
-
     def play_camera_note(self, key_id, velocity=1.0) -> None:
         """摄像头敲击的最终发声入口：统一走界面线程已有的 PianoSound。
 
@@ -415,10 +403,29 @@ class GameView:
         self.last_tap = event
         self.flash_at = perf_counter()
         if not camera:
-            if self.camera is None:
-                self.sound.play(event.key_id)
-            elif self.camera.thread.is_alive() and not self.camera.stop_event.is_set():
-                self.camera.commands.put(("play", event.key_id))
+            # 键鼠不排队等待下一帧摄像头。纸键由 _NoteSink 直接发声，不能再播一次。
+            self.sound.play(event.key_id)
+            if self.camera is not None:
+                self.camera.commands.put(("note_played", None))
+
+    def draw_latency(self, stage):
+        """最近一次测量；输出设备的报告值并非麦克风实测延迟。"""
+        def ms(value):
+            return "—" if value is None else f"{value:.1f} ms"
+
+        rows = [("输出接口", self.sound.backend or "不可用"),
+                ("设备报告", ms(self.sound.output_ms)),
+                ("等候混音", ms(self.sound.queue_ms))]
+        if self.camera is not None:
+            snap = self.camera.snapshot
+            rows.extend([("每秒帧数", f"{snap.fps:.1f}"),
+                         ("取帧等待", ms(snap.frame_age_ms)),
+                         ("手部识别", ms(snap.inference_ms)),
+                         ("按键确认", ms(snap.decision_ms))])
+        for i, (label, value) in enumerate(rows):
+            y = 476 + 60 * i
+            put_text(stage, label, 22, y, .48, MUTED)
+            put_text(stage, value.removeprefix("Windows "), 22, y+25, .54, WHITE)
 
     def pages(self):
         size = len(self.practice.song.pitches) - int(self.page=="teaching")
@@ -518,6 +525,8 @@ class GameView:
             self.draw_button(stage,SLOW,"<")
             self.draw_button(stage,FAST,">")
             put_text(stage,f"{self.practice.result_page+1} / {self.pages()}",41,354,.61,WHITE)
+        if self.show_latency:
+            self.draw_latency(stage)
         if self.camera is None and self.sound.error:
             put_text(stage, "音频输出不可用", 20, 777, .52, TAP)
         return stage
@@ -721,6 +730,11 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
     def key_press(event):
         now = perf_counter()
         key = event.keysym.lower()
+        if key == "f3" and view.page in PLAY_PAGES:
+            if key not in pressed_keys:
+                pressed_keys.add(key)
+                view.show_latency = not view.show_latency
+            return "break"
         if view.page == "library" and key in ("left", "right", "up", "down"):
             view.move_song_focus(key)
             return "break"
@@ -773,6 +787,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
 
     def tick():
         nonlocal viewport, image, next_frame, backdrop_image, backdrop_size
+        started = perf_counter()
         poll_camera()
         size = canvas.winfo_width(), canvas.winfo_height()
         if min(size) < 32:
@@ -805,7 +820,10 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
         image = ImageTk.PhotoImage(Image.fromarray(pixels))
         canvas.coords(image_id, viewport.x, viewport.y)
         canvas.itemconfigure(image_id, image=image)
-        next_frame = root.after(24, tick)
+        # 把绘制时间计入刷新间隔，保留 Tk 处理输入和其他事件的时间。
+        elapsed_ms = round(1000 * (perf_counter() - started))
+        delay = max(4, 24 - elapsed_ms) if view.page in PLAY_PAGES else 24
+        next_frame = root.after(delay, tick)
 
     def cancel_frame(event):
         if event.widget is root and next_frame is not None:

@@ -15,6 +15,14 @@ py -3.13 -m venv .venv
 
 只用键盘或鼠标时可以跳过下载模型。使用纸键时，请先下载手部识别模型并按 100% 比例打印 [A3 琴键纸](docs/keyboard-a3.pdf)。本版沿用 V8 的视觉和麦克风辅助判定。免安装包中的 Python 运行环境没有纳入源码仓库。
 
+### 延迟诊断与测试
+
+演奏时按 **F3** 显示或收起延迟面板。首次入镜时，让摄像头先看到悬停的手，再敲击。静止贴在纸上的手指需要先抬起再按。若启用低延迟输出后个别电脑出现杂音，可将 `config/dev.json` 的 `audio.prefer_wasapi` 设为 `false` 并重启。
+
+- `python -m scripts.bench_taps` 在 15、30、60 FPS 下回放合成动作，检查首音和判定延迟。无需摄像头或声卡。
+- `python -m pip install pytest` 后用 `python -m pytest tests -rs` 运行全部回归测试。变速集成测试需要 FFmpeg。
+- [延迟指标、测试标准和实机复测方法](docs/latency.md)
+
 [分工与实施计划](docs/分工与计划.md)
 
 | 角色 | 目录 | 分支 |

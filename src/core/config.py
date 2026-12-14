@@ -73,7 +73,7 @@ class DetectorConfig:  # 敲击检测器参数
     baseline_alpha: float = 0.008  # 静止基线（指尖自然高度）的慢速跟随系数
     baseline_fast_alpha: float = 0.55  # 手指抬得比基线还高时的快速跟随系数
     baseline_lift_mm: float = 2.0  # 高于基线多少毫米算“抬起”，触发快速跟随
-    baseline_warmup_frames: int = 5  # 首次出现先观察几帧，取最高点当基线
+    baseline_warmup_frames: int = 2  # 首帧建基线，第二帧已有明确的独立下压时也能起音
     baseline_reset_gap: float = 0.35  # 断流超过多少秒就重建基线（秒）
     # 判定策略：**深度越阈是主条件**，速度只做两件事：
     # 1. 挡住“几乎没在往下走”的纯横向平移（硬下限 = min_down_velocity × 0.2）；
@@ -100,7 +100,8 @@ class DetectorConfig:  # 敲击检测器参数
     min_press_frames: int = 1  # 一次敲击至少要有几帧处于按下状态
     min_press_duration: float = 0.020  # 一次敲击的最短持续时间（秒），过滤瞬时抖动
     # 手指按下后不抬起（钢琴里很常见）时，旧逻辑只等回弹，永远等不到事件。
-    # 按下超过该秒数且证据足够就先结算一次；随后靠 prev_depth 阻止按住期间重复触发。
+    # 深、快、位置稳定的下压可使用连续两个有效运动样本确认。此值是其余按压的等待时间。
+    # 设为 0 时仅在回弹/掉点时结算，供要求完整时长的离线评测使用。
     hold_commit_seconds: float = 0.07
     max_press_duration: float = 1.20  # 一次敲击的最长持续时间（秒），超过视为长按而非敲击
     max_missing_frames: int = 3  # 按键过程中允许连续丢失/不可见的帧数
@@ -112,7 +113,7 @@ class DetectorConfig:  # 敲击检测器参数
     # 多指时相邻指尖互相遮挡，x 抖动会让“压得最深的键”投票分裂；
     # 0.65 会把真实和弦当滑音丢掉。0.50 仍能挡住“划过 2~3 个键”的滑音。
     key_stability_ratio: float = 0.50  # 按下期间主键深度票数占比低于该值就判定为滑音
-    refractory_seconds: float = 0.08  # 同一琴键两次敲击的最小间隔（秒），做去抖
+    refractory_seconds: float = 0.09  # 按越阈时刻去重，与麦克风的 90 ms 窗口一致
     velocity_smoothing: float = 0.45  # 纵向速度的一阶低通系数，越大越平滑
     frame_dt_hint: float = FRAME_DT  # 首帧没有上一帧时用于估速的默认帧间隔
     confidence_threshold: float = 0.20  # 综合可信度低于该值的敲击事件直接丢弃

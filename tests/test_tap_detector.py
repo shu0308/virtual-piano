@@ -1,5 +1,7 @@
 """敲击检测器测试：覆盖“真敲击”与各类“假敲击”。"""
 
+from dataclasses import replace
+
 import pytest  # 测试框架
 
 from src.core.config import DETECTOR_CONFIG  # 默认检测参数
@@ -21,17 +23,20 @@ def make_tap(key: int = 7, t_down: float = 0.5, **kwargs) -> TapMotion:  # 构�
 def test_clean_tap_detected_once_with_accurate_timing():  # 干净敲击应只产生一次事件且时刻准确
     """单次干净敲击：一次事件、键号正确、亚帧时刻误差小于 8ms。"""
     motion = make_tap(key=7, t_down=0.5, hold=0.12)  # 正常敲击
-    events = run_detector([motion], duration=1.0)  # 检测
+    # 离线模式关闭提前结算，才有完整的回弹时刻可供比较。
+    frames = render_session([motion], duration=1.0)
+    scale = frames[0].hands[0].tip(motion.finger).depth_scale_mm
+    events = TapDetector(replace(DETECTOR_CONFIG, hold_commit_seconds=0)).process_many(frames)
     assert len(events) == 1  # 只应有一次敲击
     event = events[0]  # 取出唯一事件
     assert event.key == 7  # 键号正确
     assert event.hand == "right"  # 默认右手
     assert event.finger == "index"  # 默认食指
-    expected_down = motion.crossing_time(DETECTOR_CONFIG.press_depth_enter)  # 解析求越过按下阈值的时刻
-    expected_up = motion.crossing_time(DETECTOR_CONFIG.press_depth_exit, rising=False)  # 解析求越过抬起阈值的时刻
+    expected_down = motion.crossing_time(DETECTOR_CONFIG.press_depth_enter / scale)  # 解析求越过按下阈值的时刻
+    expected_up = motion.crossing_time(DETECTOR_CONFIG.press_depth_exit / scale, rising=False)  # 解析求越过抬起阈值的时刻
     assert event.t_down == pytest.approx(expected_down, abs=0.008)  # 亚帧插值误差应在 8ms 内
     assert event.t_up == pytest.approx(expected_up, abs=0.008)  # 回弹时刻同样准确
-    assert event.duration == pytest.approx(0.213, abs=0.01)  # 时长约为 213ms
+    assert event.duration == pytest.approx(expected_up - expected_down, abs=0.01)
     assert event.confidence > 0.8  # 干净敲击可信度应很高
     assert event.peak_depth >= DETECTOR_CONFIG.press_depth_enter  # 峰值深度必须越过阈值
 
@@ -103,15 +108,17 @@ def test_whole_frame_interpolated_is_rejected():  # 整帧插值不算证据
     assert events == []  # 不应有事件
 
 
-def test_held_press_is_not_a_tap():  # 长按不是敲击
-    """按住超过最大时长应被丢弃。"""
-    motion = make_tap(key=7, t_down=0.3, hold=2.2)  # 按住 2.2 秒
-    events = run_detector([motion], duration=3.0)  # 检测
-    assert events == []  # 长按不产生敲击
+def test_long_hold_sounds_once_live_and_is_rejected_when_release_is_required():
+    frames = render_session([make_tap(t_down=0.3, hold=2.2)], duration=3.0)
+    events = TapDetector().process_many(frames)
+    assert [event.key for event in events] == [7]
+    assert events[0].t_up < .4
+    release_only = replace(DETECTOR_CONFIG, hold_commit_seconds=0)
+    assert TapDetector(release_only).process_many(frames) == []
 
 
 def test_short_refractory_double_tap_is_suppressed():  # 极短间隔的同键重复触发应被抑制
-    """同一琴键 80ms 内的第二次触发应被去抖丢弃。"""
+    """两个手指的动作相隔 80ms，越阈时刻相隔小于 90ms 时只响一次。"""
     motions = [  # 两个手指几乎同时敲同一键
         make_tap(key=5, t_down=0.40, hold=0.08, finger="index"),  # 第一次
         make_tap(key=5, t_down=0.48, hold=0.08, finger="middle"),  # 间隔 80ms 的第二次
@@ -131,14 +138,16 @@ def test_separated_double_tap_is_detected():  # 间隔足够的双击应全部�
     assert events[0].t_down < events[1].t_down  # 结果按时间排序
 
 
-def test_hand_dropout_aborts_press():  # 按到一半手消失应放弃
-    """按压中手部连续丢失超过容忍帧数，不应产生事件。"""
+def test_hand_dropout_can_settle_evidence_but_not_in_strict_mode():
+    """在提前确认前丢失手部，分别验证证据保留和严格丢弃两种策略。"""
     frames = render_session([make_tap(key=7, t_down=0.5, hold=0.2)], duration=1.0)  # 渲染正常轨迹
     for frame in frames:  # 人为制造漏检
         if 0.52 <= frame.timestamp <= 0.68:  # 在按压中段
             frame.hands = []  # 移除所有手
-    events = TapDetector().process_many(frames)  # 检测
-    assert events == []  # 证据不完整，不应产生事件
+    deferred = replace(DETECTOR_CONFIG, hold_commit_seconds=0)
+    assert [event.key for event in TapDetector(deferred).process_many(frames)] == [7]
+    strict = replace(deferred, settle_on_loss=False)
+    assert TapDetector(strict).process_many(frames) == []
 
 
 def test_no_motion_means_no_events():  # 静态画面不应有任何事件
@@ -171,22 +180,23 @@ def test_same_finger_repeat_tap():  # 同一手指连续两次敲击
     assert len(events) == 2  # 两次都应识别
 
 
-def test_slow_press_is_not_a_tap():  # 缓慢下压不是敲击
-    """下压速度低于门限时，即使深度足够也不产生事件。"""
-    motion = make_tap(key=5, t_down=0.60, pre_roll=0.40, peak_depth=0.030)  # 用 400ms 缓慢压下去
-    events = run_detector([motion], duration=1.0)  # 检测
-    assert events == []  # 缓慢动作不算敲击
+def test_slow_press_respects_velocity_floor():
+    motion = make_tap(key=5, t_down=.60, pre_roll=.40, peak_depth=.030)
+    frames = render_session([motion], duration=1.0)
+    # 0.030 × 400 mm / 0.40 s = 30 mm/s；V8 允许这种有意的慢按。
+    events = TapDetector().process_many(frames)
+    assert [e.key for e in events] == [5]
+    assert 24 < events[0].peak_velocity <= 30.01
+    strict = replace(DETECTOR_CONFIG, min_down_velocity=60, velocity_floor_ratio=1)
+    assert TapDetector(strict).process_many(frames) == []
 
 
-def test_flush_aborts_open_press():  # flush 应丢弃未闭合按压
-    """会话中途 flush 后，即使后续回弹也不应补发事件。"""
-    frames = render_session([make_tap(key=7, t_down=0.5, hold=0.2)], duration=1.0)  # 渲染轨迹
-    detector = TapDetector()  # 新建检测器
-    events = []  # 收集事件
-    for frame in frames:  # 逐帧处理
-        if frame.timestamp < 0.56:  # 按压进行中
-            events.extend(detector.process(frame))  # 正常处理
-        elif frame.timestamp < 0.57:  # 在按压中途结束会话
-            detector.flush()  # 丢弃未闭合按压
-            break  # 不再处理后续帧
-    assert events == []  # 不应产生事件
+def test_flush_aborts_open_press():
+    """flush 必须发生在下压已经开始、尚未结算时，之后回弹不能补响。"""
+    frames = render_session([make_tap(key=7, t_down=.5, hold=.2)], duration=1.0)
+    detector = TapDetector()
+    initial = [frame for frame in frames if frame.timestamp < .49]
+    assert detector.process_many(initial) == []
+    detector.flush()
+    assert detector.process_many(frames[len(initial):]) == []
+    assert len(TapDetector().process_many(frames)) == 1

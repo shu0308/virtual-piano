@@ -35,8 +35,9 @@ class OneEuroFilter:
     """One-Euro 滤波器：慢速时强平滑（去抖），快速时弱平滑（不拖尾）。"""
 
     def __init__(self, min_cutoff: float = 1.0, beta: float = 0.007, d_cutoff: float = 1.0):
-        self.min_cutoff = float(min_cutoff)
-        self.beta = float(beta)
+        # 单标量或按关键点排列的阈值矩阵；整只手做一次向量运算。
+        self.min_cutoff = np.asarray(min_cutoff, dtype=np.float64)
+        self.beta = np.asarray(beta, dtype=np.float64)
         self.d_cutoff = float(d_cutoff)
         self._x_prev = None
         self._dx_prev = None
@@ -130,7 +131,7 @@ class LandmarkSmoother:
             y_min_cutoff if thumb_y_min_cutoff is None else thumb_y_min_cutoff)
         self.thumb_y_beta = float(y_beta if thumb_y_beta is None else thumb_y_beta)
         self.thumb_median_window = max(1, int(thumb_median_window))
-        self._filters: dict[str, tuple[list[OneEuroFilter], list[OneEuroFilter]]] = {}
+        self._filters: dict[str, OneEuroFilter] = {}
         self._prev: dict[str, np.ndarray] = {}
         self._history: dict[str, deque[np.ndarray]] = {}
         self._last_t: dict[str, float] = {}
@@ -148,20 +149,13 @@ class LandmarkSmoother:
         self._history.pop(key, None)
         self._last_t.pop(key, None)
 
-    def _ensure(self, key: str) -> tuple[list[OneEuroFilter], list[OneEuroFilter]]:
+    def _ensure(self, key: str) -> OneEuroFilter:
         if key not in self._filters:
-            fx, fy = [], []
-            for index in range(21):
-                if index in THUMB_LANDMARKS:
-                    # 拇指：更高的截止频率/ beta = 更少平滑、更跟手，减少拖动滞后。
-                    fx.append(OneEuroFilter(self.thumb_min_cutoff, self.thumb_beta,
-                                            self.d_cutoff))
-                    fy.append(OneEuroFilter(self.thumb_y_min_cutoff, self.thumb_y_beta,
-                                            self.d_cutoff))
-                else:
-                    fx.append(OneEuroFilter(self.min_cutoff, self.beta, self.d_cutoff))
-                    fy.append(OneEuroFilter(self.y_min_cutoff, self.y_beta, self.d_cutoff))
-            self._filters[key] = (fx, fy)
+            cutoffs = np.tile([self.min_cutoff, self.y_min_cutoff], (21, 1))
+            betas = np.tile([self.beta, self.y_beta], (21, 1))
+            cutoffs[THUMB_LANDMARKS, :] = self.thumb_min_cutoff, self.thumb_y_min_cutoff
+            betas[THUMB_LANDMARKS, :] = self.thumb_beta, self.thumb_y_beta
+            self._filters[key] = OneEuroFilter(cutoffs, betas, self.d_cutoff)
         return self._filters[key]
 
     def update(self, hand: Hand, ts: float) -> Hand:
@@ -171,29 +165,24 @@ class LandmarkSmoother:
         if last_t is not None and float(ts) - last_t > self.reset_after_s:
             self._reset_key(key)
 
-        fx, fy = self._ensure(key)
         lm = np.asarray(hand.landmarks, dtype=np.float64)
         vis = np.asarray(hand.visibility, dtype=np.float64)
         history = self._history.get(key)
         if history is None:
-            history = deque(maxlen=self.median_window)
+            history = deque(maxlen=max(self.median_window, self.thumb_median_window))
             self._history[key] = history
 
-        filtered = np.empty_like(lm)
-        for i in range(21):
-            history.append(lm[i, :2].copy())
-            # x：先中值去尖峰，再 OneEuro；y：直接 OneEuro，保留敲击速度。
-            # 拇指默认不做 3 帧中值（thumb_median_window=1）：中值会额外滞后一帧，
-            # 而拇指本来就因为摆动大而更容易“拖尾”。
-            if i in THUMB_LANDMARKS and self.thumb_median_window <= 1:
-                mx = float(lm[i, 0])
-            else:
-                mx = float(np.median([p[0] for p in history]))
-            x_hat = fx[i](np.array([mx]), ts)[0]
-            y_hat = fy[i](np.array([lm[i, 1]]), ts)[0]
-            filtered[i, 0] = x_hat
-            filtered[i, 1] = y_hat
-            filtered[i, 2] = lm[i, 2]  # z 不参与键位/敲击判定，保持原值
+        # 一帧只追加一次。过去在关节循环内追加，指尖的 x 会与前两个指节混算。
+        history.append(lm[:, 0].copy())
+        xs = np.asarray(history)
+        xy = lm[:, :2].copy()
+        if self.median_window > 1 and len(history) > 1:
+            xy[:, 0] = np.median(xs[-self.median_window:], axis=0)
+        if self.thumb_median_window != self.median_window:
+            thumb = xs[-self.thumb_median_window:, THUMB_LANDMARKS]
+            xy[THUMB_LANDMARKS, 0] = thumb[-1] if len(thumb) == 1 else np.median(thumb, axis=0)
+        filtered = lm.copy()
+        filtered[:, :2] = self._ensure(key)(xy, ts)
 
         prev = self._prev.get(key)
         if prev is not None:
@@ -292,6 +281,28 @@ class VisionSmoother:
             thumb_median_window=thumb_median_window,
         )
         self.dropout = DropoutHandler(hold_s=hold_s)
+
+    @classmethod
+    def from_config(cls, vision_cfg):
+        """摄像头、回放基准和测试共用同一组平滑参数。"""
+        # 平滑参数从配置来：x 强平滑、y 弱平滑，避免把敲击速度一起抹平。
+        return cls(
+            min_cutoff=float(vision_cfg.get("x_min_cutoff", 2.5)),
+            beta=float(vision_cfg.get("x_beta", 8.0)),
+            d_cutoff=float(vision_cfg.get("d_cutoff", 1.0)),
+            y_min_cutoff=float(vision_cfg.get("y_min_cutoff", 10.0)),
+            y_beta=float(vision_cfg.get("y_beta", 20.0)),
+            median_window=int(vision_cfg.get("median_window", 3)),
+            max_step=float(vision_cfg.get("max_step", 0.18)),
+            reset_after_s=float(vision_cfg.get("reset_after_s", 0.5)),
+            hold_s=float(vision_cfg.get("hold_s", 0.5)),
+            # 拇指（4 号点）横向摆幅大、滤波滞后明显，单独用更“跟手”的参数。
+            thumb_min_cutoff=float(vision_cfg.get("thumb_x_min_cutoff", 6.0)),
+            thumb_beta=float(vision_cfg.get("thumb_x_beta", 16.0)),
+            thumb_y_min_cutoff=float(vision_cfg.get("thumb_y_min_cutoff", 16.0)),
+            thumb_y_beta=float(vision_cfg.get("thumb_y_beta", 30.0)),
+            thumb_median_window=int(vision_cfg.get("thumb_median_window", 1)),
+        )
 
     def reset(self) -> None:
         self.smoother.reset()

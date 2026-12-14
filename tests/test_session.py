@@ -28,6 +28,7 @@ def test_calibrated_press_routes_pitch_and_scoring(key_id, release_outside):
     session = PianoSession(config, synth, track, Calibration(np.eye(3)))
     assert not np.any(synth.render_block(256))
     results = []
+    # 保留原来只悬停 4 帧的输入，防止预热再次吞掉首音（25 键及键外回弹）。
     for dy in [0, 0, 0, 0, 8, 12, 12, 12, 0, 0]:
         points = np.tile([x / 420, y / 297, 0.0], (21, 1))
         points[8, 1] = (y + dy) / 297

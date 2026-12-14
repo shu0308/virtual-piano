@@ -6,8 +6,7 @@
     所以这里读帧与推理解耦：读者只往一个"最新帧槽"里写，推理慢了就丢帧。
 
 时间戳：
-    构造函数接收 `now` 时钟函数。生产环境传 C 的 AudioClock.now（音频时钟，
-    全系统唯一时间源）；单测里传假时钟。**不要在模块内部调用 time.time()。**
+    构造函数接收 `now` 时钟函数。桌面版传入与相机线程共享的单调时钟；单测里传假时钟。**不要在模块内部调用 time.time()。**
 """
 
 from __future__ import annotations
@@ -28,38 +27,40 @@ class FrameSlot:
     """线程安全的单槽缓冲，后写入覆盖未被取走的帧。纯 Python，可单测。"""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._ready = threading.Condition()
         self._frame: np.ndarray | None = None
         self._ts = 0.0
         self._seq = 0
         self.dropped = 0
 
     def put(self, frame: np.ndarray, ts: float) -> None:
-        with self._lock:
+        with self._ready:
             if self._frame is not None:
                 self.dropped += 1
             self._frame = frame
             self._ts = float(ts)
             self._seq += 1
+            self._ready.notify()
 
-    def get(self) -> tuple[np.ndarray, float] | None:
-        """取走最新帧；没有新帧返回 None（调用方应跳过这一拍）。"""
-        with self._lock:
+    def get(self, timeout: float = 0.0) -> tuple[np.ndarray, float] | None:
+        """取走最新帧。生产者直接唤醒等待者，不轮询、不累积旧帧。"""
+        with self._ready:
             if self._frame is None:
-                return None
+                if timeout <= 0 or not self._ready.wait_for(lambda: self._frame is not None, timeout):
+                    return None
             frame, ts = self._frame, self._ts
             self._frame = None
             return frame, ts
 
     def peek(self) -> tuple[np.ndarray, float] | None:
-        with self._lock:
+        with self._ready:
             if self._frame is None:
                 return None
             return self._frame, self._ts
 
     @property
     def seq(self) -> int:
-        with self._lock:
+        with self._ready:
             return self._seq
 
 
@@ -135,16 +136,7 @@ class CameraCapture:
 
     def read(self, timeout: float = 0.0) -> tuple[np.ndarray, float] | None:
         """取最新帧；timeout>0 时等一小会儿。没有新帧返回 None。"""
-        item = self.slot.get()
-        if item is not None or timeout <= 0:
-            return item
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            item = self.slot.get()
-            if item is not None:
-                return item
-            time.sleep(0.002)
-        return None
+        return self.slot.get(timeout)
 
     def close(self) -> None:
         self._running = False

@@ -86,7 +86,7 @@
     "baseline_alpha": 0.008,
     "baseline_fast_alpha": 0.55,
     "baseline_lift_mm": 2.0,
-    "baseline_warmup_frames": 5,
+    "baseline_warmup_frames": 2,
     "baseline_reset_gap": 0.35,
     "press_depth_enter": 3.0,
     "press_depth_exit": 1.8,
@@ -100,7 +100,7 @@
     "settle_on_loss": true,
     "slide_x_ratio": 0.9,
     "key_stability_ratio": 0.5,
-    "refractory_seconds": 0.08,
+    "refractory_seconds": 0.09,
     "velocity_smoothing": 0.45,
     "confidence_threshold": 0.2
   },
@@ -186,6 +186,7 @@
     "black_key_height_ratio": 0.6333333333333333
   },
   "audio": {
+    "prefer_wasapi": true,
     "samplerate": 44100,
     "block": 256,
     "voice_cap": 64,

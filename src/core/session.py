@@ -1,5 +1,6 @@
 """Connect A's calibrated frames, B's detector and C's clock, synth and judge."""
 from dataclasses import fields, replace
+from math import isfinite
 
 import numpy as np
 
@@ -15,7 +16,7 @@ _TIP_NAMES = {index: finger for finger, index in TIP_INDEX.items()}
 
 
 class PianoSession:
-    def __init__(self, config, synth, track, calibration):
+    def __init__(self, config, synth, track, calibration, *, start_ts=None):
         self.synth = synth
         self.calibration = calibration
         self.layout = KeyboardLayout(config["keyboard_paper"])
@@ -38,7 +39,8 @@ class PianoSession:
         self.judge = Judge(track, offset_ms=config.get("offset_ms", 0))
         if not synth.clock.started:
             raise RuntimeError("Start the audio clock before opening a session")
-        self.epoch = synth.clock.now()
+        # 标定和切歌在读帧之后执行，当前帧仍是有效的第一帧悬停样本。
+        self.epoch = synth.clock.now() if start_ts is None else float(start_ts)
 
     def capture_timestamp(self):
         """Read at frame capture, before hand inference."""
@@ -123,7 +125,7 @@ class PianoSession:
         self.detector.mark_key_tapped(key_id, timestamp)
 
     def inject_tap(self, key_id: int | None, velocity: float = .85,
-                   finger: int = 1):
+                   finger: int = 1, *, captured_at: float | None = None):
         """麦克风辅助敲击：不经过视觉阈值，直接发声并计入判定。
 
         返回 ``(TapEvent, Judgement)``，与 ``process`` 的输出格式一致，
@@ -131,7 +133,12 @@ class PianoSession:
         """
         if key_id is None:
             return None
-        ts = float(self.synth.clock.now() - self.epoch)
+        # 麦克风回调与取帧共用时钟。按采集时刻计分和去重，排除标定或重开前的旧声响。
+        now = self.synth.clock.now()
+        onset = now if captured_at is None else float(captured_at)
+        if not isfinite(onset) or onset < self.epoch or onset > now:
+            return None
+        ts = onset - self.epoch
         event = TapEvent(ts, int(finger), int(key_id), float(velocity), .9)
         self.synth.play(event.key_id, event.velocity)
         self.detector.mark_key_tapped(event.key_id, ts)

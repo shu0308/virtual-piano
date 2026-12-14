@@ -24,6 +24,8 @@ from time import monotonic
 
 import numpy as np
 
+from src.core.config import DETECTOR_CONFIG
+
 
 class OnsetAnalyzer:
     """把连续的音频块判定成“敲击起始点”（纯计算，无设备依赖）。
@@ -47,7 +49,7 @@ class OnsetAnalyzer:
         min_peak_db: float = -34.0,
         max_floor_db: float = -38.0,
         attack_db: float = 6.0,
-        refractory_s: float = 0.09,
+        refractory_s: float = DETECTOR_CONFIG.refractory_seconds,
         noise_hold_s: float = 1.2,
         release_hold_s: float = 1.0,
     ) -> None:
@@ -103,7 +105,7 @@ class OnsetAnalyzer:
             return None
         if (db >= self.min_peak_db and self.snr_db >= self.min_snr_db
                 and attack >= self.attack_db
-                and now - self._last_onset >= self.refractory_s):
+                and now - self._last_onset + 1e-9 >= self.refractory_s):
             self._last_onset = now
             self.onsets += 1
             return float(now)
@@ -189,7 +191,7 @@ class MicCapture:
                 min_snr_db=float(cfg.get("min_snr_db", 14.0)),
                 min_peak_db=float(cfg.get("min_peak_db", -34.0)),
                 max_floor_db=float(cfg.get("max_floor_db", -38.0)),
-                refractory_s=float(cfg.get("refractory_ms", 90)) / 1000.0,
+                refractory_s=float(cfg.get("refractory_ms", DETECTOR_CONFIG.refractory_seconds * 1000)) / 1000.0,
                 noise_hold_s=float(cfg.get("noise_hold_s", 1.2)),
             )
             # 只开输入流：与界面的 OutputStream 是两个方向，不会互相抢设备。

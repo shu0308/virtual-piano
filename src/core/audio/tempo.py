@@ -30,11 +30,11 @@ def render_variants(source: Path, output_dir: Path, rates: tuple[float, ...] = R
     since FFmpeg 4.1 but skip samples instead of blending), so anything outside
     that band must be chained by hand.
     """
-    if shutil.which("ffmpeg") is None:
-        raise RuntimeError("ffmpeg is required to render tempo variants")
     for rate in rates:
         if not 0.5 <= rate <= 2.0:
             raise ValueError(f"rate {rate} needs chained atempo filters; keep it within 0.5-2.0")
+    if any(rate != 1.0 for rate in rates) and shutil.which("ffmpeg") is None:
+        raise RuntimeError("ffmpeg is required to render tempo variants")
     output_dir.mkdir(parents=True, exist_ok=True)
     rendered: dict[float, Path] = {}
     for rate in rates:
