@@ -215,6 +215,69 @@ class Viewport:
                 (y - self.y) * STAGE_HEIGHT // self.height)
 
 
+# --- 窗口尺寸下限（第 32 轮）--------------------------------------------------
+# 舞台固定 1120×1024，`Viewport.fit` 只会等比缩小；窗口小到一定程度，最小的
+# .36 档字（练习页的 BPM 单位）在屏幕上只剩三四个像素，整页看过去就是一堆碎片。
+# 所以给一个明确下限：低于它就不画整页，只画一句“窗口太小，请放大或全屏”。
+#
+# 为什么是 900×600 而不是 1000×700：1280×720 的笔记本扣掉标题栏（本机实测
+# 31px）后客户区只有 1280×689，定 700 会让这一类机器一开窗就被提示“窗口太小”
+# ——而它其实还能画出 0.673 的缩放（最小的字 6.73px）。900×600 把真的没法看的
+# 那一档（默认 `minsize` 560×410 → 0.40 → 最小的字 4px）挡在外面，同时
+# 1280×720 / 1366×768 / 1440×900 / 1920×1080 四个尺寸都留有余量
+# （实测见 `_output/layout_sweep.json` 与 docs §29）。
+MIN_VIEWPORT_WIDTH, MIN_VIEWPORT_HEIGHT = 900, 600
+MIN_VISIBLE = 32            # 画布还没布局完时也会走到这里，比这更小就什么都不画
+TOO_SMALL_HINT = "窗口太小，请放大窗口或按 F11 全屏"
+# 开窗时给标题栏与任务栏留的余量（win32 实测标题栏 31px + 默认任务栏 48px）。
+CHROME_HEIGHT, CHROME_WIDTH = 90, 24
+
+
+def layout_guard(width: int, height: int) -> str:
+    """当前画布该画什么：``"draw"`` 正常整页 / ``"hint"`` 太小只画提示 / ``"skip"`` 不画。
+
+    抽成纯函数是为了让无头测试直接断言三种分支，而不必真的缩一个 Tk 窗口。
+    """
+    if min(width, height) < MIN_VISIBLE:
+        return "skip"
+    if width < MIN_VIEWPORT_WIDTH or height < MIN_VIEWPORT_HEIGHT:
+        return "hint"
+    return "draw"
+
+
+def too_small_frame(width: int, height: int) -> np.ndarray:
+    """窗口过小那一屏：深底 + 居中的一句中文提示，一个按钮都不画。
+
+    不画按钮是刻意的：这一屏没有布局约束，任何可点区域都是猜的坐标。指针在
+    `tick` 里也被清掉，所以不会出现“看不见却能点”的情况。
+    """
+    frame = np.full((max(1, height), max(1, width), 3), APP_BACKGROUND, dtype=np.uint8)
+    size = .72 if width >= 480 else .56
+    text = TOO_SMALL_HINT
+    box = text_width(text, size, 2)
+    if box + 24 < width:
+        put_text(frame, text, max(8, (width - box) // 2), height // 2, size, WHITE, 2)
+    else:
+        for index, line in enumerate(wrap(text, width=14)[:2]):
+            box = text_width(line, .56, 2)
+            put_text(frame, line, max(8, (width - box) // 2), height // 2 + index * 24,
+                     .56, WHITE, 2)
+    return frame
+
+
+def initial_window(screen_width: int, screen_height: int) -> tuple[int, int]:
+    """开窗尺寸（客户区像素）：宽度到舞台宽度为止，高度占满屏幕可用区。
+
+    以前是把窗口缩成舞台的 1120:1024 比例（`Viewport.fit(screen-80, screen-100)`），
+    于是在 1366×768 这类屏幕上开出来只有 731×668（0.653 的缩放、最小的字 6.53px），
+    还白白丢掉半屏宽度。窗口本来就是带黑边的画布，没有理由为了比例让路：
+    按屏幕给，`Viewport.fit` 自己会把舞台按比例居中（第 32 轮实测四尺寸见 §29）。
+    """
+    width = min(STAGE_WIDTH, max(1, int(screen_width) - CHROME_WIDTH))
+    height = min(STAGE_HEIGHT, max(1, int(screen_height) - CHROME_HEIGHT))
+    return width, height
+
+
 def contains(bounds: tuple[int, int, int, int], point: tuple[int, int] | None) -> bool:
     return point is not None and bounds[0] <= point[0] <= bounds[2] and bounds[1] <= point[1] <= bounds[3]
 
@@ -342,6 +405,9 @@ class GameView:
         self.camera = None
         self.camera_index = 0
         self.camera_error = ''
+        # 这一帧画的是什么：`draw` 整页 / `hint` 窗口太小的提示 / `skip` 不画。
+        # `run_game` 每帧按画布尺寸刷新它；离屏渲染（没有窗口）恒为 `draw`。
+        self.layout_guard = "draw"
         self.flash_at = 0.0
         self.debug_taps = False  # 由 run_game 按 config.debug_taps 打开链路日志
         # 视图模式："merged" 把摄像头拍到的纸键盘直接当主键盘（不再画两套键盘）；
@@ -1582,9 +1648,11 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
         # 无头自检：窗口不显示，只把真实的 Tk 渲染/贴图/事件循环跑一遍。
         root.withdraw()
     root.title("虚拟钢琴")
-    initial = Viewport.fit(min(STAGE_WIDTH, root.winfo_screenwidth() - 80),
-                           min(STAGE_HEIGHT, root.winfo_screenheight() - 100))
-    root.geometry(f"{initial.width}x{initial.height}")
+    initial_width, initial_height = initial_window(root.winfo_screenwidth(),
+                                                   root.winfo_screenheight())
+    root.geometry(f"{initial_width}x{initial_height}")
+    # 系统级下限只挡"完全没法交互"的尺寸（再小连放大窗口的把手都找不到）；
+    # 真正防止"渲染成碎片"的是 `layout_guard`：900×600 以下只画一句提示。
     root.minsize(560, 410)
     canvas = tk.Canvas(root, background="#191818", highlightthickness=0)
     canvas.pack(fill=tk.BOTH, expand=True)
@@ -1617,7 +1685,10 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
         return "break"
 
     def motion(event):
-        view.pointer = viewport.point(event.x, event.y)
+        # 太小（只画提示）或还没布局完时不映射坐标：那一屏没有布局，
+        # 映射出来的点会落在旧 viewport 上，变成“看不见却能点”。
+        view.pointer = (viewport.point(event.x, event.y)
+                        if view.layout_guard == "draw" else None)
         clickable = any(contains(bounds, view.pointer) for bounds in view.controls())
         canvas.configure(cursor="hand2" if clickable else "")
 
@@ -1807,7 +1878,10 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
                 return
         view.poll_camera()
         size = canvas.winfo_width(), canvas.winfo_height()
-        if min(size) < 32:
+        guard = layout_guard(*size)
+        view.layout_guard = guard
+        if guard == "skip":
+            # 窗口还没布局完（或小到无法绘制）：什么都不画，下一帧再看。
             next_frame = root.after(24, tick)
             return
         viewport = Viewport.fit(*size)
@@ -1817,25 +1891,35 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
             if background is not None:
                 backdrop_image = ImageTk.PhotoImage(background)
                 canvas.itemconfigure(backdrop_id, image=backdrop_image)
-        frame = view.frame(perf_counter(), viewport)
-        if view.focus_index is not None and view.page != "home":
-            controls = view.controls()
-            view.focus_index %= len(controls)
-            left, top, right, bottom = controls[view.focus_index]
-            cv2.rectangle(frame, (left - 4, top - 4), (right + 4, bottom + 4),
-                          HOVER, 2, cv2.LINE_AA)
-        if frame.shape[:2] == (viewport.height, viewport.width):
-            scaled = frame
+        if guard == "hint":
+            # 窗口太小：整页缩下去只会是一堆碎片，所以只画一句提示。
+            # 指针也清掉——这一屏没有布局，任何可点区域都是猜的坐标。
+            view.pointer = None
+            scaled = too_small_frame(*size)
+            origin = (0, 0)
         else:
-            interpolation = cv2.INTER_AREA if viewport.width < STAGE_WIDTH else cv2.INTER_CUBIC
-            scaled = cv2.resize(frame, (viewport.width, viewport.height), interpolation=interpolation)
+            frame = view.frame(perf_counter(), viewport)
+            if view.focus_index is not None and view.page != "home":
+                controls = view.controls()
+                view.focus_index %= len(controls)
+                left, top, right, bottom = controls[view.focus_index]
+                cv2.rectangle(frame, (left - 4, top - 4), (right + 4, bottom + 4),
+                              HOVER, 2, cv2.LINE_AA)
+            if frame.shape[:2] == (viewport.height, viewport.width):
+                scaled = frame
+            else:
+                interpolation = (cv2.INTER_AREA if viewport.width < STAGE_WIDTH
+                                 else cv2.INTER_CUBIC)
+                scaled = cv2.resize(frame, (viewport.width, viewport.height),
+                                    interpolation=interpolation)
+            origin = (viewport.x, viewport.y)
         if backdrop_image is None:
             pixels = cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB)
         else:
             pixels = cv2.cvtColor(scaled, cv2.COLOR_BGR2RGBA)
             pixels[:, :, 3] = cv2.bitwise_not(cv2.inRange(scaled, APP_BACKGROUND, APP_BACKGROUND))
         image = ImageTk.PhotoImage(Image.fromarray(pixels))
-        canvas.coords(image_id, viewport.x, viewport.y)
+        canvas.coords(image_id, *origin)
         canvas.itemconfigure(image_id, image=image)
         next_frame = root.after(24, tick)
 

@@ -11,6 +11,7 @@
 | --- | --- |
 | `fake_camera.py` | 合成“手机拍到的 A3 键盘纸”画面；用**真实检测链路**标定回来；按 App 同路径生成 `CameraSnapshot` |
 | `render_pages.py` | 用 `GameView` 无头渲染 15 个页面到 `_output/pages/`，并打印一张 JSON 汇总（`--only 08,09` 只重渲指定前缀的几页，不覆盖 `summary.json`） |
+| `layout_sweep.py` | **多分辨率扫描（第 32 轮）**：四个窗口尺寸各跑一遍 `render_pages`（另补 2 张它没有的页），用矩形数学量每页的**溢出/重叠**、用墨迹量像素余量、按客户区折算最小字号，写 `_output/layout_sweep.json`（`--no-render` 只算数、`--sizes` 换尺寸、`--json` 换输出） |
 | `README.md` | 本文件 |
 
 `fake_camera.py` 对外三个入口：
@@ -141,11 +142,13 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
 | `run_all.py` | 一键复跑：40 个测试文件 + 8 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析（有录屏时共 12 步），最后打印可对账的摘要 | python -m tools.night.run_all |
+| `layout_sweep.py` | **多分辨率扫描（第 32 轮）**：1280×720 / 1366×768 / 1440×900 / 1920×1080 各跑一遍出图，再按矩形量每页的**溢出像素**（stage px 与 viewport px）、关键矩形（键盘/侧边栏/得分盒/按钮行/逐音表）的**重叠与余量**、最小字号在屏幕上剩几个像素、以及 `layout_guard` 的判定，写 `_output/layout_sweep.json`。`--no-render` 复用已有图（5s）、`--sizes 1024x768` 换尺寸 | python -m tools.night.layout_sweep |
 
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
 `session_compare.json`、`partial_calib.json`、`keymap_audit.json`、`real_hand_check.json`、
 `live_check.json`、`offline_eval.json`、`frame_profile.json`、`latency_study.json`、
 `smooth_check.json`、`median_study.json`、`mic_study.json`、`pages/*.png`、`taps_*.json`、
+`layout_sweep.json`（+ `pages_<W>x<H>/` 四套图）、
 `release/VirtualPiano-<版本>-win64/`（发布目录）。
 
 ## `median_study.py` 的口径（数字进报告前先看这段）

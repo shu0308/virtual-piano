@@ -243,21 +243,24 @@ def with_injected_failure(checks: tuple) -> tuple:
     return tuple(broken if check.name == "手部模型" else check for check in checks)
 
 
-def diagnostics_page_view(renderer, sound, config, *, inject_failure: bool = False):
+def diagnostics_page_view(renderer, sound, config, *, inject_failure: bool = False,
+                         collect=None):
     """进诊断页并等后台自检落地。
 
-    `collect` 走的是**真的** `selfcheck.collect_checks(root, probe_camera=False)`，
+    `collect` 默认走**真的** `selfcheck.collect_checks(root, probe_camera=False)`，
     所以图上的"用时"和每一项结果都是本机实测——13 号图因此同时是一份证据；
-    14 号图在真结果上注入一条失败项，只为了看失败行长什么样。
+    14 号图在真结果上注入一条失败项，只为了看失败行长什么样。传 `collect` 就换成
+    调用方给的假自检（`layout_sweep` / 测试用：要的是**最坏情况**的版面，不是本机数字）。
 
     `settings_root=ROOT`：这一屏要显示"用户设置在哪儿、覆盖了几项"，指向临时目录
     只会画出一条没人认得的路。这里**只读不写**（两个设置按钮不点），所以不会在本机
     留下 `config/user.json`。
     """
 
-    def collect(check_root, **_kwargs):
-        checks = tuple(selfcheck.collect_checks(check_root, probe_camera=False))
-        return with_injected_failure(checks) if inject_failure else checks
+    if collect is None:
+        def collect(check_root, **_kwargs):
+            checks = tuple(selfcheck.collect_checks(check_root, probe_camera=False))
+            return with_injected_failure(checks) if inject_failure else checks
 
     page = diagnostics.DiagnosticsPage(ROOT, config=config, collect=collect)
     view = GameView(renderer, sound, "home", config=config, selfcheck=page,

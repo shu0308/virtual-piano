@@ -47,7 +47,13 @@ ROW_STEP = 26              # 正文行距
 WRAP_STEP = 21             # 同一行的续行
 ROW_GAP = 6                # 两条自检项之间
 MAX_CHECK_LINES = 14       # 自检表最多画几行（超出写成"另 N 项"，避免溢出画布）
-TABLE_MAX_Y = 900          # 自检表的硬下界（再往下就压到底部那行提示了）
+# 自检表的硬下界。底部那行用途说明的基线在 `height - 44`（1024 → 980），
+# `.46` 档字高约 13px，所以它的字顶在 967；表里最后一行压到 940 还剩 27px。
+# 原先是 900（更保守 40px），第 32 轮实测发现"写完最后一项之后 y 已经越线"，
+# 那句"另有 N 项"会落到 936——越过了名义下界却仍然画得下。现在改成按"这一项
+# 画完之后会走到哪一行"判据（见 `build_layout`），下界本身放到真正压到提示行
+# 之前的 940：既让这条界成立，也不白丢一行自检结果。
+TABLE_MAX_Y = 940
 
 TITLE = "诊断 / 关于"
 # 这一屏的读数全是只读的；唯一会写盘的是顶栏那两个设置按钮，所以副标题把这件事
@@ -516,10 +522,16 @@ def build_layout(environment: Environment | None, checks: tuple[Check, ...], *,
             mark = "[OK]  " if check.ok else "[失败]"
             head = f"{mark} {check.name} —— "
             parts = wrap_text(head + check.detail, .5, right - MARGIN)
-            if drawn + len(parts) > MAX_CHECK_LINES or y > limit:
+            # 这一项画完之后会走到哪一行：最后那行"另有 N 项"也要占一行，所以
+            # 判据用"下一行的起点"而不是"当前起点"——否则写完最后一项时 y 已经
+            # 越过 `limit`，那句收口语自己就落到 `TABLE_MAX_Y` 之外（第 32 轮实测
+            # 最坏情况落在 936，比名义硬下界低 36px）。
+            after = y + ROW_GAP + (ROW_STEP if len(parts) == 1
+                                   else ROW_STEP + WRAP_STEP + 2)
+            if drawn + len(parts) > MAX_CHECK_LINES or after > limit:
                 # 画不下的部分不硬塞：明说还有几项，别让页面把画布撑破。
                 add(f"…另有 {len(checks) - index} 项（见 --selfcheck / SelfCheck.bat）",
-                    MARGIN, y, .5, MUTED)
+                    MARGIN, min(y, limit), .5, MUTED)
                 break
             for offset, part in enumerate(parts):
                 add(part, MARGIN, y + offset * WRAP_STEP, .5,
