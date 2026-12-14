@@ -147,7 +147,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
     # 对外接口
     # ------------------------------------------------------------------
 
-    def process(self, frame: HandFrame) -> list[TapEvent]:  # 处理一帧，返回本帧新产生的敲击
+    def process(self, frame: HandFrame, *, contact=None) -> list[TapEvent]:  # 处理一帧，返回本帧新产生的敲击
         """处理一帧手部数据，返回本帧产生的新敲击事件（可能为空）。"""
         # 手在该帧消失：如果按压已经积累够证据，仍然结算发声（见 settle_on_loss），
         # 而不是把整次按压直接扔掉——快速敲击的回弹帧最容易丢。
@@ -161,7 +161,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             for finger in self._active_fingers:
                 tip = hand.landmarks[TIP_INDEX[finger]]  # 取出该手指的指尖关键点
                 tracker = self._get_tracker(hand.side, finger)  # 取出或创建跟踪器
-                event = self._update_tracker(tracker, frame.timestamp, tip)  # 更新状态机
+                event = self._update_tracker(tracker, frame.timestamp, tip, contact)  # 更新状态机
                 if event is not None:  # 本次更新产生了一次敲击
                     events.append(event)  # 收集事件
         events = self._suppress_palm_press(events)  # 抑制手掌整体下压造成的连击
@@ -272,7 +272,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
     # 内部：单帧状态机
     # ------------------------------------------------------------------
 
-    def _update_tracker(self, tracker: _Tracker, now: float, tip: Landmark) -> TapEvent | None:  # 单指尖单帧更新
+    def _update_tracker(self, tracker: _Tracker, now: float, tip: Landmark, contact=None) -> TapEvent | None:  # 单指尖单帧更新
         """更新一个指尖的状态机，必要时返回敲击事件。"""
         cfg = self._config  # 缩短参数访问路径
         tracker.last_seen = now  # 记录本帧“看到了”这个指尖
@@ -318,7 +318,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             relative_depth = (float(tip.relative_y) - tracker.rest_rel) * scale
         velocity = self._velocity(tracker, now, depth, valid)  # 计算平滑后的纵向速度
         if tracker.state is _State.IDLE:  # 空闲状态：寻找“按下开始”
-            event = self._handle_idle(tracker, now, tip, depth, relative_depth, velocity, valid, scale)  # 空闲态处理
+            event = self._handle_idle(tracker, now, tip, depth, relative_depth, velocity, valid, scale, contact)  # 空闲态处理
         else:  # 按压中：寻找“回弹结束”或“判定为滑音”
             event = self._handle_pressing(tracker, now, tip, depth, relative_depth, velocity, valid)  # 按压态处理
         if not valid:  # 无效样本不更新插值/速度历史
@@ -335,7 +335,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         tracker.smooth_v = velocity  # 保存平滑速度
         return event  # 返回事件
 
-    def _handle_idle(self, tracker: _Tracker, now: float, tip: Landmark, depth: float, relative_depth: float | None, velocity: float, valid: bool, scale: float) -> TapEvent | None:  # 空闲态逻辑
+    def _handle_idle(self, tracker: _Tracker, now: float, tip: Landmark, depth: float, relative_depth: float | None, velocity: float, valid: bool, scale: float, contact=None) -> TapEvent | None:  # 空闲态逻辑
         """空闲态：更新基线，并在满足条件时进入按压态。"""
         cfg = self._config  # 参数别名
         # 每根手指的进入阈值：无名指/小指/拇指的行程天然更小，单独缩放，
@@ -343,6 +343,20 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         enter = self._enter_threshold(tracker.finger)
         if tracker.rest_y is None:  # 理论防御：基线还没建立
             return None  # 本帧无法判断
+        # 只有接近阈值的独立下压才询问 CNN。正常下压直接走原判定，
+        # 轻敲通过后也要满足持续时长、回弹、联动抑制和同键去重。
+        light = .8 * enter
+        if (contact is not None and self._calibrated and valid and not tracker.needs_release
+                and now >= tracker.cooldown_until and tracker.prev_t is not None
+                and now - tracker.prev_t <= .1 and tracker.prev_depth is not None
+                and tracker.prev_depth < light <= depth < enter
+                and tip.key_id is not None and tip.key_id == tracker.prev_key
+                and abs(tip.x - tracker.prev_x) <= self._layout.key_width * .35
+                and relative_depth is not None and relative_depth >= light * .8
+                # 滤波可能使轻敲在速度峰值后一帧才越阈，按手指行程调整速度门槛。
+                and max(velocity, tracker.smooth_v) >= cfg.min_down_velocity * .75 * enter / max(1e-6, cfg.press_depth_enter)
+                and contact(tracker.finger, tip)):
+            enter = light
         # 预热：刚看到指尖时，用户可能已经把手指按在纸上。
         # 如果直接把第一帧当“静止高度”，之后永远压不到阈值（基线太低）。
         # 先观察几帧，取最高点（y 最小）作为悬停基线，再开始判定。

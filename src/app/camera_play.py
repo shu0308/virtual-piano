@@ -20,6 +20,7 @@ from src.core.audio.midi import NoteTrack
 from src.core.config import DETECTOR_CONFIG
 from src.core.detector_types import FINGERS
 from src.core.session import PianoSession
+from src.core.vision.paper_contact import ContactAssist
 from src.core.types import Note, TapEvent
 from src.core.vision import CameraCapture, HandTracker, VisionSmoother, detect_markers
 
@@ -197,6 +198,9 @@ class CameraSnapshot:
     frame_age_ms: float | None = None
     inference_ms: float | None = None
     decision_ms: float | None = None
+    contact_status: str = "待加载"
+    contact_ms: float | None = None
+    contact_count: int = 0
 
 
 class CameraPlay:
@@ -208,9 +212,19 @@ class CameraPlay:
         self.debug = bool(config.get("debug_taps", False))
         self.commands = SimpleQueue()
         self.taps = SimpleQueue()
+        self._frame_taps = self.taps
         self.stop_event = Event()
         self.snapshot = CameraSnapshot("正在打开摄像头…")
         self.thread = Thread(target=self._run, daemon=True)
+
+    def set_playing(self, active):
+        # 每轮独立队列。旧帧即使在切页后才完成，也不能推进新曲目。
+        self.taps = SimpleQueue() if active else None
+
+    def _play_current(self, key, velocity):
+        if (self.on_note is not None and not self.stop_event.is_set()
+                and self._frame_taps is not None and self._frame_taps is self.taps):
+            self.on_note(key, velocity)
 
     @staticmethod
     def _tip_depth_mm(depth_px, pixel, calibration, height: int) -> float:
@@ -229,7 +243,7 @@ class CameraPlay:
     def _run(self):
         try:
             clock = _VisionClock()
-            sink = _NoteSink(clock, self.on_note, verbose=self.debug)
+            sink = _NoteSink(clock, self._play_current, verbose=self.debug)
             if self.debug:
                 print(f"[camera] 视觉时钟=墙钟（不依赖声卡）；音符输出="
                       f"{'已连接' if self.on_note else '未连接'}", flush=True)
@@ -271,6 +285,7 @@ class CameraPlay:
         layout = load_layout(paper)
         vision_cfg = self.config.get("vision", {})
         smoother = VisionSmoother.from_config(vision_cfg)
+        contact = ContactAssist(self.config.get("paper_contact_ai", True))
         calibration = session = chart = tap = None
         # 高亮跟随当前“实际在敲 / 压得最深”的指尖，而不是固定画在食指上。
         # 传入纸面键位布局：黑键优先用 key_at_stable 判定，避免高亮卡在白键。
@@ -296,6 +311,21 @@ class CameraPlay:
                     raise RuntimeError("未收到摄像头画面，请检查连接后重新打开")
                 continue
             frame, ts = item
+            target = self.taps
+            if target is not self._frame_taps:
+                was_paused = self._frame_taps is None
+                self._frame_taps = target
+                # 只保留几何标定，清除手指基线、按键和上一轮计分。
+                session = chart = tap = decision_ms = None
+                finished, feedback, unmatched = False, "", 0
+                smoother.reset()
+                focus.reset()
+                if mic is not None:
+                    if target is None:
+                        mic.close()
+                    elif was_paused:
+                        mic.start()
+                        mic.poll(None)
             frame_age_ms = max(0.0, clock.now() - ts) * 1000
             inference_ms = None
             last_frame = monotonic()
@@ -378,6 +408,10 @@ class CameraPlay:
                             message = f"标定失败：{exc}；请压平纸、避免反光后重试"
                             print(f"[标定] {message}", flush=True)
 
+            # 菜单不推理、不预览、不发声，已开始的多帧标定仍可完成。
+            if target is None:
+                self.snapshot = CameraSnapshot(message, calibrated=calibration is not None)
+                continue
             elapsed, stats = 0.0, None
             hand_frame = None
             hover = None
@@ -388,16 +422,19 @@ class CameraPlay:
             tap_results = []
             if calibration is not None:
                 if session is None:
-                    session = PianoSession(self.config, sink, chart or NoteTrack(), calibration, start_ts=ts)
+                    session = PianoSession(self.config, sink, chart or NoteTrack(), calibration, start_ts=ts,
+                                           contact_model=contact)
                     decision_ms = None
                 inference_start = monotonic()
                 raw_hands = tracker.detect(frame, ts)
                 inference_ms = (monotonic() - inference_start) * 1000
+                if target is not self.taps:
+                    continue
                 hand_frame = smoother.process(raw_hands, ts)
                 # 检测也改用平滑后的点：旧代码把原始抖动用去判定、平滑点只用于预览，
                 # 等于"心里想稳、手上却按抖动的键"。新版平滑器对 y 几乎不拖尾，
                 # 不会削掉敲击速度，因此可以放心把平滑结果同时用于显示和判定。
-                for event, judgement in session.process(hand_frame, width, height):
+                for event, judgement in session.process(hand_frame, width, height, image=frame):
                     # 采集时钟内的越阈→确认等待，不包含模型计算或声卡缓冲。
                     decision_ms = max(0.0, ts - session.epoch - event.ts) * 1000
                     tap_results.append((event, judgement))
@@ -435,7 +472,7 @@ class CameraPlay:
                               f"finger={FINGERS[event.finger]} "
                               f"vel={event.velocity:.2f} conf={event.confidence:.2f}",
                               flush=True)
-                    self.taps.put(TapEvent(
+                    target.put(TapEvent(
                         # 用采集时钟还原落键时刻，避免把本帧推理耗时计入节拍。
                         shown_at - max(0.0, clock.now() - session.epoch - event.ts),
                         event.finger, event.key_id, event.velocity, event.confidence,
@@ -492,7 +529,9 @@ class CameraPlay:
                                            tap, chart, elapsed, stats, feedback, finished, fps,
                                            unmatched=unmatched, hover=hover,
                                            frame_age_ms=frame_age_ms, inference_ms=inference_ms,
-                                           decision_ms=decision_ms if session else None)
+                                           decision_ms=decision_ms if session else None,
+                                           contact_status=contact.status, contact_ms=contact.last_ms,
+                                           contact_count=contact.count)
             # 每秒一条链路健康日志：帧率、识别到的手/悬停键、时钟、已发声数。
             if self.debug and last_frame - last_log >= 1.0:
                 last_log = last_frame

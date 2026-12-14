@@ -16,7 +16,8 @@ _TIP_NAMES = {index: finger for finger, index in TIP_INDEX.items()}
 
 
 class PianoSession:
-    def __init__(self, config, synth, track, calibration, *, start_ts=None):
+    def __init__(self, config, synth, track, calibration, *, start_ts=None, contact_model=None):
+        self.contact_model = contact_model
         self.synth = synth
         self.calibration = calibration
         self.layout = KeyboardLayout(config["keyboard_paper"])
@@ -46,7 +47,7 @@ class PianoSession:
         """Read at frame capture, before hand inference."""
         return self.synth.clock.now()
 
-    def process(self, frame, width, height, *, mirrored=False):
+    def process(self, frame, width, height, *, mirrored=False, image=None):
         """Consume A's frame stamped with capture_timestamp()."""
         if frame.ts < self.epoch:
             return []
@@ -96,7 +97,11 @@ class PianoSession:
             hands.append(Hand(points, side, score=score))
         motion = HandFrame(frame.ts - self.epoch, hands, frame.interpolated)
         results = []
-        for tap in self.detector.process(motion):
+        contact = None
+        if image is not None and self.contact_model is not None and not frame.interpolated:
+            def contact(finger, tip):
+                return self.contact_model.confirms(image, finger, tip, mirrored)
+        for tap in self.detector.process(motion, contact=contact):
             # peak_velocity 现在是毫米/秒（旧版是归一化/秒）。合成器要 0~1 的力度，
             # 这里按 600mm/s 视为满力度；不改会把所有音都钉在最大音量。
             velocity = min(1.0, max(0.0, tap.peak_velocity / 600.0))

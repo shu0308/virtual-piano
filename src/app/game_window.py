@@ -16,6 +16,7 @@ from PIL import Image, ImageTk
 
 from src.app.backdrop import PianoBackdrop
 from src.app.camera_play import CAMERA_PREVIEW_SIZE, PREVIEW_SIDE_PX, CameraPlay
+from src.app.print_guide import show_print_guide
 from src.app.practice import SCORE_HEIGHT, SONGS, PracticeRound, practice_frame
 from src.app.render import (
     APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, WHITE, WIDTH, put_text,
@@ -33,6 +34,7 @@ PANEL_X = (STAGE_WIDTH - WIDTH) // 2
 TEACH_BUTTON = (72, 434, 464, 516)
 PLAY_BUTTON = (72, 528, 464, 610)
 FREE_BUTTON = (72, 622, 464, 704)
+MENU_CAMERA = (72, 812, 460, 868)
 CAMERA_BUTTON = (965, 94, 1093, 141)
 CALIBRATE_BUTTON = (965, 149, 1093, 196)
 DEVICE_BUTTON = (965, 204, 1093, 251)
@@ -213,11 +215,26 @@ class GameView:
             cv2.polylines(frame, [np.array([(arrow_x - dx, arrow_y - dy), (arrow_x + 1, arrow_y),
                                           (arrow_x - dx, arrow_y + dy)])],
                           False, color, 1, cv2.LINE_AA)
+        put_text(frame, "F1   打印纸键盘", round(72 * sx), round(765 * sy), .66 * sy, WHITE)
+        self.draw_menu_camera(frame, sx, sy)
         if self.sound.error:
             put_text(frame, "音频输出不可用，请检查扬声器。", round(72 * sx), round(886 * sy), .58 * sy, TAP)
         return frame
 
+    def draw_menu_camera(self, frame, sx=1, sy=1):
+        if self.camera is None:
+            return
+        x, y, right, bottom = MENU_CAMERA
+        hovered = contains(MENU_CAMERA, self.pointer) or self.focus_index == len(self.controls()) - 1
+        rounded_fill(frame, (round(x*sx), round(y*sy), round(right*sx), round(bottom*sy)),
+                     max(1, round(10*sy)), HOVER if hovered else SURFACE)
+        status = "已标定" if self.camera.snapshot.calibrated else "待标定"
+        title = "正在关闭摄像头" if self.camera.stop_event.is_set() else f"摄像头已开启 · {status}     关闭纸键"
+        put_text(frame, title, round((x+12)*sx), round((y+36)*sy), .62*sy, WHITE)
+
     def enter(self, page):
+        if self.camera is not None:
+            self.camera.set_playing(page in PLAY_PAGES)
         self.flashes.clear()
         self.ticking = self.dragging = False
         if self.sound is not None:
@@ -243,6 +260,8 @@ class GameView:
         self.score_at = None
         self.flashes.clear()
         self.practice.restart()
+        if self.camera is not None:
+            self.camera.set_playing(True)
 
     def library(self):
         frame = self.background.copy()
@@ -252,14 +271,15 @@ class GameView:
         put_text(frame, label, 74, 313, .62, MUTED)
         for bounds, song in zip(SONG_BUTTONS, self.songs):
             self.draw_button(frame, bounds, song.title, f"{len(song.pitches)} 音")
-        put_text(frame, "方向键选曲   回车开始   Esc 返回", 72, 846, .53, MUTED)
+        self.draw_menu_camera(frame)
+        put_text(frame, "方向键选曲   回车开始   Esc 返回", 72, 915, .53, MUTED)
         return frame
 
     def controls(self):
         if self.page == "home":
-            return (TEACH_BUTTON, PLAY_BUTTON, FREE_BUTTON)
+            return (TEACH_BUTTON, PLAY_BUTTON, FREE_BUTTON) + ((MENU_CAMERA,) if self.camera else ())
         if self.page == "library":
-            return (HOME_BUTTON, *SONG_BUTTONS[:len(self.songs)])
+            return (HOME_BUTTON, *SONG_BUTTONS[:len(self.songs)]) + ((MENU_CAMERA,) if self.camera else ())
         if self.page == "practice" and not self.practice.finished:
             return (HOME_BUTTON, SKIP_BUTTON, ROUND_BUTTON, *self.camera_controls())
         if self.practice is not None:
@@ -300,7 +320,7 @@ class GameView:
         if self.camera is None:
             self.draw_button(stage, DEVICE_BUTTON, f"摄像头 {self.camera_index}")
         elif snapshot.preview is not None:
-            self.draw_button(stage, CALIBRATE_BUTTON, "标定琴键")
+            self.draw_button(stage, CALIBRATE_BUTTON, "重新标定" if snapshot.calibrated else "标定琴键")
         # 练习/教学结束时会显示成绩表或节拍分析，内容可能延伸到面板下半部，
         # 这时不画预览，避免把结果遮挡住。
         show_result = (self.page in ("practice", "teaching") and self.practice is not None
@@ -330,7 +350,7 @@ class GameView:
     def move_song_focus(self, direction):
         if not self.songs:
             return
-        if self.focus_index is None or self.focus_index == 0:
+        if self.focus_index is None or not 1 <= self.focus_index <= len(self.songs):
             self.focus_index = 1
             return
         index = self.focus_index - 1
@@ -421,7 +441,9 @@ class GameView:
             rows.extend([("每秒帧数", f"{snap.fps:.1f}"),
                          ("取帧等待", ms(snap.frame_age_ms)),
                          ("手部识别", ms(snap.inference_ms)),
-                         ("按键确认", ms(snap.decision_ms))])
+                         ("按键确认", ms(snap.decision_ms)),
+                         ("触键 CNN", snap.contact_status),
+                         (f"推理 {snap.contact_count} 次", ms(snap.contact_ms))])
         for i, (label, value) in enumerate(rows):
             y = 476 + 60 * i
             put_text(stage, label, 22, y, .48, MUTED)
@@ -651,12 +673,12 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
         camera = view.camera
         if camera is None:
             return
-        if view.page not in PLAY_PAGES:
-            camera.stop_event.set()
         if not camera.thread.is_alive():
             view.camera_error = camera.snapshot.message if camera.snapshot.failed else ""
             view.camera = None
             # 界面音频流从未关闭，摄像头退出时不需要重建。
+            return
+        if camera.taps is None or view.page not in PLAY_PAGES:
             return
         while True:
             try:
@@ -668,13 +690,16 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
 
     def activate_at_pointer():
         now = perf_counter()
+        if view.page not in PLAY_PAGES and view.camera is not None and contains(MENU_CAMERA, view.pointer):
+            toggle_camera()
+            return
         if view.page == "library":
             if contains(HOME_BUTTON, view.pointer):
                 view.enter("home")
             for index, bounds in enumerate(SONG_BUTTONS[:len(view.songs)]):
                 if contains(bounds, view.pointer):
                     view.choose_song(index)
-                    if messagebox.askyesno(
+                    if view.camera is None and messagebox.askyesno(
                         title="选择演奏方式",
                         message=f"《{view.practice.song.title}》\n\n是否开启摄像头，使用纸键演奏？",
                         detail="选「是」后，请让琴键纸四个角标入镜，再点击「标定琴键」。"
@@ -730,6 +755,9 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
     def key_press(event):
         now = perf_counter()
         key = event.keysym.lower()
+        if key == "f1" and view.page == "home":
+            show_print_guide(root, manual=True)
+            return "break"
         if key == "f3" and view.page in PLAY_PAGES:
             if key not in pressed_keys:
                 pressed_keys.add(key)
@@ -840,6 +868,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
     root.bind("<FocusOut>", clear_pressed)
     root.bind("<Destroy>", cancel_frame)
     next_frame = root.after_idle(tick)
+    root.after(100, lambda: show_print_guide(root))
     try:
         root.mainloop()
     finally:

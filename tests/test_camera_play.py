@@ -78,3 +78,96 @@ def test_camera_round_counts_hit_and_miss_and_restart(monkeypatch):
     assert player.snapshot.stats["judged"] == 0
     assert player.snapshot.frame_age_ms == pytest.approx(4.0)
     assert not player.snapshot.finished
+
+
+def test_one_calibration_across_free_teaching_and_practice(monkeypatch):
+    from src.app.game_window import GameView, MENU_CAMERA
+    from src.app.render import PianoRenderer
+
+    config = json.loads(Path("config/dev.json").read_text(encoding="utf-8"))
+    paper = config["keyboard_paper"]
+    offsets = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * paper["marker_size_mm"] / 2
+    corners = {int(i): np.array(center) + offsets for i, center in paper["marker_centers_mm"].items()}
+    calls = []
+    def markers(image, dictionary):
+        calls.append(dictionary)
+        return corners
+    monkeypatch.setattr(camera_play, "detect_markers", markers)
+    now = 0.
+    clock = SimpleNamespace(started=True, now=lambda: now)
+    hits, detected, mic_events = [], [], []
+    player = camera_play.CameraPlay(config, Path("unused.task"),
+                                    on_note=lambda key, velocity: hits.append((view.page, key)))
+    view = GameView(PianoRenderer(config), SimpleNamespace(error=False), "free")
+    view.camera = player
+    sink = camera_play._NoteSink(clock, player._play_current)
+    mic = SimpleNamespace(active=False, status="", close=lambda: mic_events.append("pause"),
+                          start=lambda: mic_events.append("resume"), poll=lambda _: [],
+                          vision_tap=lambda _: None, note_played=lambda _: None)
+    player.commands.put(("calibrate", None))
+    frame = np.zeros((297, 420, 3), np.uint8)
+    count = config["vision"]["calibrate_frames"]
+    depth = 0
+    def frames():
+        nonlocal depth
+        for _ in range(count):
+            yield frame
+        assert player.snapshot.calibrated
+        for mode in ("free", "teaching", "practice", "free"):
+            if mode != "free":
+                view.open_library(mode)
+                assert MENU_CAMERA in view.controls()
+                yield frame
+                view.choose_song(0)
+                assert view.practice.index == 0
+            elif view.page != "free":
+                view.enter("free")
+            assert player.taps.empty() and player.snapshot.calibrated
+            assert view.camera is player and not player.stop_event.is_set()
+            for depth in (0, 0, 8, 12, 12, 12, 0, 0):
+                yield frame
+            assert player.taps.qsize() == 1
+            old = player.taps
+            view.enter("home")
+            assert MENU_CAMERA in view.controls()
+            view.frame(now)
+            player._play_current(24, 1.)
+            assert player.taps is None
+            yield frame
+            assert player.snapshot.calibrated and player.snapshot.preview is None
+            assert old.qsize() == 1
+        player.stop_event.set()
+
+    stream = frames()
+    class Source:
+        def read(self, timeout):
+            nonlocal now
+            image = next(stream, None)
+            now += 1 / 30
+            return None if image is None else (image, now)
+
+        def stats(self):
+            return {}
+
+    def detect(image, ts):
+        detected.append(view.page)
+        points = np.tile([45.5 / 420, 180 / 297, 0.], (21, 1))
+        points[8, 1] += depth / 297
+        return [Hand(points)]
+
+    player._frames(Source(), SimpleNamespace(detect=detect), clock, sink, mic)
+    assert len(calls) == count
+    assert set(detected) == {"free", "teaching", "practice"}
+    assert hits == [("free", 0), ("teaching", 0), ("practice", 0), ("free", 0)]
+    assert mic_events == ["pause", "resume"] * 3 + ["pause"]
+
+
+def test_fast_navigation_blocks_inflight_audio_and_old_queue():
+    notes = []
+    camera = camera_play.CameraPlay({}, Path("unused.task"), lambda k, v: notes.append(k))
+    old = camera.taps
+    camera.set_playing(False)
+    camera.set_playing(True)
+    old.put("previous note")
+    camera._play_current(3, 1.)
+    assert not notes and camera.taps.empty()
