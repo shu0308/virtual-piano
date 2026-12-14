@@ -18,7 +18,7 @@ WHITE = (237, 242, 247)
 MUTED = (175, 180, 185)
 HOVER = (219, 199, 103)
 TAP = (143, 185, 220)
-TARGET = (166, 233, 112)
+TARGET = (255, 174, 74)
 DARK = (25, 26, 28)
 APP_BACKGROUND = (24, 24, 25)
 SURFACE = (34, 34, 35)
@@ -82,6 +82,9 @@ def gradient(top, bottom, height):
 
 class PianoRenderer:
     def __init__(self, config: dict):
+        self.staff = False
+        self.octave = 4
+        self.flashes = {}
         self.names = config["key_names"]
         self.shortcuts = tuple(config.get("keyboard_shortcuts", "AWSEDFTGYHUJ"))
         if len(self.shortcuts) != len(self.names) or len(set(self.shortcuts)) != len(self.names):
@@ -126,10 +129,11 @@ class PianoRenderer:
             top_color, end_color, front = (218, 228, 221), WHITE, (169, 182, 174)
             text_color = DARK
 
+        press, accent = self.flashes.get(key.key_id, (press, (139,217,67)))
         if press > 0:
-            top_color = blend(top_color, TAP, 0.72 * press)
-            end_color = blend(end_color, TAP, 0.92 * press)
-            front = blend(front, TAP, 0.65 * press)
+            top_color = blend(top_color, accent, 0.72 * press)
+            end_color = blend(end_color, accent, 0.92 * press)
+            front = blend(front, accent, 0.65 * press)
         elif target:
             top_color = blend(top_color, TARGET, .64)
             end_color = blend(end_color, TARGET, .84)
@@ -144,10 +148,10 @@ class PianoRenderer:
             top_color, end_color, face_bottom - face_top + 1
         )
         if target or hovered or press > 0:
-            border = blend(front, TAP, press) if press > 0 else TARGET if target else HOVER
+            border = blend(front, accent, press) if press > 0 else TARGET if target else HOVER
             cv2.rectangle(canvas, (left + 1, face_top + 1),
                           (right - 1, face_bottom - 1), border, 2, cv2.LINE_AA)
-        name = self.names[key.key_id]
+        name = self.names[key.key_id].rstrip("0123456789") if not key.black else ""
         size = 0.48 if key.black else 0.55
         size *= min(1, (right - left - 3) / max(1, text_width(name, size)))
         (width, _), _ = cv2.getTextSize(name, FONT, size, 1)
@@ -168,7 +172,7 @@ class PianoRenderer:
         """
         canvas = self.background.copy()
         put_text(canvas, mode, self.left, 74, 1.32, WHITE, serif=True)
-        note = self.names[active_key] if active_key is not None else ""
+        note = ""
         progress = "" if total else note
         (width, _), _ = cv2.getTextSize(progress, FONT, 0.7, 2)
         put_text(canvas, progress, self.right - width, 96, 0.7, TAP, 2)

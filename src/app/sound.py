@@ -61,6 +61,10 @@ class PianoSound:
         self.pending = SimpleQueue()
         self.voices = []
         self._last_try = -1e9
+        self.metro = (0, 4)
+        self._clock = None
+        self._remaining = 0
+        self._beat = 0
         self._open()
 
     # ------------------------------------------------------------------
@@ -70,6 +74,11 @@ class PianoSound:
             info = sd.query_devices(kind="output")
             rate = int(info["default_samplerate"])
             self.tones = [piano_tone(name, rate) for name in self.names]
+            self.rate = rate
+            t = np.arange(round(rate*.036))/rate
+            self.clicks = [(.36*np.sin(2*np.pi*f*t)*np.exp(-135*t)).astype(np.float32)
+                           for f in (1050, 1600)]
+            self._clock = None
             self.stream = sd.OutputStream(
                 samplerate=rate, channels=1, dtype="float32", latency="low", callback=self.mix
             )
@@ -116,6 +125,11 @@ class PianoSound:
                 return  # 没有可用输出：保持静音，但 error 已置位，界面会提示
         self.pending.put(key)
 
+    def transpose(self, names):
+        self.names = list(names)
+        if self.rate:
+            self.tones = [piano_tone(n,self.rate) for n in names]
+
     def mix(self, outdata, _frames, _time, _status) -> None:
         out = outdata[:, 0]
         out.fill(0)
@@ -134,6 +148,23 @@ class PianoSound:
                 if offset + count < len(tone):
                     remaining.append((tone, offset + count))
             self.voices = remaining
+            clock = getattr(self, "metro", (0,4))
+            bpm, group = clock
+            if bpm:
+                if self._clock != clock:
+                    self._remaining = self._beat = 0
+                # Count samples in the output stream, independent of video frame rate.
+                while self._remaining < len(out):
+                    start = int(self._remaining)
+                    click = self.clicks[int(self._beat % group == 0)]
+                    n = min(len(click),len(out)-start)
+                    out[start:start+n] += click[:n]
+                    if n < len(click):
+                        self.voices.append((click,n))
+                    self._beat += 1
+                    self._remaining += 60*self.rate/bpm
+                self._remaining -= len(out)
+            self._clock = clock
             if self.gain != 1.0:
                 out *= self.gain
             np.clip(out, -1, 1, out=out)

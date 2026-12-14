@@ -30,7 +30,7 @@
   "homography": null,
   "sensitivity": null,
   "offset_ms": 0,
-  "debug_taps": true,
+  "debug_taps": false,
   "camera": {
     "index": 0,
     "width": 1280,

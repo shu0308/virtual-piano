@@ -42,7 +42,13 @@ ROUND_BUTTON = (965, 35, 1093, 82)
 SKIP_BUTTON = (20, 94, 148, 141)
 SONG_BUTTONS = tuple((72 + (i % 2) * 500, 350 + (i // 2) * 112,
                       548 + (i % 2) * 500, 447 + (i // 2) * 112) for i in range(len(SONGS)))
-FLASH_SECONDS = .26
+FLASH_SECONDS = .38
+SHEET = (20, 165, 148, 212)
+METRO = (20, 276, 148, 323)
+SLOW = (20, 374, 78, 418)
+FAST = (90, 374, 148, 418)
+TRACK = (462, 832)
+
 # 摄像头画面放在键盘正下方：高度取预览画布高度；宽度还包含左右手部活动边距。
 CAMERA_PREVIEW_GAP = 10
 CAMERA_PREVIEW_HEIGHT = CAMERA_PREVIEW_SIZE[1]
@@ -142,6 +148,10 @@ def draw_button(frame, bounds, title, detail, pointer, primary=False, scale=1.0,
 class GameView:
     def __init__(self, renderer, sound, initial_page: str):
         self.renderer = renderer
+        self.flashes = {}
+        self.bpm = 80
+        self.ticking = False
+        self.dragging = False
         self.sound = sound
         self.songs = tuple(song for song in SONGS if max(song.pitches) < len(renderer.names))
         self.practice: PracticeRound | TeachingRound | None = None
@@ -207,6 +217,10 @@ class GameView:
         return frame
 
     def enter(self, page):
+        self.flashes.clear()
+        self.ticking = self.dragging = False
+        if self.sound is not None:
+            self.sound.metro = (0,4)
         self.page = page
         self.focus_index = None
         self.button_motion = None
@@ -226,6 +240,7 @@ class GameView:
     def restart_practice(self):
         self.last_tap = None
         self.score_at = None
+        self.flashes.clear()
         self.practice.restart()
 
     def library(self):
@@ -251,6 +266,14 @@ class GameView:
         return (HOME_BUTTON, *self.camera_controls())
 
     def camera_controls(self):
+        extra = (METRO, SLOW, FAST)
+        if self.practice is not None:
+            if self.practice.finished:
+                return (SLOW, FAST) + self._camera_buttons()
+            extra += (SHEET,)
+        return extra + self._camera_buttons()
+
+    def _camera_buttons(self):
         if self.camera is None:
             return CAMERA_BUTTON, DEVICE_BUTTON
         snapshot = self.camera.snapshot
@@ -328,10 +351,8 @@ class GameView:
         - 教学页在琴键下方还有一行“弹亮起的 xx”的指引用文字；
         - 自由页只有一行快捷键提示。
         """
-        if self.page == "practice":
+        if self.page in ("practice", "teaching"):
             return self.renderer.bottom + SCORE_HEIGHT
-        if self.page == "teaching":
-            return self.renderer.bottom + 100
         return self.renderer.bottom + 75
 
     @property
@@ -348,7 +369,7 @@ class GameView:
         if self.pointer is None:
             return None
         x, y = self.pointer
-        guide = SCORE_HEIGHT if self.page == "practice" else 0
+        guide = SCORE_HEIGHT if self.page in ("practice","teaching") else 0
         return self.renderer.key_at_pixel(x - PANEL_X, y - self.panel_y - guide)
 
     def hover_key(self):
@@ -380,13 +401,17 @@ class GameView:
     def accept_tap(self, event: TapEvent, *, camera=False) -> None:
         if self.page not in ("free", "practice", "teaching"):
             return
+        good = True
         if self.practice is not None:
             if self.practice.finished:
                 return
             score_before = self.practice.score if isinstance(self.practice, PracticeRound) else None
+            good = event.key_id == self.practice.song.pitches[self.practice.index]
             self.practice.tap(event)
             if score_before is not None and self.practice.score > score_before:
                 self.score_at = perf_counter()
+        from src.app.sheet import GREEN, RED
+        self.flashes[event.key_id] = (perf_counter(), GREEN if good else RED)
         self.last_tap = event
         self.flash_at = perf_counter()
         if not camera:
@@ -394,6 +419,53 @@ class GameView:
                 self.sound.play(event.key_id)
             elif self.camera.thread.is_alive() and not self.camera.stop_event.is_set():
                 self.camera.commands.put(("play", event.key_id))
+
+    def pages(self):
+        size = len(self.practice.song.pitches) - int(self.page=="teaching")
+        return max(1,(size+15)//16)
+
+    def update_clock(self):
+        song = self.practice.song if self.practice else None
+        beats = (2 if song.unit == 8 else song.meter) if song else 4
+        self.sound.metro = (self.bpm if self.ticking else 0, beats)
+
+    def slider_hit(self):
+        if self.page not in PLAY_PAGES or (self.practice and self.practice.finished):
+            return False
+        y = self.panel_y + 104
+        return contains((386,y-15,908,y+15),self.pointer)
+
+    def slide(self):
+        if self.pointer is None:
+            return
+        lo,hi = TRACK
+        octave = min(6,max(1,1+round((self.pointer[0]-lo)*5/(hi-lo))))
+        if octave != self.renderer.octave:
+            self.renderer.octave = octave
+            names = [n[:-1]+str(octave+i//12) for i,n in enumerate(self.renderer.names)]
+            self.sound.transpose(names)
+
+    def toolbar(self, stage):
+        from src.app.sheet import BLUE
+        r = self.renderer
+        if self.practice:
+            self.draw_button(stage,SHEET,"换简谱" if r.staff else "换五线谱")
+        self.draw_button(stage,METRO,"停止节拍" if self.ticking else "开节拍器",primary=self.ticking)
+        put_text(stage,f"{self.bpm} BPM",29,357,.64,WHITE,2)
+        self.draw_button(stage,SLOW,"-")
+        self.draw_button(stage,FAST,"+")
+        y = self.panel_y+104
+        put_text(stage,f"音域  C{r.octave} - C{r.octave+2}",218,y+6,.53,WHITE)
+        lo,hi = TRACK
+        # Two-octave window sliding over seven keyboard octaves.
+        for i in range(49):
+            x = lo-74+round(i*74/7)
+            selected = 7*(r.octave-1)<=i<7*(r.octave+1)
+            cv2.rectangle(stage,(x,y-9),(x+8,y+10), BLUE if selected else MUTED,-1)
+            if i%7 in (0,1,3,4,5):
+                cv2.rectangle(stage,(x+7,y-9),(x+12,y+2),APP_BACKGROUND,-1)
+        x=lo+74*(r.octave-1)
+        cv2.rectangle(stage,(x-76,y-12),(x+74,y+13),BLUE,2)
 
     def frame(self, now, viewport=None):
         self.frame_time = now
@@ -403,8 +475,9 @@ class GameView:
             return self.library()
 
         panel_y = self.panel_y
-        # 相机链路算出的指尖落键要回传给主键盘高亮（见 hover_key）。
-        hover = self.hover_key()
+        hover = None
+        self.renderer.flashes = {k:(1-(now-t)/FLASH_SECONDS,c) for k,(t,c) in self.flashes.items()
+                                 if 0 <= now-t < FLASH_SECONDS}
         active, level = None, 0.0
         if self.last_tap is not None:
             age = now - self.flash_at
@@ -436,6 +509,15 @@ class GameView:
             title = "再学一次" if self.practice.finished else "从头练习"
             self.draw_button(stage, ROUND_BUTTON, title, primary=True)
         self.draw_camera(stage)
+        if self.practice is None or not self.practice.finished:
+            self.toolbar(stage)
+        else:
+            if self.ticking:
+                self.ticking = False
+                self.update_clock()
+            self.draw_button(stage,SLOW,"<")
+            self.draw_button(stage,FAST,">")
+            put_text(stage,f"{self.practice.result_page+1} / {self.pages()}",41,354,.61,WHITE)
         if self.camera is None and self.sound.error:
             put_text(stage, "音频输出不可用", 20, 777, .52, TAP)
         return stage
@@ -484,7 +566,9 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
     def motion(event):
         view.pointer = viewport.point(event.x, event.y)
         clickable = any(contains(bounds, view.pointer) for bounds in view.controls())
-        canvas.configure(cursor="hand2" if clickable else "")
+        if view.dragging:
+            view.slide()
+        canvas.configure(cursor="hand2" if clickable or view.slider_hit() else "")
 
     def leave(_event):
         view.pointer = None
@@ -492,6 +576,11 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
     def press_button(event):
         motion(event)
         view.focus_index = None
+        if view.slider_hit():
+            view.dragging = True
+            view.slide()
+            view.button_motion = None
+            return
         bounds = next((bounds for bounds in view.controls() if contains(bounds, view.pointer)), None)
         if bounds is not None:
             view.button_motion = ButtonMotion(bounds, "mouse")
@@ -501,6 +590,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
 
     def release_button(event):
         motion(event)
+        view.dragging = False
         motion_state = view.button_motion
         if motion_state is not None and motion_state.trigger == "mouse":
             release_motion(motion_state, contains(motion_state.bounds, view.pointer))
@@ -589,6 +679,17 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
         if view.page != "home":
             if contains(HOME_BUTTON, view.pointer):
                 view.enter("library" if view.practice is not None else "home")
+            elif contains(SHEET, view.pointer) and view.practice and not view.practice.finished:
+                renderer.staff = not renderer.staff
+            elif view.practice and view.practice.finished and (contains(SLOW,view.pointer) or contains(FAST,view.pointer)):
+                step = 1 if contains(FAST,view.pointer) else -1
+                view.practice.result_page = (view.practice.result_page+step)%view.pages()
+            elif contains(METRO, view.pointer) and (not view.practice or not view.practice.finished):
+                view.ticking = not view.ticking
+                view.update_clock()
+            elif contains(SLOW,view.pointer) or contains(FAST,view.pointer):
+                view.bpm = max(40,min(220,view.bpm+(5 if contains(FAST,view.pointer) else -5)))
+                view.update_clock()
             elif contains(CAMERA_BUTTON, view.pointer):
                 toggle_camera()
             elif view.camera is not None and contains(CALIBRATE_BUTTON, view.pointer):
@@ -622,6 +723,9 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
         key = event.keysym.lower()
         if view.page == "library" and key in ("left", "right", "up", "down"):
             view.move_song_focus(key)
+            return "break"
+        if view.practice and view.practice.finished and key in ("left","right"):
+            view.practice.result_page = (view.practice.result_page+(1 if key=="right" else -1))%view.pages()
             return "break"
         if key in ("tab", "iso_left_tab"):
             controls = view.controls()
@@ -658,6 +762,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
     def key_release(event):
         key = event.keysym.lower()
         pressed_keys.discard(key)
+        view.dragging = False
         motion_state = view.button_motion
         if motion_state is not None and motion_state.trigger == key:
             release_motion(motion_state, True)
@@ -707,6 +812,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
             root.after_cancel(next_frame)
 
     canvas.bind("<Motion>", motion)
+    canvas.bind("<B1-Motion>", motion)
     canvas.bind("<Leave>", leave)
     canvas.bind("<ButtonPress-1>", press_button)
     canvas.bind("<ButtonRelease-1>", release_button)

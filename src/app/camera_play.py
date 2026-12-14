@@ -457,8 +457,8 @@ class CameraPlay:
                     else:
                         stats = session.judge.stats()
             overlay = draw_overlay(
-                cv2, frame.copy(), hand_frame, calibration, layout, hover, fps,
-                source.stats(), hud=False, focus_tip=focus_tip,
+                cv2, frame.copy(), hand_frame, calibration, layout, hover if self.debug else None, fps,
+                source.stats(), hud=False, focus_tip=focus_tip if self.debug else None,
                 # 未标定提示改在铺满预览后按画布尺寸重画，这里不再画小横幅。
                 banner="" if calibration is None else None,
             )

@@ -13,6 +13,7 @@ class TeachingRound:
         self.restart()
 
     def restart(self) -> None:
+        self.result_page = 0
         self.index = 0
         self.attempts = [Attempt() for _ in self.song.pitches]
 
@@ -36,7 +37,7 @@ class TeachingRound:
 
 
 def teaching_frame(renderer, lesson, hovered_key, active_key, tap_level):
-    if lesson.finished:
+    if lesson.finished and active_key is None:
         return rhythm_frame(renderer, lesson)
 
     target = lesson.target_key
@@ -44,13 +45,13 @@ def teaching_frame(renderer, lesson, hovered_key, active_key, tap_level):
         0, 0, active_key, hovered_key, tap_level,
         mode=f"跟灯教学 · {lesson.song.title}",
         shortcuts=renderer.shortcuts,
-        target_key=target,
+        target_key=target, footer=False,
     )
-    if lesson.index > 0 and lesson.song.pitches[lesson.index - 1] == target:
-        instruction = f"再弹一次亮起的 {renderer.names[target]}"
-    else:
-        instruction = f"弹亮起的 {renderer.names[target]}"
-    put_text(frame, instruction, renderer.left, renderer.bottom + 94, .70, WHITE, 1)
+    from src.app.sheet import notation
+    from src.app.practice import SCORE_HEIGHT, SCORE_TOP
+    import numpy as np
+    frame = np.insert(frame, [SCORE_TOP]*SCORE_HEIGHT, 0, axis=0)
+    notation(frame, renderer, lesson)
     return frame
 
 
@@ -72,7 +73,9 @@ def rhythm_frame(renderer, lesson):
              left, 166, .72, TAP, 2)
     put_text(frame, "按你自己的速度比较相邻音，含重试的间隔不参与分析。", left, 202, .51, MUTED)
     for index, beats in enumerate(lesson.song.beats[:-1]):
-        col, row = divmod(index, 8)
+        if index//16 != lesson.result_page:
+            continue
+        col, row = divmod(index%16, 8)
         x, y = left + col * 350, 265 + row * 44
         direction = report.directions.get(index, "未分析")
         put_text(frame, f"第 {index + 1} → {index + 2} 音  ·  {beats:g} 拍", x, y, .51, WHITE)

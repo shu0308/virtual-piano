@@ -30,23 +30,48 @@ class Song:
     beats: tuple[float, ...]
 
 
+    meter: int = 4
+    bars: tuple[int, ...] = (0,)
+    unit: int = 4
+
+
+def melody(title, music, meter=4, unit=4):
+    # Lowercase starts at C4, uppercase at C5. Durations count eighth notes.
+    notes, beats, bars = [], [], []
+    for bar in music.split('|'):
+        bars.append(len(notes))
+        for token in bar.split():
+            i = "cdefgabCDEFGAB".index(token[0])
+            notes.append(12*(i//7) + (0,2,4,5,7,9,11)[i%7])
+            beats.append(int(token[1:] or 2) / (3 if unit == 8 else 2))
+    return Song(title, tuple(notes), tuple(beats), meter, tuple(bars), unit)
+
+
+# Public-domain melody adaptations, one complete verse/theme, in C.
+# Mozart K.265 theme (Torricella, 1785); Beethoven IX finale (Schott, 1826).
+_twinkle = "c c g g|a a g4|f f e e|d d c4"
+_ode = "E E F G|G F E D|C C D E|"
+# Traditional Scots tune, Thomson collection (1799), verse and refrain.
+_tail = "C3 a1 a g|C6"
+_london = "G3 A1 G F|E F G4"
 SONGS = (
-    Song("小星星", (0, 0, 7, 7, 9, 9, 7, 5, 5, 4, 4, 2, 2, 0),
-         (1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2)),
-    Song("欢乐颂", (4, 4, 5, 7, 7, 5, 4, 2, 0, 0, 2, 4, 4, 2, 2),
-         (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.5, .5, 2)),
-    Song("玛丽有只小羊羔", (4, 2, 0, 2, 4, 4, 4, 2, 2, 2, 4, 7, 7),
-         (1, 1, 1, 1, 1, 1, 2, 1, 1, 2, 1, 1, 2)),
-    Song("生日快乐", (7, 7, 19, 16, 12, 11, 9, 17, 17, 16, 12, 14, 12),
-         (.5, .5, 1, 1, 1, 1, 2, .5, .5, 1, 1, 1, 2)),
-    Song("划船歌", (12, 12, 12, 7, 7, 7, 4, 4, 4, 0, 0, 0, 7, 5, 4, 2, 0),
-         (.5, .5, .5, .5, .5, .5, .5, .5, .5, .5, .5, .5, 1, .5, 1, .5, 1.5)),
-    Song("友谊地久天长", (7, 12, 12, 12, 16, 14, 12, 14, 16, 12),
-         (1, 1.5, .5, 1, 1, 1.5, .5, 1, 1, 2)),
-    Song("伦敦桥", (12, 14, 12, 10, 9, 10, 12, 7, 9, 10, 9, 10, 12),
-         (1.5, .5, 1, 1, 1, 1, 2, 1, 1, 2, 1, 1, 2)),
-    Song("平安夜", (7, 9, 7, 4, 7, 9, 7, 4, 14, 14, 11, 12, 12, 7),
-         (1.5, .5, 1, 3, 1.5, .5, 1, 3, 2, 1, 3, 2, 1, 3)),
+    melody("小星星", _twinkle + "|g g f f|e e d4|g g f f|e e d4|" + _twinkle),
+    melody("欢乐颂", _ode+"E3 D1 D4|"+_ode+"D3 C1 C4|"
+           "D D E C|D E1 F1 E C|D E1 F1 E D|C D g4|"+_ode+"D3 C1 C4"),
+    # Lowell Mason, Mary Had a Little Lamb (19th century).
+    melody("玛丽有只小羊羔", "e d c d|e e e4|d d d4|e g g4|e d c d|e e e e|d d e d|c8"),
+    # Hill sisters, Good-Morning to All, Song Stories for the Kindergarten (1893).
+    melody("生日快乐", "g1 g1|a g C|b4 g1 g1|a g D|C4 g1 g1|G E C|b a F1 F1|E C D|C4",3),
+    # E. O. Lyte, Franklin Square Song Collection (1881), compound duple.
+    melody("划船歌", "c3 c3|c d1 e3|e d1 e f1|g6|C1 C1 C1 g1 g1 g1|e1 e1 e1 c1 c1 c1|g f1 e d1|c6",6,8),
+    melody("友谊地久天长", "g|C3 C1 C E|D3 C1 D E|C3 C1 E G|A6 A|G3 E1 E C|D3 C1 D E|"
+           "C3 a1 a g|C6 A|G3 E1 E C|D3 C1 D A|G3 E1 E G|A6 A|G3 E1 E C|D3 C1 D E|"+_tail),
+    # London Bridge, traditional nursery melody (19th century).
+    melody("伦敦桥", _london+"|D E F4|E F G4|"+_london+"|D4 G4|E4 C4"),
+    # Gruber, Stille Nacht (1818), simplified 3/4.
+    melody("平安夜", "g3 a1 g|e6|g3 a1 g|e6|D4 D|b6|C4 C|g6|"
+           "a4 a|C3 b1 a|g3 a1 g|e6|a4 a|C3 b1 a|g3 a1 g|e6|"
+           "D4 D|F3 D1 b|C6|E6|C g e|g3 f1 d|c6",3),
 )
 
 
@@ -72,6 +97,7 @@ class PracticeRound:
     def restart(self) -> None:
         self.attempts = [Attempt() for _ in self.song.pitches]
         self.index = 0
+        self.result_page = 0
         self.score = 0
         self.finished = False
         self.feedback = ""
@@ -185,26 +211,9 @@ def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcut
     draw_score_counter(frame, renderer.right, trial.score, score, score_age)
     band = np.full((SCORE_HEIGHT, frame.shape[1], 3), APP_BACKGROUND, dtype=np.uint8)
     canvas = np.concatenate((frame[:SCORE_TOP], band, frame[SCORE_TOP:]), axis=0)
-    put_text(canvas, trial.song.title, 28, SCORE_TOP + 28, .68, WHITE, 2)
-    put_text(canvas, "依次弹奏，按标注拍数留出间隔", 28, SCORE_TOP + 51, .52, MUTED)
-    if trial.feedback and trial.feedback != "正确  +1":
-        color = RED if "重试" in trial.feedback else TAP
-        put_text(canvas, trial.feedback, 520, SCORE_TOP + 30, .56, color)
-    draw_score(canvas, renderer, trial)
+    from src.app.sheet import notation
+    notation(canvas, renderer, trial)
     return canvas
-
-
-def draw_score(canvas, renderer, trial):
-    for index, (key, beats) in enumerate(zip(trial.song.pitches, trial.song.beats)):
-        row, col = divmod(index, 9)
-        x, y = 28 + col * 81, SCORE_TOP + 62 + row * 44
-        attempt = trial.attempts[index]
-        color = TAP if index == trial.index else GREEN if attempt.correct_at is not None else MUTED
-        if index == trial.index:
-            cv2.rectangle(canvas, (x - 3, y), (x + 69, y + 41), SURFACE, cv2.FILLED)
-            cv2.line(canvas, (x - 3, y + 41), (x + 69, y + 41), TAP, 2)
-        put_text(canvas, renderer.names[key], x + 5, y + 16, .5, color, 1)
-        put_text(canvas, f"{beats:g} 拍", x + 5, y + 34, .42, color)
 
 
 def result_frame(renderer, trial):
@@ -233,7 +242,9 @@ def result_frame(renderer, trial):
     for value, x in zip(("序号", "目标音", "拍数", "弹奏结果", "到下一音的间隔"), columns):
         put_text(canvas, value, left + x, 214, .53, MUTED)
     for index, (key, beats, attempt) in enumerate(zip(trial.song.pitches, trial.song.beats, trial.attempts)):
-        y = 243 + index * 31
+        if index//16 != trial.result_page:
+            continue
+        y = 243 + (index%16) * 31
         if attempt.correct_at is not None:
             outcome = f"正确（重试 {attempt.wrong_count} 次）" if attempt.wrong_count else "正确"
         elif attempt.skipped:
@@ -241,7 +252,7 @@ def result_frame(renderer, trial):
         else:
             outcome = "未弹对" if attempt.wrong_count else "未完成"
         direction = rhythm.directions.get(index, "—")
-        values = (str(index + 1), renderer.names[key], f"{beats:g}", outcome, direction)
+        values = (str(index + 1), renderer.names[key][:-1]+str(renderer.octave+key//12), f"{beats:.2g}", outcome, direction)
         for value, x in zip(values, columns):
             put_text(canvas, value, left + x, y, .51, TAP if value in ("偏快", "偏慢") else WHITE)
         cv2.line(canvas, (left, y + 8), (canvas.shape[1] - left, y + 8), DIVIDER, 1)
