@@ -134,17 +134,18 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `tap_protocol.py` | 悬停/敲击**分段**采集协议：按秒自动分段（hover 5s → 敲 10 下 20s → hover 5s → 敲 10 下 20s），标签由程序生成、不用手按键；不存帧、不落视频、不出声；出每段事件率与峰值/速度分位数。**FP 能被证明（hover 段内的事件就是误响），TPR 不能**（没有逐次真值，只报“最多能命中几成”）。`--video` 走 `offline_eval` 的会话管线离线重放，`--json-only` / `--no-window` 供批量用，写 `_output/tap_protocol.json`。需人配合，**不进 `run_all`** | python -m tools.night.tap_protocol --camera 0 |
 | `latency_study.py` | 离线评估“对齐节拍”的偏移估计器：回收精度 / 人类抖动 / 离群鲁棒性 / 少样本，四组各 200 次试验，固定种子 | python -m tools.night.latency_study |
 | `offline_eval.py` | 录屏端到端评测：跑完整 `PianoSession`，出规模与解码 / 帧层 / 槽位稳定性 / 事件 / 帧预算五组数字，写 `_output/offline_eval.json` | python -m tools.night.offline_eval |
+| `mic_study.py` | 麦克风辅助敲击的离线标定：**合成音频块**喂 `OnsetAnalyzer`，四组数字（不同 SNR 的检出率 / 底噪升高自动停用与恢复 / 两下敲击的最小可分间隔 / 自己琴声是否被当敲击），写 `_output/mic_study.json`。**全程不开输入输出流**（`source=offline`），固定种子可复算 | python -m tools.night.mic_study |
 | `frame_profile.py` | 每帧开销剖析：按 App 的帧循环拆 9 个阶段分别计时（`read`/`pre`/`infer`/`post`/`smooth`/`depth`/`other`/`overlay`/`preview`），背靠背多次取中位数，出 p50/p95/p99 与占比、前 3 热点，写 `_output/frame_profile.json`；`--fingerprint A B` 对账两份 `offline_eval.json` 的行为指纹；`--tradeoff`（默认不开）另跑「缩小推理 / 隔帧推理 vs 现状」的时延–质量实验，写 `_output/frame_tradeoff.json` | python -m tools.night.frame_profile |
 | `smooth_check.py` | 平滑器两个最小实验：**静态手 30 帧后 x 是否收敛到输入**、**单点突变是否只影响自己**。输入是 `fixtures/real_hand_frame.json`（录屏第 695 帧的真实 21 点），偏差同时换算成 px / mm / 白键，写 `_output/smooth_check.json`。判据只看因果明确的真值，不看抖动统计 | python -m tools.night.smooth_check |
 | `median_study.py` | x 方向中值窗口取多少：`median_window ∈ {1,2,3,5}` 四档各跑一遍，量 **A 录屏事件/键位吻合率（含成对"救回/弄坏"）、B 单点尖峰衰减与恢复帧数 + 真实数据尖峰普查、C 7 机位悬停误触、D 移动手稳态滞后**，按预置规则给出决策，写 `_output/median_study.json` | python -m tools.night.median_study |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
-| `run_all.py` | 一键复跑：31 个测试文件 + 7 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析，最后打印可对账的摘要 | python -m tools.night.run_all |
+| `run_all.py` | 一键复跑：40 个测试文件 + 8 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析（有录屏时共 12 步），最后打印可对账的摘要 | python -m tools.night.run_all |
 
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
 `session_compare.json`、`partial_calib.json`、`keymap_audit.json`、`real_hand_check.json`、
 `live_check.json`、`offline_eval.json`、`frame_profile.json`、`latency_study.json`、
-`smooth_check.json`、`median_study.json`、`pages/*.png`、`taps_*.json`、
+`smooth_check.json`、`median_study.json`、`mic_study.json`、`pages/*.png`、`taps_*.json`、
 `release/VirtualPiano-<版本>-win64/`（发布目录）。
 
 ## `median_study.py` 的口径（数字进报告前先看这段）

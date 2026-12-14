@@ -224,6 +224,27 @@ def _summary(test_total: int, video: Path | None) -> None:
               f"其余全部加起来 {100 - (stages.get('infer') or {}).get('share', 0) * 100:.1f}%"
               f"（本表只在这台机器这个负载下成立，跨机只引用占比）")
 
+    mic_path = OUT / "mic_study.json"
+    if mic_path.is_file():
+        study = json.loads(mic_path.read_text(encoding="utf-8"))
+        detect = study["detection"]["rows"]
+        clean = [row for row in detect if row["snr_db"] >= study["detection"]["min_snr_db"]]
+        noisy = [row for row in detect if row["snr_db"] < study["detection"]["min_snr_db"]]
+        off = [row for row in study["noise"]["rows"] if row["disabled"]]
+        back = [row["recovery_s"] for row in off if row["recovery_s"] is not None]
+        sep = study["separation"]
+        tone = study["self_tone"]
+        print(f"麦克风离线实验（合成音频块 {study['meta']['block']}@{study['meta']['samplerate']}Hz，"
+              f"块长 {study['meta']['block_ms']}ms）：SNR ≥ "
+              f"{study['detection']['min_snr_db']:.0f}dB 时检出 "
+              f"{min(row['rate'] for row in clean) * 100:.0f}%~"
+              f"{max(row['rate'] for row in clean) * 100:.0f}%、"
+              f"低于它 {max(row['rate'] for row in noisy) * 100:.0f}%；"
+              f"底噪 -30/-20dB 自动停用 {len(off)} 档、降回后 {min(back) if back else '-'}s 恢复；"
+              f"两下最近可分 {sep['min_gap_ms_all_detected']}ms（refractory "
+              f"{sep['refractory_ms']:.0f}ms）；自己琴声只接分析器 {tone['analyzer_onsets_in_attack']} 个起音、"
+              f"加融合层补音 {tone['accepted_with_gate']} 个（对照 {tone['accepted_control']} 个）")
+
     release = _release_build_info()
     if release is not None:
         info_path, info = release
@@ -249,6 +270,8 @@ def main() -> int:
         ("角标子集实验", ["-m", "tools.night.partial_calib_study"]),
         ("键位映射审计", ["-m", "tools.night.keymap_audit"]),
         ("时延标定实验", ["-m", "tools.night.latency_study"]),
+        # 麦克风辅助敲击（第 30 轮）：纯 numpy 的合成音频块，不开麦克风、不出声。
+        ("麦克风离线实验", ["-m", "tools.night.mic_study"]),
         ("无头渲染", ["-m", "tools.night.render_pages"]),
         ("发布物组装", ["-m", "tools.night.make_release", "--no-runtime",
                         "--out", str(RELEASE_CHECK), "--force"]),

@@ -16,6 +16,7 @@ from scripts.vision_demo import (
 from src.app.keyboard import KeyboardLayout
 from src.core.vision.half_keyboard import band_from_meta
 from src.app.render import put_text as draw_text
+from src.core.audio.mic import from_config as mic_from_config
 from src.core.audio.midi import NoteTrack
 from src.core.config import DETECTOR_CONFIG
 from src.core.detector_types import FINGERS
@@ -204,6 +205,24 @@ class _NoteSink:
         """摄像头模式没有长音，保持接口兼容即可。"""
 
 
+def mic_pending(picked, calibration, height: int):
+    """把“当前最像在敲的那根指尖”变成麦克风补音的候选 ``(key_id, depth_mm)``。
+
+    没有候选、或指尖只是悬在键上没沉下去，返回 ``None`` —— 宁可漏，不乱响。
+    ``picked`` 是 ``FingertipFocus.pick`` 的五元组，第 5 项是**相对该指尖自身悬停基线**
+    往下沉了多少像素；这里用与检测器 image 口径同一把尺子（``Calibration.depth_scale_mm``，
+    毫米/单位归一化 y）换算成毫米，所以 ``mic.min_depth_mm`` 和 ``press_depth_enter``
+    是同一个量纲，现场看着两个数字就能互相解释。
+    """
+    if picked is None or picked[2] is None:
+        return None
+    x, y = picked[3]
+    scale = float(calibration.depth_scale_mm(
+        np.asarray([[float(x), float(y)]], dtype=np.float64), height))
+    depth_mm = float(picked[4]) / max(1.0, float(height)) * scale
+    return int(picked[2]), depth_mm
+
+
 def song_track(song) -> NoteTrack:
     position = LEAD_IN
     notes = []
@@ -258,6 +277,10 @@ class CameraSnapshot:
     # 此时的显示口径由 `GameView.contact_text()` 按配置兜底。
     contact_source: str = ""
     contact_note: str = ""
+    # 麦克风辅助敲击的一行状态（第 30 轮）：`开 · 电平…/底噪…` / `关（…）` /
+    # `噪声太大已停 · 底噪…` / `无设备（…）` / `权限失败（…）`。空串 = 这一路没接
+    # （配置里没有 `mic` 段或 `mic.enabled=false`），诊断页那一行也整段不画。
+    mic_status: str = ""
 
 
 class CameraPlay:
@@ -324,7 +347,18 @@ class CameraPlay:
                     min_tracking_confidence=float(
                         camera.get("min_tracking_confidence", 0.55)),
                 ))
-                self._frames(source, tracker, clock, sink)
+                # 麦克风辅助敲击（第 30 轮）：只开**输入**流，绝不碰界面的输出流。
+                # `mic_from_config` 在配置里没有 `mic` 段、或 `mic.enabled=false` 时返回
+                # None —— 那时下面一次都不执行，整条链路与接线前逐位相同。
+                mic = mic_from_config(self.config, now=clock.now)
+                if mic is not None:
+                    # 打不开只是降级（没有麦克风照样能用视觉弹），原因留在 `mic.status`
+                    # 里给诊断页；成功打开才登记 close，避免关一个没开的东西。
+                    if mic.start():
+                        resources.callback(mic.close)
+                    if self.debug:
+                        print(f"[mic] 麦克风辅助：{mic.status}", flush=True)
+                self._frames(source, tracker, clock, sink, mic)
         except CameraOpenError as exc:
             print(f"[camera] {exc}", flush=True)
             self.snapshot = CameraSnapshot(self._open_failure_message(exc), failed=True)
@@ -466,7 +500,33 @@ class CameraPlay:
             kept.append(item)
         return kept, vetoed
 
-    def _frames(self, source, tracker, clock, sink):
+    def _mic_supplements(self, mic, session, *, picked, calibration, height: int,
+                         vision_fired: bool, publish) -> None:
+        """麦克风补音：视觉这一帧**没出事件**、且有可信指尖时，补一个敲击。
+
+        三条守卫合起来才允许补音，顺序也就是判断顺序：
+        ① `mic is None`（配置关闭）或没打开 → 立刻返回，**一次都不碰**，与接线前逐位相同；
+        ② 视觉刚判过这一击（`vision_fired`）→ 记一笔 `vision_tap`，短窗口内不再补；
+        ③ 没有落在键床上的指尖 → 不补（环境噪声、说话声不该变成音符）。
+        补出来的音符交给 `session.inject_tap`，与视觉事件走同一条下游（发声 + 判定 + 高亮），
+        并且会把这一击写进检测器的同键冷却表，视觉稍后结算同一个键时会被去抖挡掉。
+        """
+        if mic is None or not mic.active:
+            return
+        if vision_fired:
+            mic.vision_tap()
+        if picked is None or session is None:
+            return
+        for key_id, onset in mic.poll(mic_pending(picked, calibration, height)):
+            outcome = session.inject_tap(key_id, .85, FINGERS.index(picked[1]), at=onset)
+            if outcome is not None:
+                publish(*outcome)
+                if self.debug:
+                    print(f"[mic] 补一个音 key={key_id} finger={picked[1]}"
+                          f"（视觉这一帧没出事件；累计补 {mic.accepted} 个）", flush=True)
+
+    def _frames(self, source, tracker, clock, sink, mic=None):
+        """逐帧主循环。`mic` 为 None（麦克风辅助关闭）时，下面每一处守卫都不执行。"""
         paper = self.config["keyboard_paper"]
         layout = load_layout(paper)
         vision_cfg = self.config.get("vision", {})
@@ -506,6 +566,31 @@ class CameraPlay:
         feedback = ""
         finished = False
         unmatched = 0
+
+        def publish(event, judgement) -> None:
+            """一笔敲击的界面侧收尾：高亮、事件队列、谱面判定回显。
+
+            视觉与麦克风是**两个声音来源、一条下游**：两条都从这里出去，所以“麦克风补的
+            那个音”和“视觉判到的那个音”在界面上表现完全一致（键亮、进判定、算成绩）。
+            """
+            nonlocal tap, triggered_finger, unmatched, feedback
+            shown_at = monotonic()
+            tap = (event.key_id, shown_at)
+            triggered_finger = FINGERS[event.finger]  # 本帧实际触发的手指
+            if self.debug:
+                print(f"[tap] 事件 key={event.key_id} finger={triggered_finger} "
+                      f"vel={event.velocity:.2f} conf={event.confidence:.2f}",
+                      flush=True)
+            self.taps.put(TapEvent(
+                shown_at - max(0.0, ts - session.epoch - event.ts),
+                event.finger, event.key_id, event.velocity, event.confidence,
+            ))
+            if chart is not None and not finished and event.ts >= LEAD_IN - .2:
+                unmatched += judgement is None
+                feedback = {
+                    "PERFECT": "准时", "GREAT": "接近拍点", "GOOD": "已命中",
+                }[judgement.grade] if judgement else "错键或超出时窗"
+
         while not self.stop_event.is_set():
             item = source.read(timeout=.05)
             if item is None:
@@ -649,27 +734,17 @@ class CameraPlay:
                     session, sink, frame=frame, hand_frame=hand_frame,
                     calibration=calibration, width=width, height=height)
                 for event, judgement in kept:
-                    shown_at = monotonic()
-                    tap = (event.key_id, shown_at)
-                    triggered_finger = FINGERS[event.finger]  # 本帧实际触发的手指
-                    if self.debug:
-                        print(f"[tap] 事件 key={event.key_id} finger={triggered_finger} "
-                              f"vel={event.velocity:.2f} conf={event.confidence:.2f}",
-                              flush=True)
-                    self.taps.put(TapEvent(
-                        shown_at - max(0.0, ts - session.epoch - event.ts),
-                        event.finger, event.key_id, event.velocity, event.confidence,
-                    ))
-                    if chart is not None and not finished and event.ts >= LEAD_IN - .2:
-                        unmatched += judgement is None
-                        feedback = {
-                            "PERFECT": "准时", "GREAT": "接近拍点", "GOOD": "已命中",
-                        }[judgement.grade] if judgement else "错键或超出时窗"
+                    publish(event, judgement)
                 # 高亮：本帧触发者优先，否则跟随相对基线压得最深的指尖
                 picked = focus.pick(hand_frame, calibration, width, height, triggered_finger)
                 if picked is not None:
                     hover = picked[2]
                     focus_tip = picked[3]
+                # —— 麦克风辅助敲击（第 30 轮）：视觉是主路，麦克风只补它的漏 ——
+                # 规则全部在 `_mic_supplements` 里（关掉时它第一句就返回，零调用）。
+                self._mic_supplements(
+                    mic, session, picked=picked, calibration=calibration, height=height,
+                    vision_fired=bool(kept), publish=publish)
                 elapsed = max(0.0, ts - session.epoch)
                 # 状态条用的“当前压得最深的那根指尖”的深度与口径：
                 # world 表示来自手部 3D 世界坐标（与机位角度无关），image 表示退回旧口径。
@@ -733,7 +808,11 @@ class CameraPlay:
                 # P3：现在到底是哪一种触键策略。`source` 会顺带把“还没试过加载”变成
                 # “试过一次并记住结果”，所以这一行在第一帧之后就不会再变。
                 contact_source=self.contact.source,
-                contact_note=self.contact.status)
+                contact_note=self.contact.status,
+                # 麦克风辅助的一行状态；没接这一路（mic.enabled=false）时是空串，
+                # 诊断页那一行也整段不画——关掉时的页面与接线前逐字一致。
+                mic_status=mic.status if mic is not None else "",
+            )
             # 每秒一条链路健康日志：帧率、识别到的手/悬停键、时钟、已发声数。
             if self.debug and last_frame - last_log >= 1.0:
                 last_log = last_frame

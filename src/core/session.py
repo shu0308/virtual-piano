@@ -111,6 +111,31 @@ class PianoSession:
         """
         self.judge.offset_ms = float(offset_ms)
 
+    def inject_tap(self, key_id: int | None, velocity: float = .85, finger: int = 1,
+                   at: float | None = None):
+        """麦克风辅助敲击：不走视觉阈值，直接发声并计入判定。
+
+        ``at`` 是麦克风起音的时刻（与本会话同一个时间基，即 ``frame.ts`` / 墙钟）；
+        不传就用"现在"。返回 ``(TapEvent, Judgement)``，与 ``process`` 的输出格式一致，
+        这样高亮、谱面判定、成绩统计都走同一条下游链路——麦克风只是**声音的另一个来源**，
+        不是另一条判定路径。
+
+        同时调 ``detector.mark_key_tapped``：把这一击记进同键冷却表，视觉稍后结算到
+        同一个键时会被去抖挡掉，不会两个来源各响一次。
+        """
+        if key_id is None:
+            return None
+        ts = (float(self.synth.clock.now()) - self.epoch) if at is None else (
+            float(at) - self.epoch)
+        event = TapEvent(ts, int(finger), int(key_id), float(velocity), .9)
+        self.synth.play(event.key_id, event.velocity)
+        self.detector.mark_key_tapped(event.key_id, ts)
+        self.last_tap_ts = self.epoch + ts
+        if self.verbose:
+            print(f"[session] 麦克风辅助 -> synth.play key={event.key_id} "
+                  f"vel={event.velocity:.2f}", flush=True)
+        return event, self.judge.submit(event)
+
     @property
     def depth_stats(self) -> dict[str, int]:
         """3D 深度门控的**滑窗**计数（`calls/used/world_present/window/各拒绝原因`）。

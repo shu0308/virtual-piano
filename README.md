@@ -25,9 +25,10 @@ $env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
 ```
 
 - 起 App：`& $py -X utf8 -m src.app.main`（等价双击原包的 `Start-Piano.bat`）
-- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 38 个文件 / 762 项）
+- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 40 个文件 / 812 项）
 - 看版本：`& $py -X utf8 -m src.app.main --version`
 - 看能不能跑：`& $py -X utf8 -m src.app.main --selfcheck`（加 `--camera` 才真探摄像头）
+- 离线量麦克风辅助：`& $py -X utf8 -m tools.night.mic_study`（合成音频块，不开麦克风）
 
 ## 发布物（工作副本里双击 `Start-Piano.bat` 会失败，这是设计如此）
 
@@ -59,6 +60,12 @@ $env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
   `config/user.json` 并让**当前会话**立刻回到出厂值（不用重启）。
 - `config/dev.json` → `ui.view_mode = "split"`：界面回退成改动前的分屏布局
   （`user.json` 里存过视图模式时以它为准：用户的当场选择比出厂值更明确）。
+- **麦克风辅助敲击**（`config/dev.json` → `"mic": {"enabled": true}`，第 30 轮）：纸键模式下
+  额外开一条**输入**流，视觉漏判的那一下用敲击声补一个音（视觉仍是主路）。环境太吵会自动停用，
+  自己弹的琴声不会自激。**怎么关**：把 `mic.enabled` 改成 `false`（或删掉整个 `mic` 段，
+  或设环境变量 `VP_NO_MIC=1`）——关掉后整条链路与接线前逐位相同；诊断页「摄像头（实时）」
+  那一行右面写着它的状态（`开 · 底噪 -58dB` / `噪声太大已停` / `无设备` / `权限失败`）。
+  口径与真机验证见 `docs/NIGHT_SHIFT_20261208.md` §27。
 
 ## 边界
 

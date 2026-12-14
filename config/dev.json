@@ -186,6 +186,22 @@
     "master_gain": 0.8,
     "release_ms": 15
   },
+  "mic": {
+    "enabled": true,
+    "device": null,
+    "samplerate": 44100,
+    "block": 512,
+    "min_snr_db": 14.0,
+    "min_peak_db": -34.0,
+    "max_floor_db": -38.0,
+    "attack_db": 6.0,
+    "refractory_ms": 90,
+    "noise_hold_s": 1.2,
+    "release_hold_s": 1.0,
+    "gate_ms": 220,
+    "vision_gap_ms": 110,
+    "min_depth_mm": 1.5
+  },
   "ui": {
     "view_mode": "merged"
   }

@@ -159,7 +159,12 @@ class FingertipFocus:
 
     def pick(self, hand_frame, calib, width: int, height: int,
              triggered_finger: str | None = None):
-        """返回 (hand_index, finger, key_id, (x, y))，没有可用指尖时返回 None。"""
+        """返回 (hand_index, finger, key_id, (x, y), depth_px)，没有可用指尖时返回 None。
+
+        `depth_px` 是这根指尖**相对自己悬停基线**往下沉了多少像素（≥0）。第 30 轮加它是
+        为了让麦克风辅助能判断"这根手指是真的压下去了"——旧调用点只用到前四项下标，
+        多返回一个数不改变任何既有行为。
+        """
         if hand_frame is None or calib is None:
             return None
         tips = []  # (手下标, 手指名, 键号, x, y, 相对深度)
@@ -198,8 +203,8 @@ class FingertipFocus:
         if not pool:
             return None
         best = max(pool, key=lambda tip: tip[5])
-        hand_index, finger, key, x, y, _depth = best
-        return hand_index, finger, key, (int(round(x)), int(round(y)))
+        hand_index, finger, key, x, y, depth_px = best
+        return hand_index, finger, key, (int(round(x)), int(round(y))), float(depth_px)
 
 
 class _KeyGeometry:
@@ -258,6 +263,12 @@ class _KeyGeometryCache:
 
 _KEY_GEOMETRY = _KeyGeometryCache()
 
+# 指尖光圈的尺寸规则（见 `focus_radius_px` 的说明）。0.30 是"圈最多占键宽三成"，
+# 上界 9px 与原来的观感一致，下界 3px 保证缩到再小也还看得见。
+FOCUS_RADIUS_RATIO = 0.30
+FOCUS_RADIUS_MIN = 3
+FOCUS_RADIUS_MAX = 9
+
 
 def key_geometry(layout, calib, shape) -> _KeyGeometry:
     """取（必要时重算）键位几何的像素投影；`shape` 是相机画面 `(h, w)`。"""
@@ -281,6 +292,27 @@ def key_geometry(layout, calib, shape) -> _KeyGeometry:
                              _KeyGeometry(keys, outline_px.reshape(-1, 1, 2)))
 
 
+def focus_radius_px(geometry, key_id) -> int:
+    """指尖黄色光圈的半径（像素），按命中键的**实际像素宽度**缩放。
+
+    为什么不能写死：这个圈是给用户看"这一下打中哪个键"的。预览在 1280×720 时
+    一个白键约 40px，9px 的圈很合适；但同一套逻辑在 460×252 的画面上一个白键
+    只有 11px，9px 的圈（加上 3px 线宽）会横跨到相邻键上，用户看到的结论是
+    "我没按它却亮了/它盖住了邻键"——这就是"光晕太大导致误判"的来源。
+
+    规则：半径 = 键宽 × 0.30，夹到 [3, 9]px；拿不到键就退回 9px（保守，不变小到看不见）。
+    """
+    if geometry is not None and key_id is not None:
+        for kid, pts, _center in geometry.keys:
+            if kid != key_id:
+                continue
+            width = float(np.max(pts[:, 0]) - np.min(pts[:, 0]))
+            if width > 0:
+                scaled = int(round(width * FOCUS_RADIUS_RATIO))
+                return max(FOCUS_RADIUS_MIN, min(FOCUS_RADIUS_MAX, scaled))
+    return FOCUS_RADIUS_MAX
+
+
 def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats, *,
                  hud: bool = True, focus_tip: tuple[int, int] | None = None,
                  banner: str | None = None, banner_color=(0, 0, 190),
@@ -291,6 +323,11 @@ def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats, *,
     不再固定画在食指上。banner 用于显示“未标定 / 标定失败 / 标定成功”等醒目提示。
     """
     h, w = frame.shape[:2]
+    # 未标定时没有键位几何，但“只有手指、没有标定”这条路上仍可能传进来一个高亮指尖
+    # （预演画面 / 无头测试）。`focus_radius_px` 本来就把几何为 None 当作“拿不到键宽，
+    # 退回最大半径”，所以这里显式初始化成 None，而不是让它在光圈那一步抛
+    # UnboundLocalError（第 30 轮补上；不影响任何像素输出与阈值）。
+    geometry = None
     if calib is not None and layout is not None:
         geometry = key_geometry(layout, calib, (h, w))
 
@@ -330,9 +367,13 @@ def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats, *,
             cv2.putText(frame, hand.handedness, (int(anchor[0]) + 8, int(anchor[1]) - 8),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
         if focus_tip is not None:
-            # 只有当前“实际在敲 / 最接近触发”的指尖才有黄色大光圈
-            cv2.circle(frame, tuple(focus_tip), 9, (0, 255, 255), 3, cv2.LINE_AA)
-            cv2.circle(frame, tuple(focus_tip), 3, (0, 255, 255), -1, cv2.LINE_AA)
+            # 只有当前“实际在敲 / 最接近触发”的指尖才有黄色光圈；半径按键宽缩放，
+            # 小预览里不会再横跨到邻键上（见 focus_radius_px）。
+            radius = focus_radius_px(geometry, last_key)
+            cv2.circle(frame, tuple(focus_tip), radius, (0, 255, 255),
+                       max(1, min(3, radius // 3)), cv2.LINE_AA)
+            cv2.circle(frame, tuple(focus_tip), max(1, radius // 3), (0, 255, 255),
+                       -1, cv2.LINE_AA)
 
     text = banner
     if text is None and calib is None:

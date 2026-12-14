@@ -189,6 +189,15 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         self._trackers.clear()  # 清空跟踪器
         self._last_tap_time.clear()  # 清空去抖记录
 
+    def mark_key_tapped(self, key: int, timestamp: float) -> None:  # 外部（麦克风）已为这一击发声
+        """把“某键刚刚已经响过”写进同一张同键冷却表。
+
+        麦克风辅助补出一个音之后调用它：同一击里视觉链路稍后结算到同一个键时，会在
+        `_finish_press` 里被 `refractory_seconds` 的去抖挡掉，不会出现“视觉 + 麦克风
+        各响一次”的双击。只写这张表，不动任何阈值与状态机——不调用它时行为逐位不变。
+        """
+        self._last_tap_time[int(key)] = float(timestamp)
+
     def _invalidate_history(self) -> None:  # 让所有跟踪器忘记上一帧的证据
         """断开亚帧插值与速度的跨帧链路，防止用旧样本拼凑出假敲击。"""
         for tracker in self._trackers.values():  # 遍历所有跟踪器

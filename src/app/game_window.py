@@ -705,6 +705,23 @@ class GameView:
             return "AI（摄像头未开启，模型尚未加载）"
         return "规则（开关关闭）"
 
+    def mic_text(self) -> str:
+        """诊断页里的"麦克风辅助"读数（画在"摄像头（实时）"右面，不新起一行）。
+
+        优先取**已经开着**的相机快照（`CameraSnapshot.mic_status`）——那才是真的打开结果，
+        配置只说明"想用不用"；相机没开时只能读配置，如实说"未启动"，不冒充"无设备"。
+
+        关掉这一路（配置里没有 `mic` 段、或 `mic.enabled=false`）时返回空串：诊断页
+        那一行整段不画，整页与接线前逐字一致（`tests/test_mic_assist.py` 钉住这一点）。
+        """
+        section = self.config.get("mic") or {}
+        if not bool(section.get("enabled", False)):
+            return ""
+        camera = self.camera
+        snapshot = getattr(camera, "snapshot", None) if camera is not None else None
+        status = str(getattr(snapshot, "mic_status", "") or "")
+        return f"麦克风辅助 {status}" if status else "麦克风辅助 未启动（摄像头未开启）"
+
     def diagnostics_frame(self):
         """诊断页的一帧：先非阻塞地收一次后台结果，再照着排版画。
 
@@ -717,7 +734,8 @@ class GameView:
                                           width=STAGE_WIDTH, height=STAGE_HEIGHT,
                                           settings=self.settings_summary(),
                                           settings_note=self.settings_note,
-                                          contact_text=self.contact_text()):
+                                          contact_text=self.contact_text(),
+                                          mic_text=self.mic_text()):
             put_text(stage, line.text, line.x, line.baseline, line.size, line.color,
                      line.thickness, serif=line.serif)
         self.draw_button(stage, HOME_BUTTON, "返回主页")
