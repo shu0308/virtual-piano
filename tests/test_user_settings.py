@@ -159,8 +159,8 @@ class LoadTest(TempRootTest):
 # ---------------------------------------------------------------------------
 
 class WhitelistTest(TempRootTest):
-    def test_whitelist_and_defaults_describe_the_same_nine_keys(self) -> None:
-        self.assertEqual(len(us.WHITELIST), 9)
+    def test_whitelist_and_defaults_describe_the_same_ten_keys(self) -> None:
+        self.assertEqual(len(us.WHITELIST), 10)
         self.assertEqual(tuple(us.DEFAULTS), us.WHITELIST,
                          msg="默认值表的顺序与白名单不一致，对账会看花眼")
         for path in us.WHITELIST:
@@ -352,6 +352,7 @@ class RoundTripTest(TempRootTest):
             "practice.loop_on": True,
             "last.song": "小星星",
             "last.mode": "teaching",
+            "scores": {"小星星": {"best": 12, "plays": 3, "total": 14}},
         }
         ok, reason = us.save(self.root, wanted)
         self.assertTrue(ok, msg=reason)

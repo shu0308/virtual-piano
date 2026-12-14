@@ -36,6 +36,14 @@
 ------------------------------------
 设置是附属功能。目录只读、磁盘满、文件被占用，最多是"这次没记住"；界面必须照常
 能弹、当前会话里已经生效的值也不回滚（"没记住"与"不算数"是两件事）。
+
+成绩历史（``scores``）为什么也放这里
+----------------------------------
+"这首曲子的最好成绩、一共练了几次"和偏移、速度是同一类东西：**本机状态**，不参与
+判定、丢了不影响弹琴，但用户希望下次打开还在。所以不另起一套存储，只加一个白名单项
+``scores``：``{"<曲名>": {"best": 最高分, "plays": 练习次数, "total": 那一局的音数}}``。
+写入规则见 :func:`record_score`（纯函数，不碰盘、不看界面）；曲名是键、音数是版本标记，
+曲子改过（音数不同）旧纪录就作废——见 ``docs/NIGHT_SHIFT_20261208.md`` §26。
 """
 
 from __future__ import annotations
@@ -64,6 +72,13 @@ VIEW_MODES = ("merged", "split")
 # 与 ``src/app/game_window.py`` 的 ``PLAY_PAGES`` 同一套名字；这里只认字符串，
 # 不认识界面类，所以不许从 app 层 import。
 MODE_VALUES = ("practice", "teaching", "free")
+# --- 成绩历史（第 29 轮）----------------------------------------------------
+# 曲名在这里是**字典键**（"这是哪首曲子的纪录"），不是界面上回显的一个字段，
+# 所以比 ``SONG_TITLE_MAX`` 宽一点：MIDI 曲名会带括号后缀，将来也可能更长。
+SCORE_TITLE_MAX = 64
+# 条目上限。50 首 ≈ 一份 <6KB 的 JSON（一首约 100 字节），写盘代价与空文件同一个
+# 数量级；同时它也挡住"手改文件塞进一万条"这种把页面拖慢的输入。
+SCORE_ENTRIES_MAX = 50
 
 # 白名单：dotted path → 一个值。读写两侧、界面回显、诊断页的"覆盖 N 项"都读它，
 # 所以"能存什么"永远只有一处定义。
@@ -77,6 +92,7 @@ WHITELIST: tuple[str, ...] = (
     "practice.loop_on",
     "last.song",
     "last.mode",
+    "scores",
 )
 
 # 出厂默认（"没有任何用户覆盖"时的值）。顺序与 WHITELIST 一致，便于对账。
@@ -90,6 +106,7 @@ DEFAULTS: dict[str, object] = {
     "practice.loop_on": False,
     "last.song": None,
     "last.mode": "practice",
+    "scores": {},
 }
 
 _DROP = object()      # 清理函数用它表示"这一项不要了"
@@ -230,6 +247,48 @@ def _clean_mode(value):
     return value if isinstance(value, str) and value in MODE_VALUES else _DROP
 
 
+def _clean_entry(entry):
+    """一条成绩记录 → ``{"best", "plays", "total"}``；修不了就 ``_DROP``（整条丢）。
+
+    口径：
+    * 三个字段都必须是整数（``_integer`` 已经把 bool 挡掉了：``True`` 读成 1 分很荒谬）；
+    * ``total < 1`` 丢弃——0 个音的曲子记不出"正确音数/总音数"；
+    * ``plays < 1`` 丢弃——"练了 0 次"不是一条纪录；
+    * ``best`` 夹到 ``0…total``：得分就是正确音数，物理上越不过总音数。
+    """
+    if not isinstance(entry, dict):
+        return _DROP
+    total, best, plays = (_integer(entry.get("total")), _integer(entry.get("best")),
+                          _integer(entry.get("plays")))
+    if total is None or best is None or plays is None or total < 1 or plays < 1:
+        return _DROP
+    return {"best": min(max(best, 0), total), "plays": plays, "total": total}
+
+
+def _clean_scores(value):
+    """整张成绩表 → 清理后的**新**表。坏条目整条丢，超上限丢最早的。
+
+    "最早的"由 dict 的插入顺序定义（Python 3.7+ 保序，``json.dumps`` 也按它写盘），
+    所以重记同一首曲子时必须是**赋值给已有的键**、不能先删再插——那样会把它排到
+    最后，等上限触发时被"当成最新的留下、把别人挤掉"。
+    """
+    if not isinstance(value, dict):
+        return _DROP
+    clean: dict = {}
+    for title, entry in value.items():
+        if not isinstance(title, str):
+            continue
+        name = title.strip()
+        if not 1 <= len(name) <= SCORE_TITLE_MAX:
+            continue
+        fixed = _clean_entry(entry)
+        if fixed is not _DROP:
+            clean[name] = fixed
+    while len(clean) > SCORE_ENTRIES_MAX:
+        clean.pop(next(iter(clean)))
+    return clean
+
+
 _CLEANERS = {
     "offset_ms": _clean_offset,
     "ui.view_mode": _clean_view_mode,
@@ -240,6 +299,7 @@ _CLEANERS = {
     "practice.loop_on": _clean_bool,
     "last.song": _clean_song,
     "last.mode": _clean_mode,
+    "scores": _clean_scores,
 }
 
 
@@ -266,6 +326,55 @@ def sanitize(values: dict | None) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 成绩历史：纯函数，写盘由调用方（`GameView.persist`）负责
+# ---------------------------------------------------------------------------
+
+def record_score(scores, title, score, total) -> dict:
+    """把一局成绩记进历史表，返回**新**表。不改入参、不读盘、不看界面。
+
+    * 曲名/音数不合法 → 返回"旧表清理一遍"（这一局不记，也不破坏已有纪录）；
+    * 第一次练这首 → ``best = 这一局得分``、``plays = 1``；
+    * **曲子变了**（``total`` 不同）→ 旧纪录作废，按第一次重记。音数是曲子的版本标记：
+      同一首曲子换了编排之后，"14 个音里弹对 12 个"和"107 个音里弹对 12 个"不是
+      同一个分数，混在一起比只会误导；
+    * 否则 ``best = max(旧 best, 这一局)``、``plays + 1``（平分不覆盖，只加次数）；
+    * 超过 ``SCORE_ENTRIES_MAX`` 条 → 丢最早插入的那几条。
+    """
+    clean = _clean_scores(scores) if isinstance(scores, dict) else {}
+    name = title.strip() if isinstance(title, str) else ""
+    count, points = _integer(total), _integer(score)
+    if not 1 <= len(name) <= SCORE_TITLE_MAX or count is None or count < 1 or points is None:
+        return clean
+    points = min(max(points, 0), count)
+    old = clean.get(name)
+    if old is None or old["total"] != count:
+        clean[name] = {"best": points, "plays": 1, "total": count}
+    else:
+        # 赋值给**已存在**的键不改位置：先后顺序要留给"超过上限丢最早"。
+        clean[name] = {"best": max(old["best"], points), "plays": old["plays"] + 1,
+                       "total": count}
+    while len(clean) > SCORE_ENTRIES_MAX:
+        clean.pop(next(iter(clean)))
+    return clean
+
+
+def score_summary(scores, title, total):
+    """展示用读数 ``(最好成绩, 练习次数)``；没有这条纪录时 ``None``。
+
+    ``total`` 与纪录里的音数不一致时也返回 ``None``：那份纪录属于**另一个版本**的
+    这首曲子（见 :func:`record_score`），拿它当"这首曲子的最好成绩"是错的。
+    """
+    clean = _clean_scores(scores) if isinstance(scores, dict) else {}
+    if not isinstance(title, str):
+        return None
+    entry = clean.get(title.strip())
+    count = _integer(total)
+    if entry is None or count is None or entry["total"] != count:
+        return None
+    return entry["best"], entry["plays"]
+
+
+# ---------------------------------------------------------------------------
 # 对外三个入口
 # ---------------------------------------------------------------------------
 
@@ -277,6 +386,9 @@ def load(root, defaults: dict | None = None) -> Settings:
     一个越界的出厂值同样不该流进界面。
     """
     values = Settings(DEFAULTS)
+    # `scores` 是可变结构：`Settings(DEFAULTS)` 只是浅拷贝，不换成自己的空表的话，
+    # 第一局成绩就会写进模块级的 DEFAULTS 里（"出厂值"被一次练习改掉）。
+    values["scores"] = {}
     values.update(sanitize(defaults))
     values.warning = ""
     payload, warning = _read_payload(path_for(root))
@@ -351,6 +463,7 @@ def _discard(path: Path) -> None:
 
 __all__ = [
     "BPM_MAX", "BPM_MIN", "DEFAULTS", "MODE_VALUES", "NUM_KEYS_LIMIT", "OFFSET_LIMIT_MS",
-    "SONG_TITLE_MAX", "Settings", "TMP_SUFFIX", "USER_REL", "VERSION", "VIEW_MODES",
-    "WHITELIST", "load", "path_for", "reset", "sanitize", "save",
+    "SCORE_ENTRIES_MAX", "SCORE_TITLE_MAX", "SONG_TITLE_MAX", "Settings", "TMP_SUFFIX",
+    "USER_REL", "VERSION", "VIEW_MODES", "WHITELIST", "load", "path_for", "record_score",
+    "reset", "sanitize", "save", "score_summary",
 ]

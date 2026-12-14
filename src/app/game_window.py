@@ -597,6 +597,54 @@ class GameView:
         self.score_at = None
         self.practice.restart()
 
+    # -- 成绩历史（第 29 轮）------------------------------------------------
+    def settle_practice(self) -> bool:
+        """这一局结束时记一次成绩，返回"这次真的记了"。
+
+        三条结算入口（弹完最后一个音 / 跳过最后一个音 / 点「结束练习」）都汇到
+        这里，所以"同一局记两次"在结构上不可能：`PracticeRound.claim_settlement`
+        每局只放行一次，而"怎么记"整段在 `user_settings.record_score`（纯函数）。
+        这里只做两件事：取当下、存回去——`persist` 已经负责夹紧与原子写。
+
+        教学页不记：那边没有得分口径（只有"弹对/弹错"），"最好成绩"无从比较。
+        """
+        practice = self.practice
+        if not isinstance(practice, PracticeRound) or not practice.finished:
+            return False
+        if not practice.claim_settlement():
+            return False
+        scores = user_settings.record_score(
+            self.settings.get("scores"), practice.song.title, practice.score,
+            len(practice.song.pitches))
+        self.persist({"scores": scores})
+        return True
+
+    def score_history(self):
+        """结算页要的 ``(最好成绩, 练习次数)``；没有这条纪录时 ``None``。
+
+        只在**结算页**（这一局已经结束）才现算：成绩带那一屏用不到它，而每一帧都给
+        50 条纪录过一遍清理函数纯属浪费——`frame()` 每帧都会走到这个调用点。
+        """
+        practice = self.practice
+        if not isinstance(practice, PracticeRound) or not practice.finished:
+            return None
+        return user_settings.score_summary(self.settings.get("scores"),
+                                           practice.song.title,
+                                           len(practice.song.pitches))
+
+    def skip_note(self):
+        """「跳过此音」：推进一个音；跳完最后一个音就把这一局结算掉。"""
+        if isinstance(self.practice, PracticeRound):
+            self.practice.skip()
+            self.settle_practice()
+
+    def finish_practice(self):
+        """「结束练习」：主动收手，立刻进成绩表，并把这半局按现有得分记一次。"""
+        if not isinstance(self.practice, PracticeRound):
+            return
+        self.practice.finish()
+        self.settle_practice()
+
     def library(self):
         frame = self.background.copy()
         self.draw_button(frame, HOME_BUTTON, "返回主页")
@@ -1419,6 +1467,8 @@ class GameView:
             self.practice.tap(event)
             if score_before is not None and self.practice.score > score_before:
                 self.score_at = perf_counter()
+            # 弹对**最后一个音**就是这一局的结算点：成绩历史在这里落地（不是画的时候）。
+            self.settle_practice()
         self.last_tap = event
         self.flash_at = perf_counter()
         if not camera:
@@ -1453,7 +1503,8 @@ class GameView:
             score_age = None if self.score_at is None else max(0, now - self.score_at)
             panel = practice_frame(self.renderer, self.practice, hover, active, level,
                                    self.renderer.shortcuts, score_age,
-                                   notice=self.latency_notice())
+                                   notice=self.latency_notice(),
+                                   history=self.score_history())
         elif self.page == "teaching":
             panel = teaching_frame(self.renderer, self.practice, hover, active, level,
                                    hint=not self.merged_active)
@@ -1661,11 +1712,11 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config,
                 if view.practice.finished:
                     view.restart_practice()
                 else:
-                    view.practice.finish()
+                    view.finish_practice()
             elif view.page == "teaching" and contains(ROUND_BUTTON, view.pointer):
                 view.restart_practice()
             elif view.page == "practice" and contains(SKIP_BUTTON, view.pointer):
-                view.practice.skip()
+                view.skip_note()
             elif view.page == "practice" and contains(ALIGN_BUTTON, view.pointer):
                 view.start_latency_check(now)
             elif view.click_practice_tools(view.pointer, now) is not None:

@@ -26,6 +26,10 @@ SCORE_PAGE = SCORE_COLUMNS * SCORE_ROWS
 RESULT_ROWS = 18
 RESULT_ROW_STEP = 31
 RESULT_ROW_STEP_LONG = 26
+# 结算页右上那句"最好成绩 / 第几次练习"的字号（第 29 轮）：与节拍摘要同一档 .62，
+# 一档字号只表达一层次要信息。行宽约 269px（"最好成绩 107/107 · 第 12 次练习"），
+# 与左边"得分/正确率"（最宽 346px）之间还剩 69px，两者互不相压。
+RESULT_HISTORY_SIZE = .62
 GREEN = (150, 218, 137)
 RED = (117, 131, 246)
 SCORE_EFFECT_SECONDS = .62
@@ -212,6 +216,20 @@ class PracticeRound:
         self.loop_b: int | None = None
         self.looping = False
         self.loop_count = 0        # 已经回到 A 几次（不重置 score，靠它说明涨分来源）
+        # 这一局是否已经算过一次成绩（第 29 轮）。重开一局就归零，所以"再弹一次"
+        # 会记成下一次练习，而"同一局被两条路径同时判结束"只记一次。
+        self.settled = False
+
+    def claim_settlement(self) -> bool:
+        """这一局是否由**本次调用**结算：第一次返回 True，之后一律 False。
+
+        "同一局只记一次"的事实属于这一局，所以判据挂在这里；真正写盘在调用方
+        （`GameView.settle_practice`）——本模块不碰设置文件，也不需要知道它存在。
+        """
+        if self.settled:
+            return False
+        self.settled = True
+        return True
 
     def tap(self, event: TapEvent) -> None:
         if self.finished:
@@ -376,9 +394,9 @@ def draw_score_counter(frame, right, score, total, age):
 
 
 def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcuts,
-                   score_age=None, notice=()):
+                   score_age=None, notice=(), history=None):
     if trial.finished and (score_age is None or score_age >= SCORE_EFFECT_SECONDS):
-        return result_frame(renderer, trial)
+        return result_frame(renderer, trial, history)
 
     score = len(trial.song.pitches)
     # footer=False：练习页的摄像头预览紧贴键盘正下方，键盘下方的进度线/
@@ -462,7 +480,23 @@ def draw_score(canvas, renderer, trial):
             put_text(canvas, "和弦", x + 40, y + 16, .38, HOVER)
 
 
-def result_frame(renderer, trial):
+def history_line(history, total: int) -> str:
+    """结算页右上那句成绩历史；``history is None`` 时是空串（没有数据就不编）。
+
+    口径（第 29 轮）：``history = (最好成绩, 练习次数)``，由
+    ``user_settings.score_summary`` 从设置里读出来。"最好成绩"含**这一局**
+    ——结算发生在进成绩表之前（`GameView.settle_practice`），所以第 N 次练习
+    读到的 N 就是刚练完这一次。
+    """
+    if not history:
+        return ""
+    best, plays = history
+    if plays <= 1:
+        return "首次练习"
+    return f"最好成绩 {best}/{total} · 第 {plays} 次练习"
+
+
+def result_frame(renderer, trial, history=None):
     canvas = np.full((renderer.background.shape[0] + SCORE_HEIGHT,
                       renderer.background.shape[1], 3), APP_BACKGROUND, dtype=np.uint8)
     left = 48
@@ -471,6 +505,13 @@ def result_frame(renderer, trial):
     put_text(canvas, f"{trial.song.title} · 练习成绩", left, 65, 1.28, WHITE, serif=True)
     put_text(canvas, f"得分 {trial.score}/{total}  ·  正确率 {trial.score / total:.1%}",
              left, 108, .78, TAP, 2)
+    line = history_line(history, total)
+    if line:
+        # 右对齐挂在"得分"那一行的右半边：那里本来是空的，字号与节拍摘要同档，
+        # 不新增行、不占用逐音表的位置（版面预算见 RESULT_HISTORY_SIZE 的注释）。
+        put_text(canvas, line,
+                 canvas.shape[1] - left - text_width(line, RESULT_HISTORY_SIZE),
+                 108, RESULT_HISTORY_SIZE, MUTED)
     if rhythm.reliable:
         bpm = 60 / rhythm.seconds_per_beat
         fast = sum(value == "偏快" for value in rhythm.directions.values())
