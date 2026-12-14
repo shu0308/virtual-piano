@@ -35,10 +35,10 @@ if str(ROOT) not in sys.path:
 
 import tools.night.tap_protocol as tap_protocol  # noqa: E402
 from tools.night.tap_protocol import (  # noqa: E402
-    DEFAULT_PLAN, GUARD_S, Protocol, Segment, _rate, attribute_events, build_report,
-    build_segments, countdown_text, evaluate_events, evaluate_video, fp_estimate,
-    hit_estimate, main, parse_plan, plan_spec, protocol_relative, quantiles, render_table,
-    summarize_segment, total_duration,
+    DEFAULT_PLAN, GUARD_S, Protocol, Segment, _rate, attribute_events, banner_color,
+    banner_text, build_report, build_segments, countdown_text, draw_banner, evaluate_events,
+    evaluate_video, fp_estimate, hit_estimate, main, parse_plan, plan_spec, protocol_relative,
+    quantiles, render_table, summarize_segment, total_duration,
 )
 
 FPS = 30.0
@@ -164,6 +164,47 @@ class CountdownTest(unittest.TestCase):
         self.assertTrue(progress["done"])
         self.assertEqual(progress["remaining_s"], 0.0)
         self.assertIn("结束", countdown_text(progress))
+
+
+# ---------------------------------------------------------------------------
+# 3b. 窗口顶部横幅（真机采集时唯一可读的提示）
+# ---------------------------------------------------------------------------
+
+class BannerTest(unittest.TestCase):
+    """为什么有这一项：窗口上原本那行提示是 cv2.putText 画的，它只认 ASCII——
+    中文全变成问号，真人采集时等于没有提示（用户反馈"看不到提示规则"）。
+    横幅改用 PIL 的中文字体；这里钉住文案随段切换、颜色区分敲/悬停、以及
+    真的在画面上留下了亮像素（且只动顶部那一条）。"""
+
+    def test_banner_text_tracks_phase(self) -> None:
+        protocol = Protocol()
+        self.assertIn("等待标定", banner_text(protocol.progress()))
+        protocol.start(0.0)
+        hover = protocol.progress(1.0)
+        self.assertIn("悬停", banner_text(hover, 0))
+        self.assertIn("4.0", banner_text(hover, 0))
+        tap = protocol.progress(6.0)
+        text = banner_text(tap, 10)
+        self.assertIn("敲 10 下", text)
+        self.assertIn("19.0", text)
+        self.assertIn("完成", banner_text(protocol.progress(50.0)))
+
+    def test_banner_colors_differ(self) -> None:
+        protocol = Protocol()
+        protocol.start(0.0)
+        self.assertNotEqual(banner_color(protocol.progress(6.0)),
+                            banner_color(protocol.progress(1.0)))
+
+    def test_draw_banner_marks_pixels(self) -> None:
+        import numpy as np  # noqa: PLC0415
+
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        draw_banner(frame, "敲 10 下 · 还剩 12.0 秒")
+        bar_h = max(52, int(round(720 * 0.11)))
+        self.assertGreater(int(frame[:bar_h].max()), 100,
+                           msg="横幅应在顶部画出亮色文字")
+        self.assertEqual(int(frame[bar_h + 5:].max()), 0,
+                         msg="横幅只动顶部那一条，不动其余画面")
 
 
 # ---------------------------------------------------------------------------

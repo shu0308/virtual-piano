@@ -286,6 +286,84 @@ def countdown_text(progress: dict) -> str:
             f"  （总剩 {progress['total_remaining_s']:.1f}s）")
 
 
+# 窗口顶部横幅用的中文字体（按顺序找第一个存在的）。
+# 为什么不用 cv2.putText：它的 Hershey 字体只认 ASCII，中文会画成一串问号——
+# 窗口上原本那行 `countdown_text` 就是这么"看不见"的。
+_CJK_FONT_PATHS = (
+    r"C:\Windows\Fonts\msyhbd.ttc",
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\simsun.ttc",
+)
+
+
+def banner_text(progress: dict, expected_taps: int | None = None) -> str:
+    """窗口顶部大字横幅的文案（纯函数，便于测）：只留"现在做什么 + 还剩几秒"。"""
+    if not progress.get("started"):
+        return "等待标定：四个角标都要入镜"
+    if progress.get("done"):
+        return "协议完成"
+    index = progress["index"] + 1
+    total = progress["segments_total"]
+    remain = progress["remaining_s"]
+    if progress.get("kind") == "tap":
+        how_many = f" {expected_taps} 下" if expected_taps else ""
+        return f"[{index}/{total}] 敲{how_many} · 还剩 {remain:.1f} 秒"
+    return f"[{index}/{total}] 悬停 · 手别碰纸 · 还剩 {remain:.1f} 秒"
+
+
+def banner_color(progress: dict) -> tuple[int, int, int]:
+    """横幅文字颜色（RGB）：敲击=橙黄、悬停=绿、等待/完成=灰白。"""
+    if not progress.get("started") or progress.get("done"):
+        return (225, 225, 225)
+    return (255, 175, 40) if progress.get("kind") == "tap" else (120, 255, 140)
+
+
+def draw_banner(image, text: str, color: tuple[int, int, int] = (225, 225, 225)) -> None:
+    """在 BGR 画面的顶部画一条黑底中文大字横幅（原地修改，只影响显示）。
+
+    用 PIL 的中文字体而不是 cv2.putText。没有中文字体时**什么也不画**
+    （保持原画面），而不是画出一排问号。
+    """
+    from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+
+    height, width = image.shape[:2]
+    bar_h = max(52, int(round(height * 0.11)))
+    font = None
+    for candidate in _CJK_FONT_PATHS:
+        if Path(candidate).is_file():
+            try:
+                font = ImageFont.truetype(candidate, int(bar_h * 0.62))
+                break
+            except OSError:
+                font = None
+    if font is None:
+        return
+    strip = Image.fromarray(np.ascontiguousarray(image[:bar_h, :, ::-1])).copy()
+    draw = ImageDraw.Draw(strip)
+    draw.rectangle([0, 0, width, bar_h], fill=(10, 10, 10))
+    # 长句（比如"缺少角标 [3]（画面里只找到 [0, 1, 2]）"）按宽度自动缩字号，不裁字。
+    fits = width - 36
+    text_w = draw.textlength(text, font=font)
+    if text_w > fits > 0:
+        ratio = fits / text_w
+        for candidate in _CJK_FONT_PATHS:
+            if Path(candidate).is_file():
+                try:
+                    font = ImageFont.truetype(candidate, max(14, int(bar_h * 0.62 * ratio)))
+                    break
+                except OSError:
+                    font = None
+    draw.text((18, bar_h // 2), text, font=font, fill=color, anchor="lm")
+    image[:bar_h] = np.asarray(strip)[:, :, ::-1]
+
+
+def _draw_wait_banner(frame, reason: str) -> None:
+    """标定还没成立时的横幅：把"为什么还在等"（缺哪颗角标 / 残差多大）用中文画出来。"""
+    draw_banner(frame, f"等待标定：{reason}", (255, 210, 120))
+
+
 class Protocol:
     """分段调度器：只回答"现在第几段、还剩几秒"，**不碰任何帧**。
 
@@ -1036,9 +1114,7 @@ def _run_camera(args, config: dict, plan=DEFAULT_PLAN, *, guard_s: float = GUARD
                     except Exception as exc:  # noqa: BLE001 - 首帧没角标很正常
                         calibration = None
                         if not args.no_window:
-                            cv2.putText(frame, f"wait markers: {exc}", (10, 30),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-                        if not args.no_window:
+                            _draw_wait_banner(frame, str(exc))
                             cv2.imshow("tap protocol", frame)
                             cv2.waitKey(1)
                         continue
@@ -1058,8 +1134,10 @@ def _run_camera(args, config: dict, plan=DEFAULT_PLAN, *, guard_s: float = GUARD
                     continue
                 preview = draw_overlay(cv2, frame.copy(), None, calibration, layout, None,
                                        0.0, {}, hud=False)
-                cv2.putText(preview, countdown_text(progress), (10, height - 14),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (240, 240, 240), 1)
+                current = progress.get("index")
+                expected = (protocol.segments[current].expected_taps
+                            if current is not None and current < len(protocol.segments) else None)
+                draw_banner(preview, banner_text(progress, expected), banner_color(progress))
                 cv2.imshow("tap protocol", preview)
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
