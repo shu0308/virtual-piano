@@ -35,10 +35,10 @@ if str(ROOT) not in sys.path:
 
 import tools.night.tap_protocol as tap_protocol  # noqa: E402
 from tools.night.tap_protocol import (  # noqa: E402
-    DEFAULT_PLAN, GUARD_S, Protocol, Segment, _rate, attribute_events, banner_color,
-    banner_text, build_report, build_segments, countdown_text, draw_banner, evaluate_events,
-    evaluate_video, fp_estimate, hit_estimate, main, parse_plan, plan_spec, protocol_relative,
-    quantiles, render_table, summarize_segment, total_duration,
+    DEFAULT_PLAN, GUARD_S, Protocol, Segment, _calibrate_from_samples, _rate, attribute_events,
+    banner_color, banner_text, build_report, build_segments, countdown_text, draw_banner,
+    evaluate_events, evaluate_video, fp_estimate, hit_estimate, main, parse_plan, plan_spec,
+    protocol_relative, quantiles, render_table, summarize_segment, total_duration,
 )
 
 FPS = 30.0
@@ -205,6 +205,59 @@ class BannerTest(unittest.TestCase):
                            msg="横幅应在顶部画出亮色文字")
         self.assertEqual(int(frame[bar_h + 5:].max()), 0,
                          msg="横幅只动顶部那一条，不动其余画面")
+
+
+# ---------------------------------------------------------------------------
+# 3c. 多帧标定 + 缺角标兜底（与 App「标定琴键」同一条路）
+# ---------------------------------------------------------------------------
+
+def _synthetic_samples(ids=(0, 1, 2, 3), scale=2.2, offset=(30.0, 20.0)):
+    """把纸面 mm 角点按一个已知单应缩到像素：模拟"这一帧检得到这些 id"。"""
+    import numpy as np  # noqa: PLC0415
+
+    centers = {0: (27, 27), 1: (393, 27), 2: (393, 270), 3: (27, 270)}
+    half = 13.5
+    offs = np.array([[-half, -half], [half, -half], [half, half], [-half, half]])
+    sample = {}
+    for i in ids:
+        mm = np.array(centers[i], dtype=float)[None, :] + offs
+        sample[i] = (mm * scale + np.array(offset)).astype(np.float32)
+    return sample
+
+
+class SampleCalibrationTest(unittest.TestCase):
+    """为什么有这一项：真机上"单帧四角齐全且残差<3mm"太苛刻——远角时有时无、
+    纸一翘残差就过线；App 靠多帧中值和 2~3 颗角标兜底才"自然可用"。
+    tap_protocol 以前是 `_calibrate_frame` 单帧硬判，同一张纸 App 能过它过不了。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cfg = json.loads((ROOT / "config" / "dev.json").read_text(encoding="utf-8"))
+        cls.paper = cfg["keyboard_paper"]
+
+    def test_four_markers_take_the_full_route(self):
+        sample = _synthetic_samples()
+        cal, note = _calibrate_from_samples([sample, sample, sample], self.paper, None,
+                                            (1280, 720))
+        self.assertIsNotNone(cal)
+        self.assertEqual(cal.meta["calibration_route"], "full")
+        self.assertEqual(cal.meta["calibration_frames"], 3)
+        self.assertLess(cal.reproj_err_mm, 0.5)
+        self.assertIn("四角", note)
+
+    def test_missing_one_marker_falls_back_to_partial(self):
+        sample = _synthetic_samples(ids=(0, 1, 2))
+        cal, note = _calibrate_from_samples([sample, sample, sample], self.paper, None,
+                                            (1280, 720))
+        self.assertIsNotNone(cal, msg="缺一颗时应走 3 角标兜底，而不是干等")
+        self.assertEqual(cal.meta["calibration_route"], "partial")
+        self.assertEqual(cal.meta["partial"]["missing_ids"], [3])
+        self.assertIn("3 颗角标", note)
+
+    def test_too_few_samples_returns_reason(self):
+        cal, note = _calibrate_from_samples([], self.paper, None, (1280, 720))
+        self.assertIsNone(cal)
+        self.assertTrue(note)
 
 
 # ---------------------------------------------------------------------------

@@ -1009,24 +1009,67 @@ CAMERA_NOTICE = (
 )
 
 
-def _calibrate_frame(frame, paper: dict, layout):
-    """用一张帧的四个角标标定。与 `collect_taps._calibrate_first_frame` 同一套取值。"""
-    from src.core.vision.aruco import (  # noqa: PLC0415
-        calibration_from_marker_corners, detect_markers,
-    )
+def _calibrate_from_samples(samples, paper: dict, layout, image_size):
+    """多帧角标样本 → (calibration | None, 一句中文说明)。
+
+    与 App「标定琴键」同一条路（`src/app/camera_play.py` 的 `_frames`）：
+    1) 四角齐全的帧够 3 帧 → `calibrate_paper_samples`（逐角点取中值再解单应，
+       压掉角点随机抖动），残差 < 3mm（`is_healthy`）才认；
+    2) 四角凑不齐、或残差不过 → 用 2~3 颗角标的帧做 `calibrate_partial` 兜底
+       （三角标定 = risky 但可用；同侧两角 = 只认半边键盘）。
+    都不行就返回 None，调用方继续采下一轮。
+
+    为什么不能只做单帧：单帧要求"四角同时齐 + 残差<3mm"，而真机上远角那颗
+    容易一时认得到一时认不到、纸稍一翘残差就过线；App 靠多帧中值和部分角标
+    兜底才显得"自然能认出来"。
+    """
+    from src.core.vision.aruco import merge_marker_corners  # noqa: PLC0415
+    from src.core.vision.partial import calibrate_partial  # noqa: PLC0415
+    from scripts.vision_demo import calibrate_paper_samples  # noqa: PLC0415
 
     centers = {int(k): v for k, v in paper["marker_centers_mm"].items()}
-    markers = detect_markers(frame, dictionary=paper["marker_dictionary"])
-    return calibration_from_marker_corners(
-        markers,
-        paper_size_mm=paper["page_mm"],
-        marker_size_mm=paper["marker_size_mm"],
-        marker_ids=tuple(centers),
-        marker_centers_mm=centers,
-        layout=layout,
-        extra_meta={"image_size": [frame.shape[1], frame.shape[0]], "paper": paper,
-                    "mirrored": False},
-    )
+    needed = tuple(centers)
+    full = [s for s in samples if all(k in s for k in needed)]
+    reason = "还没看到四个角标"
+    if len(full) >= 3:
+        try:
+            candidate = calibrate_paper_samples(full, paper, layout, image_size)
+        except Exception as exc:  # noqa: BLE001 - 原因要能读给用户
+            reason = str(exc)
+        else:
+            if candidate.is_healthy:
+                candidate.meta["calibration_route"] = "full"
+                candidate.meta["calibration_frames"] = len(full)
+                return candidate, (f"四角 · {len(full)} 帧中值 · "
+                                   f"残差 {candidate.reproj_err_mm:.2f}mm")
+            reason = f"四角残差 {candidate.reproj_err_mm:.2f}mm 超过 3mm"
+
+    partial = [s for s in samples if 2 <= len(s) < len(needed)]
+    if partial:
+        ids = tuple(sorted({i for s in partial for i in s}))
+        merged = merge_marker_corners(partial, ids)
+        try:
+            result = calibrate_partial(merged, paper, layout)
+        except Exception as exc:  # noqa: BLE001
+            return None, f"{reason}；兜底也失败：{exc}"
+        if result.quality == "unusable":
+            detail = getattr(result, "detail", "") or "角标太少或分布太差"
+            return None, f"{reason}；{detail}"
+        candidate = result.calibration
+        candidate.layout = layout
+        candidate.meta.setdefault("image_size", [int(image_size[0]), int(image_size[1])])
+        candidate.meta["paper"] = paper
+        candidate.meta["mirrored"] = False
+        candidate.meta["calibration_route"] = "partial"
+        candidate.meta["partial"] = {
+            "used_ids": list(result.used_ids),
+            "missing_ids": list(result.missing_ids),
+            "quality": result.quality,
+        }
+        missing = "、".join(str(i) for i in result.missing_ids) or "无"
+        return candidate, (f"{len(result.used_ids)} 颗角标兜底（缺 {missing}，"
+                           f"估计键位误差 {result.keybed_error_mm:.1f}mm）")
+    return None, reason
 
 
 def _run_camera(args, config: dict, plan=DEFAULT_PLAN, *, guard_s: float = GUARD_S) -> dict:
@@ -1043,6 +1086,7 @@ def _run_camera(args, config: dict, plan=DEFAULT_PLAN, *, guard_s: float = GUARD
     from scripts.vision_demo import draw_overlay, load_layout  # noqa: PLC0415
     from src.core.audio.midi import NoteTrack  # noqa: PLC0415
     from src.core.session import PianoSession  # noqa: PLC0415
+    from src.core.vision.aruco import detect_markers  # noqa: PLC0415
     from src.core.vision.capture import CameraCapture  # noqa: PLC0415
     from src.core.vision.hands import HandTracker  # noqa: PLC0415
     from tools.night.live_check import _smoother_from_config  # noqa: PLC0415
@@ -1073,6 +1117,14 @@ def _run_camera(args, config: dict, plan=DEFAULT_PLAN, *, guard_s: float = GUARD
         min_hand_presence_confidence=float(camera.get("min_hand_presence_confidence", 0.4)),
         min_tracking_confidence=float(camera.get("min_tracking_confidence", 0.55)))
     smoother = _smoother_from_config(dict(config.get("vision") or {}))
+    vision_cfg = dict(config.get("vision") or {})
+    # 标定采样窗口：与 App「标定琴键」同一套默认（10 帧 / 2 秒，见 camera_play._frames）。
+    calib_frames_needed = int(vision_cfg.get("calibrate_frames", 10))
+    calib_timeout_s = float(vision_cfg.get("calibrate_timeout_s", 2.0))
+    needed_ids = {int(k) for k in paper["marker_centers_mm"]}
+    calib_samples: list = []
+    calib_started = None
+    calib_note = "还没看到角标"
     session = None
     calibration = None
     calib_info = {"status": "no_calibration"}
@@ -1096,28 +1148,44 @@ def _run_camera(args, config: dict, plan=DEFAULT_PLAN, *, guard_s: float = GUARD
                 clock.advance_to(rel)
                 height, width = frame.shape[:2]
                 if session is None:
-                    # 只做角标检测，不看手：这一段不计入协议时间。
+                    # 标定：与 App「标定琴键」同一条路（多帧中值 + 缺角标兜底），
+                    # 见 `_calibrate_from_samples`。这一段只看角标、不计入协议时间。
+                    if calib_started is None:
+                        calib_started = rel
                     try:
-                        candidate = _calibrate_frame(frame, paper, layout)
-                        if not candidate.is_healthy:
-                            raise ValueError(f"残差 {candidate.reproj_err_mm:.2f}mm 超过 3mm，"
-                                             "等下一帧")
-                        calibration = candidate
-                        session = PianoSession(dict(config), sink, NoteTrack(), calibration)
-                        tap_logger(session.detector, log)
-                        protocol.start(rel)   # 会话 epoch 与协议起点是同一帧、同一个 rel
-                        calib_info = {"status": "ok",
-                                      "reproj_mm": round(float(calibration.reproj_err_mm), 3)}
-                        print(f"[标定] 残差 {calibration.reproj_err_mm:.2f}mm —— 协议开始，"
-                              "请照提示做动作", flush=True)
-                        continue
-                    except Exception as exc:  # noqa: BLE001 - 首帧没角标很正常
-                        calibration = None
-                        if not args.no_window:
-                            _draw_wait_banner(frame, str(exc))
-                            cv2.imshow("tap protocol", frame)
-                            cv2.waitKey(1)
-                        continue
+                        found = detect_markers(frame, dictionary=paper["marker_dictionary"])
+                        known = {int(k): v for k, v in found.items() if int(k) in needed_ids}
+                    except Exception as exc:  # noqa: BLE001 - 原因要能读给用户
+                        known = {}
+                        calib_note = str(exc)
+                    if len(known) >= 2:
+                        calib_samples.append(known)
+                    n_full = sum(1 for s in calib_samples if len(s) == len(needed_ids))
+                    due = (n_full >= calib_frames_needed
+                           or (rel - calib_started) >= calib_timeout_s)
+                    if due:
+                        candidate, note = _calibrate_from_samples(
+                            list(calib_samples), paper, layout, (width, height))
+                        calib_samples, calib_started = [], None
+                        calib_note = note
+                        if candidate is not None:
+                            calibration = candidate
+                            session = PianoSession(dict(config), sink, NoteTrack(), calibration)
+                            tap_logger(session.detector, log)
+                            protocol.start(rel)   # 会话 epoch 与协议起点是同一帧、同一个 rel
+                            calib_info = {"status": "ok",
+                                          "reproj_mm": round(float(calibration.reproj_err_mm), 3),
+                                          "route": calibration.meta.get("calibration_route", "full"),
+                                          "note": note}
+                            print(f"[标定] {note} —— 协议开始，请照提示做动作", flush=True)
+                            continue
+                    if not args.no_window:
+                        text = (calib_note if calib_started is None
+                                else f"正在标定：四角齐全 {n_full}/{calib_frames_needed} 帧")
+                        _draw_wait_banner(frame, text)
+                        cv2.imshow("tap protocol", frame)
+                        cv2.waitKey(1)
+                    continue
                 hands = smoother.process(tracker.detect(frame, rel), rel)
                 session.process(hands, width, height)
                 progress = protocol.progress(rel)
