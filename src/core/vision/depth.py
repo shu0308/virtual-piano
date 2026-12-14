@@ -52,6 +52,9 @@ from src.core.vision.depth_baseline import DepthBaseline
 # MediaPipe 21 点：腕、五指 MCP、五指指尖
 WRIST = 0
 MCPS = {"thumb": 2, "index": 5, "middle": 9, "ring": 13, "pinky": 17}
+# 指尖相对哪个关节量"下压"：默认各指 MCP，拇指改用更近端的 CMC 拇指腕掌关节（点 1），
+# 因为拇指敲击时整根拇指会一起动，用 MCP 当参照会减掉这个共同运动（见 raw_depths_mm）。
+THUMB_CMC_ANCHOR = {"thumb": 1}
 TIPS = {"thumb": 4, "index": 8, "middle": 12, "ring": 16, "pinky": 20}
 
 # 掌长合理区间（毫米）。超出的多半是 3D 估计崩了，宁可退回图像口径。
@@ -121,18 +124,26 @@ def palm_normal(world_mm: np.ndarray) -> np.ndarray | None:
     return normal / norm
 
 
-def raw_depths_mm(world_mm: np.ndarray) -> dict[str, float]:
-    """五指指尖“沿掌面法向低于各自 MCP”的距离（毫米，符号未校正）。
+def raw_depths_mm(world_mm: np.ndarray, anchors: dict[str, int] | None = None) -> dict[str, float]:
+    """五指指尖“沿掌面法向低于各自参照关节”的距离（毫米，符号未校正）。
 
     静止时五指这个值同号（都略朝掌心），调用方据此确定掌心方向。
+
+    `anchors` 让每根手指可以换参照点，默认全用各自的 MCP。**拇指默认用 CMC（点 1）**：
+    拇指敲击时整根拇指（含 MCP）会一起走，用 MCP 当参照会把这个共同运动减掉，
+    实测相对位移只剩其他手指的一半（`_output/thumb_motion_axes.json`：
+    拇指 3.67mm/帧 vs 食指 7.82mm/帧）；换成 CMC 后读数从 p50 11.77mm 回到 22.18mm
+    （`_output/thumb_anchor_compare.json`）。其余四指解剖上确实是绕着 MCP 屈曲，
+    保持 MCP 不变。
     """
     normal = palm_normal(world_mm)
     if normal is None:
         return {}
+    table = THUMB_CMC_ANCHOR if anchors is None else anchors
     out = {}
     for finger, tip_index in TIPS.items():
-        mcp = world_mm[MCPS[finger]]
-        out[finger] = float(np.dot(world_mm[tip_index] - mcp, normal))
+        anchor = world_mm[table.get(finger, MCPS[finger])]
+        out[finger] = float(np.dot(world_mm[tip_index] - anchor, normal))
     return out
 
 

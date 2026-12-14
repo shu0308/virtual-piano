@@ -354,17 +354,25 @@ class ThumbDoScenarioTest(unittest.TestCase):
         cls.config = json.loads((ROOT / "config" / "dev.json").read_text(encoding="utf-8"))
         cls.paper = cls.config["keyboard_paper"]
 
-    def test_short_thumb_tap_on_do_needs_the_gain(self) -> None:
+    def test_short_thumb_tap_on_do_fires_with_the_cmc_anchor(self) -> None:
+        """13mm 真实下落现在**不需要增益**就能响：拇指改成以 CMC 为参照。
+
+        这条原来断言的是"只换到 5.4mm、越不过 6mm"（假设 A 的直接演示）。把拇指的
+        参照点从 MCP 换成 CMC 之后，同一段动作的测得深度回到与其他手指同量级
+        （`_output/thumb_anchor_compare.json`：p50 11.77→22.18mm），所以旧断言被新
+        默认值取代。旧行为仍可复现：传 `anchors={}` 给 `raw_depths_mm` 即回到全 MCP。
+        """
         plain = self.mod.run_thumb_tap(self.paper, self.config, key_id=0,
                                        travel_mm=self.mod.SYNTH_TRAVEL_MM)
-        self.assertEqual(plain["event_count"], 0,
-                         msg="13mm 真实下落只换到约 5.4mm 测得深度，越不过 6mm——这就是假设 A")
-        self.assertLess(plain["measured_peak_mm"], 6.0)
+        self.assertGreater(plain["measured_peak_mm"], 6.0,
+                           msg="CMC 参照下，13mm 真实下落必须换到 6mm 以上")
+        self.assertEqual(plain["keys"], [0], msg="拇指敲 Do 必须响在键 0 上")
+        self.assertEqual(plain["events"][0]["finger"], "thumb")
 
         gained = self.mod.run_thumb_tap(self.paper, self.config, key_id=0,
                                         travel_mm=self.mod.SYNTH_TRAVEL_MM,
                                         gain=self.mod.THUMB_GAIN_CANDIDATE)
-        self.assertEqual(gained["keys"], [0], msg="增益开了之后必须响在键 0（Do）上")
+        self.assertEqual(gained["keys"], [0], msg="再加增益也必须响在键 0 上")
         self.assertEqual(gained["events"][0]["finger"], "thumb")
 
     def test_thumb_tap_on_the_second_do_also_works(self) -> None:
@@ -391,8 +399,9 @@ class ThumbDoScenarioTest(unittest.TestCase):
     def test_scenario_matrix_has_no_surprises(self) -> None:
         rows = self.mod.synthetic_matrix(self.paper, self.config)
         self.assertEqual(len(rows), 6)
-        # 只有两格该响：增益 2.3 的键中心那一格、2mm 容忍的“差 1.75mm”那一格。
-        self.assertEqual(sum(row["event_count"] for row in rows), 2)
+        # CMC 参照下拇指深度回到正常量级，所以"键中心"的两格（无增益 / 增益 2.3）也会响，
+        # 再加上 2mm 容忍的"差 1.75mm"那一格，共 4 格出声。
+        self.assertEqual(sum(row["event_count"] for row in rows), 4)
         for row in rows:
             for event in row["events"]:
                 self.assertEqual(event["finger"], "thumb")
