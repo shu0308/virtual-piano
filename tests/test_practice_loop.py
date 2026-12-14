@@ -18,6 +18,7 @@
 | ④ 循环 | 弹到 B 回 A、不设 B 无效、A>B 夹紧、score/attempts 不清空、loop_count 递增 |
 | ⑤ 旧行为 | 不开循环时的轨迹与第 17 轮**逐位一致**（硬编码的旧行为快照） |
 | ⑥ 布局 | 1440×900 / 1280×720 两种窗口下新按钮不越界、不压别的按钮、不挤动键盘 |
+| ⑦ 拍号 | 重音周期跟着曲子走：3/4 落在第 1/4/7 声、4/4 不变、换曲跟着换、没报拍号退回 4；拍号那句只占副标题那一行；不开节拍器时仍然零副作用（⑦ 由第 13 轮追加，见 `docs/NIGHT_SHIFT_20261208.md` §30） |
 
 无头、不出声：声音一律走 `tools.night.render_pages.StubSound`（只记键号）。
 """
@@ -41,13 +42,17 @@ from src.app.game_window import (
 )
 from src.app.practice import (
     METRONOME_BEATS_PER_BAR, METRONOME_DEFAULT_BPM, METRONOME_MAX_BPM, METRONOME_MIN_BPM,
-    METRONOME_STEP_BPM, SONGS, Attempt, Metronome, PracticeRound, clamp_bpm,
+    METRONOME_STEP_BPM, SCORE_TOP, SONGS, Attempt, Metronome, PracticeRound, Song,
+    beats_per_bar_of, clamp_bpm, practice_frame, score_page_note,
 )
 from src.app.render import PianoRenderer, text_width
+from src.app.song_library import MIDI_CHARTS
+from src.core.audio.midi import load
 from src.core.types import TapEvent
 from tools.night.render_pages import StubSound, render_page
 
 ROOT = Path(__file__).resolve().parents[1]
+CHARTS = ROOT / "assets" / "charts"
 FRAME_STEP_S = 0.024        # 与 App 的 root.after(24, tick) 同一个帧间隔
 SONG_INDEX = 0              # 小星星：14 个音、4/4
 SCORE_BOX_LEFT = PANEL_X + 566   # 成绩盒左沿（practice.draw_score_counter 的 x）
@@ -646,6 +651,230 @@ class ToolbarLayoutTest(unittest.TestCase):
         around = (slice(top, bottom), slice(LOOP_A_BUTTON[0], LOOP_A_BUTTON[2]))
         self.assertLess(float(np.abs(lit[around].astype(int)
                                      - quiet[around].astype(int)).mean()), .5)
+
+
+# ---------------------------------------------------------------------------
+# ⑦ 拍号：重音周期跟着曲子走（第 13 轮）
+# ---------------------------------------------------------------------------
+#
+# 为什么这一层必须单独钉：第 18 轮把重音写死成"每 4 拍"，而第 27 轮接进曲库的
+# 4 首 MIDI 里有 3/4 的《小步舞曲》。写死 4 拍在 4/4 的曲子上听不出来，一换 3/4
+# 就错位——所以下面既钉"3/4 落在第 1/4/7 声"，也钉"4/4 一声都不许变"。
+#
+# 四份 MIDI 的拍号（`midi.load` 读文件里 `time_signature` 的分子，本轮实读）：
+
+MIDI_METERS = {"小步舞曲": 3, "绿袖子": 6, "奇异恩典": 9, "欢乐颂（双声部）": 4}
+
+
+def _meter_song(meter: int | None, *, title: str = "") -> Song:
+    """小星星的音与拍数，**只换拍号**——两首曲子只差这一个变量，便于逐位对比。"""
+    return Song(title or f"小星星({meter})", SONGS[0].pitches, SONGS[0].beats,
+                beats_per_bar=meter)
+
+
+def _play_song(view: GameView, song: Song, now: float, *, bpm: int = 120) -> GameView:
+    """把曲库换成**只有这一首**再选它：测试只关心拍号，不想被 8+4 首的位置绊住。"""
+    view.songs = (song,)
+    view.open_library("practice")
+    view.choose_song(0)
+    view.set_metronome_bpm(bpm, now)
+    return view
+
+
+def _accents(view: GameView, now: float, seconds: float) -> tuple[float, list[bool]]:
+    """按帧推进一段（节拍器须已开），返回 (结束时刻, 这段里每一声是不是重音)。"""
+    before = len(view.sound.played)
+    end = _advance_metronome(view, now, seconds)
+    return end, [key == METRONOME_KEY_ID for key in view.sound.played[before:]]
+
+
+class MeterSourceTest(unittest.TestCase):
+    """拍号从哪来：内置 8 首标定、MIDI 照抄文件、未知回退 4。"""
+
+    def test_builtin_songs_all_declare_four_beats_per_bar(self) -> None:
+        """内置 8 首逐首显式标了 4/4（第 18 轮的口径），不是靠回退撞上的。"""
+        self.assertEqual(len(SONGS), 8)
+        for song in SONGS:
+            self.assertEqual(song.beats_per_bar, 4, msg=f"{song.title} 没标拍号")
+            self.assertEqual(PracticeRound(song).beats_per_bar, 4)
+
+    def test_song_meter_reaches_the_round(self) -> None:
+        """`Song.beats_per_bar` 一路传到 `PracticeRound`（节拍器就取这一格）。"""
+        self.assertEqual(PracticeRound(_meter_song(3)).beats_per_bar, 3)
+        self.assertEqual(PracticeRound(_meter_song(9)).beats_per_bar, 9)
+
+    def test_unknown_or_broken_meter_falls_back_to_four(self) -> None:
+        """没报拍号 / 坏数据 → 4；合法值原样返回（9 是真实的，12/8 也是）。"""
+        self.assertIsNone(_meter_song(None).beats_per_bar, msg="构造出来的就是 None")
+        self.assertEqual(PracticeRound(_meter_song(None)).beats_per_bar,
+                         METRONOME_BEATS_PER_BAR)
+        for value in (None, "", "慢一点", 0, -3, 13, 240):
+            self.assertEqual(beats_per_bar_of(value), METRONOME_BEATS_PER_BAR,
+                             msg=f"{value!r} 该退回 4")
+        for value in (1, 3, 4, 6, 9, 12, 3.4):
+            self.assertEqual(beats_per_bar_of(value), int(round(float(value))))
+
+    def test_midi_songs_carry_the_meter_read_from_the_file(self) -> None:
+        """曲库里的 4 首 MIDI 拍号 = 文件里读出来的（独立再 `midi.load` 一遍核对）。"""
+        view = _practice()
+        self.assertEqual(len(view.midi_songs), 4, msg=f"MIDI 曲目没进曲库：{view.midi_error}")
+        meters = {song.title: song.beats_per_bar for song in view.midi_songs}
+        self.assertEqual(meters, MIDI_METERS)
+        for filename, title in MIDI_CHARTS:
+            self.assertEqual(meters[title], load(CHARTS / filename).beats_per_bar,
+                             msg=f"{filename} 的拍号与文件不一致")
+        self.assertEqual([meters[title] for _, title in MIDI_CHARTS], [9, 6, 3, 4])
+
+
+class AccentFollowsSongTest(unittest.TestCase):
+    """重音落在哪一拍：3/4 落 1/4/7、4/4 不变、换曲跟着换。"""
+
+    def test_three_four_song_accents_on_beat_one_four_seven(self) -> None:
+        """3/4、120 拍/分、3.9 秒 = 8 声：重音在第 1/4/7 声（下标 0/3/6）。"""
+        view = _practice()
+        _play_song(view, _meter_song(3), 1000.0)
+        self.assertEqual(view.metronome.beats_per_bar, 3)
+        view.toggle_metronome(1000.0)
+        _end, accents = _accents(view, 1000.0, 3.9)
+        self.assertEqual(len(accents), 8)
+        self.assertEqual(accents, [index % 3 == 0 for index in range(8)])
+        self.assertEqual(sum(accents), 3, msg="这段里该有 3 个重音（第 1/4/7 声）")
+        # 重音与弱拍用的是两支不同的键号（听感上分得开的前提）
+        self.assertEqual(set(view.sound.played), {METRONOME_KEY_ID, METRONOME_BEAT_KEY_ID})
+
+    def test_four_four_song_keeps_the_old_four_beat_accent(self) -> None:
+        """4/4（小星星，默认 100 拍/分）：与第 18 轮逐位一致——第 1/5/9 声重音。"""
+        view = _practice()
+        view.toggle_metronome(1000.0)
+        self.assertEqual(view.metronome.beats_per_bar, 4)
+        _end, accents = _accents(view, 1000.0, 5.4)
+        self.assertEqual(len(accents), 10)
+        self.assertEqual(accents, [index % 4 == 0 for index in range(10)])
+
+    def test_switching_songs_switches_the_accent_period(self) -> None:
+        """4/4 弹到一半换 3/4：周期变 3、小节头重数、第一声是重音。"""
+        view = _practice()
+        _play_song(view, _meter_song(4), 1000.0)
+        view.toggle_metronome(1000.0)
+        self.assertEqual(view.metronome.beats_per_bar, 4)
+        now, accents = _accents(view, 1000.0, 1.4)
+        self.assertTrue(accents[0], msg="4/4 的第一声该是重音")
+        self.assertEqual(accents, [index % 4 == 0 for index in range(len(accents))])
+
+        _play_song(view, _meter_song(3), now)
+        self.assertEqual(view.metronome.beats_per_bar, 3, msg="换了曲子还是 4 拍一组")
+        self.assertEqual(view.metronome.beat, 0, msg="换拍号该从小节头重数")
+        self.assertTrue(view.metronome.running, msg="换曲顺手把节拍器关了")
+        self.assertEqual(view.metronome.bpm, 120, msg="换曲不该改速度")
+        now, accents = _accents(view, now, 2.4)
+        self.assertGreaterEqual(len(accents), 4)
+        self.assertTrue(accents[0], msg="换曲后的第一声该是重音")
+        self.assertEqual(accents, [index % 3 == 0 for index in range(len(accents))])
+        self.assertNotEqual(accents, [index % 4 == 0 for index in range(len(accents))],
+                            msg="换曲后仍是 4 拍一组：周期没跟着换")
+
+    def test_unknown_meter_song_still_accents_every_four(self) -> None:
+        """没报拍号的曲子：退回 4 拍一组（不是"每拍都重音"、也不是崩掉）。"""
+        view = _practice()
+        _play_song(view, _meter_song(None), 1000.0)
+        self.assertEqual(view.metronome.beats_per_bar, METRONOME_BEATS_PER_BAR)
+        view.toggle_metronome(1000.0)
+        _end, accents = _accents(view, 1000.0, 2.4)
+        self.assertGreaterEqual(len(accents), 4)
+        self.assertEqual(accents, [index % 4 == 0 for index in range(len(accents))])
+
+    def test_config_value_is_the_fallback_only(self) -> None:
+        """config 的拍号是**回退值**：曲子报了就用曲子的，没报才回到它。"""
+        config = _config()
+        view = GameView(_renderer(), StubSound(), "home",
+                        config=dict(config, ui={"metronome_beats_per_bar": 6}))
+        self.assertEqual(view.metronome.beats_per_bar, 6, msg="还没选曲，先按 config 走")
+        view.open_library("practice")
+        view.choose_song(SONG_INDEX)                      # 小星星：标了 4
+        self.assertEqual(view.metronome.beats_per_bar, 4, msg="曲子报了拍号却被 config 压住")
+        _play_song(view, _meter_song(None), 1000.0)        # 没报拍号 → 回退 config 的 6
+        self.assertEqual(view.metronome.beats_per_bar, 6)
+
+    def test_real_minuet_accents_every_third_beat(self) -> None:
+        """曲库里那首真的《小步舞曲》（3/4）：重音落在第 1/4/7 声。"""
+        view = _practice()
+        index = next(position for position, song in enumerate(view.songs)
+                     if song.title == "小步舞曲")
+        view.open_library("practice")
+        view.choose_song(index)
+        self.assertEqual(view.metronome.beats_per_bar, 3)
+        view.set_metronome_bpm(120, 1000.0)
+        view.toggle_metronome(1000.0)
+        _end, accents = _accents(view, 1000.0, 3.9)
+        self.assertEqual(len(accents), 8, msg=f"《小步舞曲》这段的音数不对：{accents}")
+        self.assertEqual(accents, [index % 3 == 0 for index in range(8)])
+
+
+class MeterLabelTest(unittest.TestCase):
+    """界面上那句拍号：只占副标题那一行，不压反馈文字、不碰乐谱格。"""
+
+    def test_meter_label_stays_in_the_subtitle_line(self) -> None:
+        """两首只差拍号的曲子：像素差**只在副标题那一行**，乐谱格一个像素都不动。"""
+        renderer = _renderer()
+        # 两首曲子连歌名都一样，唯一的差别就是拍号（否则标题行也会差，测不准）。
+        four = practice_frame(renderer, PracticeRound(_meter_song(4, title="小星星")),
+                              None, None, 0.0, renderer.shortcuts)
+        three = practice_frame(renderer, PracticeRound(_meter_song(3, title="小星星")),
+                               None, None, 0.0, renderer.shortcuts)
+        self.assertEqual(four.shape, three.shape)
+        rows = np.where((four != three).any(axis=(1, 2)))[0]
+        self.assertGreater(len(rows), 0, msg="拍号没画出来")
+        self.assertGreaterEqual(int(rows.min()), SCORE_TOP + 51 - 12, msg="画到标题行上去了")
+        self.assertLessEqual(int(rows.max()), SCORE_TOP + 51 + 2, msg="比副标题低了一行")
+        self.assertLess(int(rows.max()), SCORE_TOP + 62, msg="压到乐谱格（第 181 行）了")
+        cols = np.where((four != three).any(axis=(0, 2)))[0]
+        self.assertLess(int(cols.max()), 520, msg="压到右侧反馈文字了")
+
+    def test_meter_label_fits_before_the_feedback_text(self) -> None:
+        """12 首（8 内置 + 4 MIDI）逐首算一遍：那句拍号都停在反馈文字左边。"""
+        view = _practice()
+        self.assertEqual(len(view.songs), 12)
+        subtitle = "依次弹奏，按标注拍数留出间隔"
+        base = 28 + text_width(subtitle, .52) + 14
+        for song in view.songs:
+            round_ = PracticeRound(song)
+            label = f"· {round_.beats_per_bar} 拍/小节"
+            x = base
+            page_note = score_page_note(len(song.pitches), 0)
+            if page_note:
+                x += text_width(page_note, .46) + 14
+            self.assertGreaterEqual(x, base, msg=f"{song.title} 的拍号压到副标题上了")
+            self.assertLess(x + text_width(label, .46), 520,
+                            msg=f"{song.title} 的拍号压到反馈文字了：{label}")
+            self.assertEqual(round_.beats_per_bar, song.beats_per_bar)
+
+
+class MeterSideEffectTest(unittest.TestCase):
+    """拍号只改"哪一拍响重音"：不开节拍器时零副作用，判定/得分/轨迹一位都不动。"""
+
+    def test_meter_with_the_metronome_off_plays_nothing(self) -> None:
+        """3/4 曲目、节拍器关着，跑 120 帧完整渲染路径：一声都不响、这一局不动。"""
+        view = _practice()
+        _play_song(view, _meter_song(3), 1000.0)
+        now = 1000.0
+        for _ in range(120):
+            now += FRAME_STEP_S
+            view.frame(now=now)
+        self.assertGreater(now - 1000.0, 2.8)
+        self.assertFalse(view.metronome.running)
+        self.assertEqual(view.sound.played, [], msg="节拍器关着却在发声")
+        practice = view.practice
+        self.assertEqual(practice.index, 0)
+        self.assertEqual(practice.score, 0)
+        self.assertFalse(practice.finished)
+        self.assertEqual(practice.attempts, [Attempt() for _ in SONGS[0].pitches])
+
+    def test_old_snapshot_trace_is_unchanged_by_the_meter(self) -> None:
+        """旧行为快照（第 17 轮那条轨迹）：拍号是 3 还是"没有"，都逐位相同。"""
+        expected = list(LegacySnapshotTest.EXPECTED)
+        self.assertEqual(_classic_trace(_meter_song(3)), expected)
+        self.assertEqual(_classic_trace(_meter_song(None)), expected)
+        self.assertEqual(_classic_trace(SONGS[SONG_INDEX]), expected)
 
 
 if __name__ == "__main__":

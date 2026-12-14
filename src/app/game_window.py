@@ -18,8 +18,8 @@ from src.app.backdrop import PianoBackdrop
 from src.app.camera_play import CAMERA_PREVIEW_SIZE, CameraPlay, keybed_crop
 from src.app.diagnostics_page import DiagnosticsPage, describe_file
 from src.app.practice import (
-    METRONOME_BEATS_PER_BAR, METRONOME_DEFAULT_BPM, METRONOME_STEP_BPM, RED, SCORE_HEIGHT,
-    SCORE_TOP, SONGS, Metronome, PracticeRound, clamp_bpm, practice_frame,
+    METRONOME_DEFAULT_BPM, METRONOME_STEP_BPM, RED, SCORE_HEIGHT, SCORE_TOP, SONGS, Metronome,
+    PracticeRound, beats_per_bar_of, clamp_bpm, practice_frame,
 )
 from src.app.render import (
     APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, TOP, WHITE, WIDTH, put_text,
@@ -283,12 +283,13 @@ def contains(bounds: tuple[int, int, int, int], point: tuple[int, int] | None) -
 
 
 def _beats_per_bar(value) -> int:
-    """每小节几拍（1～8），非法值退回 4/4。只从 config 读，界面不暴露。"""
-    try:
-        number = int(round(float(value)))
-    except (TypeError, ValueError):
-        return METRONOME_BEATS_PER_BAR
-    return number if 1 <= number <= 8 else METRONOME_BEATS_PER_BAR
+    """config 里的 ``ui.metronome_beats_per_bar``：曲子没报拍号时的**回退值**。
+
+    第 30 轮起重音周期跟着曲子走（`Song.beats_per_bar`），这个键退成"兜底"：
+    缺省 / 填坏 / 越界都给 4/4（= 第 18 轮的口径）。曲子自己报了拍号就用曲子的
+    ——换曲时由 `apply_song_meter` 覆盖。
+    """
+    return beats_per_bar_of(value)
 
 
 def factory_settings(config: dict | None = None) -> dict:
@@ -428,6 +429,9 @@ class GameView:
             bpm=clamp_bpm(self.settings["practice.metronome_bpm"]),
             beats_per_bar=_beats_per_bar(ui.get("metronome_beats_per_bar")),
         )
+        # 曲子没报拍号时用的回退值（第 30 轮）：换曲时 `apply_song_meter` 优先用
+        # 曲子自己的拍号，只有它是 `None` 才回到这一格。
+        self.meter_fallback = self.metronome.beats_per_bar
         self.background = np.full((STAGE_HEIGHT, STAGE_WIDTH, 3), APP_BACKGROUND, dtype=np.uint8)
         # 初值另走一遍"铺设置"：启动与「恢复默认」共用同一条路，两处不会漂。
         self.apply_settings()
@@ -628,6 +632,9 @@ class GameView:
     def choose_song(self, index):
         self.enter(self.lesson_mode)
         song = self.songs[index]
+        # 换曲就把重音周期换成这首的拍号（第 30 轮）：3/4 的《小步舞曲》不该再按
+        # 每 4 拍落重音。看不见的话——节拍器开着时换曲，第一声一定是重音。
+        self.apply_song_meter(song)
         self.practice = TeachingRound(song) if self.lesson_mode == "teaching" else PracticeRound(song)
         if self.settings["last.song"] == song.title:
             # 还是上次那首：把 A-B 区间接回来（"只练那一小段"不该每次重设）。
@@ -1005,6 +1012,17 @@ class GameView:
         speed = self.metronome.set_bpm(bpm, now)
         self.persist({"practice.metronome_bpm": int(speed)})
         return speed
+
+    def apply_song_meter(self, song) -> int:
+        """把重音周期换成这首歌的拍号（第 30 轮），返回生效的每小节拍数。
+
+        三道取值按顺序：**曲子自己报的拍号**（MIDI 从文件读、内置 8 首标 4）→
+        config 的 `ui.metronome_beats_per_bar`（回退值）→ 4/4。只有
+        ``song.beats_per_bar is None`` 才会走到第二道，理由见 `beats_per_bar_of`。
+        `Metronome` 那边周期一变就把小节头重数，所以换曲后的第一声是重音。
+        """
+        meter = beats_per_bar_of(song.beats_per_bar, fallback=self.meter_fallback)
+        return self.metronome.set_beats_per_bar(meter)
 
     def set_loop_mark(self, which: str, now: float) -> str:
         """「设A」/「设B」/「循环」三个按钮的共同入口，返回要显示的那行中文。"""

@@ -46,9 +46,16 @@ METRONOME_MIN_BPM = 40
 METRONOME_MAX_BPM = 200
 METRONOME_STEP_BPM = 5
 METRONOME_DEFAULT_BPM = 100
-# 4/4：现在八首曲子都是 4/4（`SONGS` 只存每个音的拍数，没有拍号），所以固定
-# 4 拍一组；将来真要唱 3/4 的曲子，把拍号加进 `Song` 再把它传进来就行。
+# 4/4：**这只是回退值**（第 30 轮起重音周期跟着曲子走，见 `Song.beats_per_bar`）。
+# 什么时候用得上它：曲子没报拍号（`None`）、报了坏数据、或者别处直接构造
+# `Metronome(beats_per_bar=...)`。为什么退回 4 而不是报错——`beat % beats_per_bar`
+# 撞上 0 会 ZeroDivisionError，按 `None` 比较则会让每一拍都成重音；而 4/4 是这类
+# 键位练习曲的绝大多数（内置 8 首全标 4），退回去至少听感还是整齐的。
 METRONOME_BEATS_PER_BAR = 4
+# 拍号的合法区间（分子）。9 是真实存在的（《奇异恩典》9/8），12 = 12/8；
+# 1 拍/小节也合法（= 每拍都是重音）。区间外一律当坏数据，回退 4。
+BEATS_PER_BAR_MIN = 1
+BEATS_PER_BAR_MAX = 12
 # 一帧里最多补几拍。界面卡了一段（拖窗口、切页回来）时，攒下的拍**不补**：
 # 一帧里炸出十声嘀比漏掉这十拍更糟。超了就重新起拍（见 `Metronome.advance`）。
 METRONOME_MAX_CATCHUP = 2
@@ -64,26 +71,61 @@ class Song:
     # 位置：界面据此标一句"和弦"，`analyze_rhythm` 据此跳过"和弦内部那一步"。
     # 内置 8 首是单音曲，此字段为空，行为一个字节都没变。
     chords: tuple[int, ...] = ()
+    # 每小节几拍（第 30 轮）：节拍器按它在哪一拍落重音。MIDI 曲目用文件里
+    # `time_signature` 的分子（`midi.NoteTrack.beats_per_bar`），内置 8 首在
+    # `SONGS` 里显式标 4。`None` = 这首没报拍号 → 回退 4（见 `beats_per_bar_of`）。
+    beats_per_bar: int | None = None
 
 
+# 内置 8 首的拍号（第 30 轮）：**都标 4/4**。
+#
+# 为什么不从 `beats` 序列里"推"出拍号：这 8 首只存了"每个音几拍"，没有小节线。
+# 想推只能看"总拍数能不能被 4 整除"或"某个 2 拍的长音像不像小节末"，两条都不成立
+# ——小星星/欢乐颂/玛丽/伦敦桥的总长是 16 拍（能被 4 整除，也同时能被 8、16 整除），
+# 而生日快乐 13 拍、划船歌 10.5 拍、友谊地久天长 11 拍、平安夜 24 拍（其实是 6/8 的
+# 写法），没有任何一条规则能同时解释它们。既然第 18 轮就是按"每 4 拍一小节"写的、
+# 听感上也对，这里就**显式标定 4**：标定值可以核对，推导出来的会随规则漂。
 SONGS = (
     Song("小星星", (0, 0, 7, 7, 9, 9, 7, 5, 5, 4, 4, 2, 2, 0),
-         (1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2)),
+         (1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2), beats_per_bar=4),
     Song("欢乐颂", (4, 4, 5, 7, 7, 5, 4, 2, 0, 0, 2, 4, 4, 2, 2),
-         (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.5, .5, 2)),
+         (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.5, .5, 2), beats_per_bar=4),
     Song("玛丽有只小羊羔", (4, 2, 0, 2, 4, 4, 4, 2, 2, 2, 4, 7, 7),
-         (1, 1, 1, 1, 1, 1, 2, 1, 1, 2, 1, 1, 2)),
+         (1, 1, 1, 1, 1, 1, 2, 1, 1, 2, 1, 1, 2), beats_per_bar=4),
     Song("生日快乐", (7, 7, 19, 16, 12, 11, 9, 17, 17, 16, 12, 14, 12),
-         (.5, .5, 1, 1, 1, 1, 2, .5, .5, 1, 1, 1, 2)),
+         (.5, .5, 1, 1, 1, 1, 2, .5, .5, 1, 1, 1, 2), beats_per_bar=4),
     Song("划船歌", (12, 12, 12, 7, 7, 7, 4, 4, 4, 0, 0, 0, 7, 5, 4, 2, 0),
-         (.5, .5, .5, .5, .5, .5, .5, .5, .5, .5, .5, .5, 1, .5, 1, .5, 1.5)),
+         (.5, .5, .5, .5, .5, .5, .5, .5, .5, .5, .5, .5, 1, .5, 1, .5, 1.5),
+         beats_per_bar=4),
     Song("友谊地久天长", (7, 12, 12, 12, 16, 14, 12, 14, 16, 12),
-         (1, 1.5, .5, 1, 1, 1.5, .5, 1, 1, 2)),
+         (1, 1.5, .5, 1, 1, 1.5, .5, 1, 1, 2), beats_per_bar=4),
     Song("伦敦桥", (12, 14, 12, 10, 9, 10, 12, 7, 9, 10, 9, 10, 12),
-         (1.5, .5, 1, 1, 1, 1, 2, 1, 1, 2, 1, 1, 2)),
+         (1.5, .5, 1, 1, 1, 1, 2, 1, 1, 2, 1, 1, 2), beats_per_bar=4),
     Song("平安夜", (7, 9, 7, 4, 7, 9, 7, 4, 14, 14, 11, 12, 12, 7),
-         (1.5, .5, 1, 3, 1.5, .5, 1, 3, 2, 1, 3, 2, 1, 3)),
+         (1.5, .5, 1, 3, 1.5, .5, 1, 3, 2, 1, 3, 2, 1, 3), beats_per_bar=4),
 )
+
+
+def beats_per_bar_of(value, fallback: int = METRONOME_BEATS_PER_BAR) -> int:
+    """每小节几拍：曲子报的拍号直接用，未知 / 坏数据退回 ``fallback``（默认 4）。
+
+    拍号从哪来（第 30 轮）：
+
+    * **MIDI 曲目**：``midi.NoteTrack.beats_per_bar``——文件里 ``time_signature``
+      消息的分子（`_beats_per_bar` 读的）。四首实测：小步舞曲 3、绿袖子 6、
+      奇异恩典 9、欢乐颂（双声部）4；
+    * **内置 8 首**：在 `SONGS` 里显式标 4（理由见那一块的注释）。
+
+    于是 ``None`` 只可能来自"别处构造了一个没标拍号的 ``Song``"（旧快照、测试里的
+    临时曲子、以后新增的曲源）。这时回到第 18 轮那套 4 拍一组——不让
+    `beat % beats_per_bar` 撞上 0，也不让每一拍都成重音。越界（<1 / >12）
+    与坏数据同等对待：一个"240 拍/小节"的曲子只可能是读错了。
+    """
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError):
+        return int(fallback)
+    return number if BEATS_PER_BAR_MIN <= number <= BEATS_PER_BAR_MAX else int(fallback)
 
 
 def clamp_bpm(value) -> int:
@@ -155,6 +197,22 @@ class Metronome:
             self._next_at = float(now) + self.interval
         return self.bpm
 
+    def set_beats_per_bar(self, value) -> int:
+        """换曲：把重音周期换成这首的拍号（第 30 轮），返回生效的每小节拍数。
+
+        周期一变就**从小节头重数**（``beat = 0``）：``beat`` 是"本次启动以来第几拍"，
+        换周期之后再拿它取模，相位就没有意义了——4/4 弹到第 7 拍再切 3/4，
+        ``7 % 3 = 1`` 会让新曲子的第一小节只剩两拍。重数还有个好听处：换曲后的
+        第一声一定是重音，一耳朵就能听出"新的一小节从这里开始"。
+
+        速度（``bpm``）与开关（``running``）都不动：换曲不该顺手把节拍器关掉。
+        """
+        meter = beats_per_bar_of(value)
+        if meter != self.beats_per_bar:
+            self.beats_per_bar = meter
+            self.beat = 0
+        return meter
+
     def reanchor(self, now: float) -> None:
         """从这一刻重新起拍（不发这一拍）：不在练习页时用它，免得回来时补一串。"""
         self._next_at = float(now) + self.interval
@@ -202,6 +260,15 @@ class PracticeRound:
     def __init__(self, song: Song):
         self.song = song
         self.restart()
+
+    @property
+    def beats_per_bar(self) -> int:
+        """这一首每小节几拍（第 30 轮）：节拍器的重音周期就取这里。
+
+        曲子的拍号优先（MIDI 从文件读、内置 8 首标 4），没报拍号就退回 4
+        ——回退理由写在 `beats_per_bar_of` 里。
+        """
+        return beats_per_bar_of(self.song.beats_per_bar)
 
     def restart(self) -> None:
         self.attempts = [Attempt() for _ in self.song.pitches]
@@ -412,10 +479,20 @@ def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcut
     subtitle = "依次弹奏，按标注拍数留出间隔"
     put_text(canvas, subtitle, 28, SCORE_TOP + 51, .52, MUTED)
     page_note = score_page_note(len(trial.song.pitches), trial.index)
+    note_x = 28 + text_width(subtitle, .52) + 14
     if page_note:
         # 翻页说明紧跟副标题：这一带（x≈253~500）本来是空的，反馈文字从 520 起。
-        put_text(canvas, page_note, 28 + text_width(subtitle, .52) + 14,
-                 SCORE_TOP + 51, .46, MUTED)
+        put_text(canvas, page_note, note_x, SCORE_TOP + 51, .46, MUTED)
+    meter = getattr(trial, "beats_per_bar", None)
+    if meter:
+        # 拍号（第 30 轮）：接在副标题/翻页说明后面，**同一行、同一个基线**——
+        # 练习页顶部（标题行 + 副标题行 + 9×2 的第 181 行起的乐谱格）已经排满，
+        # 再起一行就要挤乐谱格。这一句说的是"重音每几拍落一次"，正好对上
+        # 节拍器的新口径；最宽的一档（107 音曲目的翻页说明 140px + “· 12 拍/小节”
+        # 72px）右沿停在 478px，离反馈文字（520）还有 42px。
+        label = f"· {meter} 拍/小节"
+        x = note_x + text_width(page_note, .46) + 14 if page_note else note_x
+        put_text(canvas, label, x, SCORE_TOP + 51, .46, MUTED)
     loop_note = trial.loop_note() if isinstance(trial, PracticeRound) else ""
     if loop_note:
         # 循环区间与第几轮挂在歌名右边：那一带（标题行 110~500px）本来是空的，

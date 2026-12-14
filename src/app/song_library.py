@@ -26,6 +26,13 @@
   统一折算，仍然与秒成正比——练习页要的是相对长短，不是乐谱上的拍号。
 * 和弦内部那一步（index 与 index+1 同属一个和弦）不是"先后"关系，
   `analyze_rhythm` 会跳过它，免得每个和弦都被记成"偏快"。
+
+**③ 拍号：照抄 `NoteTrack.beats_per_bar`（第 30 轮）。**
+它是文件里 `time_signature` 消息的分子，节拍器按它决定"每小节第一拍"落在哪一拍上。
+四首实测：《小步舞曲》3、《绿袖子》6、《奇异恩典》9、《欢乐颂（双声部）》4。
+不自己推：`beats` 是"到下一个 onset 的间隔"，看不出小节线在哪（一首 3/4 的曲子和
+一首 4/4 的曲子，间隔序列都能长得一样）。文件没写拍号时 `midi.load` 会给 4，
+所以这里永远是"文件怎么说就怎么转"，不需要再猜。
 """
 
 from __future__ import annotations
@@ -112,7 +119,9 @@ def song_from_track(track: NoteTrack, title: str, *, key_count: int = KEY_COUNT)
             beats.append(bar)
             if len(group) > 1:
                 chords.append(len(pitches) - 1)
-    return Song(title, tuple(pitches), tuple(beats), tuple(chords))
+    # 拍号照抄文件（模块文档第 ③ 条）：节拍器的重音周期就看它。
+    return Song(title, tuple(pitches), tuple(beats), tuple(chords),
+                beats_per_bar=track.beats_per_bar)
 
 
 @lru_cache(maxsize=16)
