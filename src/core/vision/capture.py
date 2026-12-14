@@ -131,12 +131,6 @@ class FrameSlot:
             self._frame = None
             return frame, ts
 
-    def peek(self) -> tuple[np.ndarray, float] | None:
-        with self._lock:
-            if self._frame is None:
-                return None
-            return self._frame, self._ts
-
     @property
     def seq(self) -> int:
         with self._lock:

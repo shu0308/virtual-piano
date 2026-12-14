@@ -128,8 +128,3 @@ class OffsetCalibrator:  # 增量式 offset 校准器
     def apply(self, timestamp: float) -> float:  # 用当前估计修正一个时刻
         """把实际敲击时刻修正到“对齐谱面”的坐标系。"""
         return timestamp - self.estimate().offset  # 减去估计出的系统延迟
-
-    @staticmethod  # 纯函数
-    def corrected_error(tap_time: float, note_time: float, offset: float) -> float:  # 计算扣除 offset 后的误差
-        """返回判定引擎使用的误差口径。"""
-        return tap_time - note_time - offset  # 实际时刻减谱面时刻再减系统延迟

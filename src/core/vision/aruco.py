@@ -124,12 +124,6 @@ def order_quad(pts) -> np.ndarray:
     return Q
 
 
-def polygon_area(poly) -> float:
-    P = _as_points(poly)
-    x, y = P[:, 0], P[:, 1]
-    return float(0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
-
-
 def _ensure_ccw(poly: np.ndarray) -> np.ndarray:
     x, y = poly[:, 0], poly[:, 1]
     signed = 0.5 * (np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))

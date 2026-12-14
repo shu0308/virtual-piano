@@ -89,7 +89,6 @@ SKIP_SUBTREES = (Path("docs") / "patches", Path("config") / "user.json")
 
 # 自检项：任何一条缺失都说明这次组装不能用。
 REQUIRED_SOURCES = ("src", "config", "README.txt", "Start-Piano.bat", "SelfCheck.bat")
-OPTIONAL_SOURCES = ("tests", "scripts", "fixtures", "assets", "docs", "README.md")
 KEY_FILES = ("src/app/main.py", "Start-Piano.bat", "SelfCheck.bat", BUILD_INFO_NAME)
 KEY_FILES_RUNTIME = (str(MODEL_REL).replace("\\", "/"), "runtime/python.exe")
 

@@ -226,12 +226,6 @@ class HandTracker:
         marks.flush()
         return hands
 
-    def detect_frame(self, bgr, ts: float = 0.0):
-        """便捷入口：直接返回 HandFrame（不平滑，平滑交给 smooth.py）。"""
-        from .schema import HandFrame
-
-        return HandFrame(ts=float(ts), hands=self.detect(bgr, ts=ts), interpolated=False)
-
 
 def _load_cv2():
     try:

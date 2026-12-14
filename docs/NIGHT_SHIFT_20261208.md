@@ -5799,3 +5799,98 @@ python -m tools.night.make_release --verify <发布目录>
 - **两个口径容易混**：`file_count`/`bytes` 是"目录合计减 `build_info.json` 自己"（含清单与
   说明）；摘要里 `payload_*` 那一行只算拷进来的。两个数天然差 3 个文件，摘要已把口径写在
   行尾，别拿它们互相对。
+
+---
+
+## 36. 第 18 轮：把死代码清掉，把"看起来像死代码"的留下来
+
+### 36.1 做了什么
+
+**只删不加**：删掉 8 个全仓库零引用的定义和 1 处死表达式、消掉 1 处逐字重复的坐标换算、
+改正 1 处会误导人的旧注释。**没有新增任何测试**——这不是偷懒，而是这轮的验收标准：一个符号
+删掉之后 970 项测试仍然全过、`run_all` 13 步仍然全过且**确定性数字逐字不变**，就说明
+它确实没有任何活的调用者（如果某个测试原本钉着它，删除会让测试红）。
+
+### 36.2 依据：不是"我觉得没用"，而是"全仓库搜不到第二个名字"
+
+写了一个一次性 AST 扫描（`_output/_r18_deadcode.py`，产物 `_output/deadcode_r18.json`）：
+扫 `src/ tools/ scripts/ tests/` 共 **153 个文件 / 3980 个定义**，把"名字在整仓库
+只出现过一次"的定义全部列出来，再把测试函数（本来名字就只出现一次）、`__all__` 里
+导出过的、dunder 全部排除，得到 9 条候选。然后**逐条手工复核**——机械扫描只能给线索，
+判决要看代码。9 条里删了 8 条，第 9 条（`config.KEY_IDS`）复核后决定留下，理由见 §36.7。
+另有一处删除（`thumb_landmark_quality.py` 那句 `if False`）不在这 9 条候选里，是另一个子 Agent
+通读 `tools/night/` 时发现的。
+
+### 36.3 结果：删掉的 9 处
+
+| 位置 | 是什么 | 为什么是死的 |
+| --- | --- | --- |
+| `src/core/calibration.py` `OffsetCalibrator.corrected_error` | 静态方法，算"扣除 offset 后的误差" | 全仓 0 处调用。真正的误差口径在 `src/core/judge/` 那条链路里，这个静态方法是早期草稿 |
+| `src/core/vision/aruco.py` `polygon_area` | 多边形面积 | 全仓 0 处调用；同一文件 `_ensure_ccw` 里自带一份签名面积公式（那一份是活的） |
+| `src/core/vision/capture.py` `FrameSlot.peek` | 偷看最新帧、不清空 | 全仓 0 处 `.peek(`。消费方一律用 `get()`（取走即清空），"只看不取"没有任何调用者 |
+| `src/core/vision/hands.py` `HandTracker.detect_frame` | 返回 `HandFrame` 的便捷入口 | 全仓 0 处调用；`HandFrame` 的组装实际上在 `smooth.py` 那条路里做完 |
+| `src/core/vision/quality_grade.py` `CalibrationGrade.band_text` | 状态带短串属性 | 属性本身 0 处访问。状态带用的是 `game_window.grade_band_text()` 那个模块级纯函数，它直接查 `BAND_TEXTS`（这个常量**还在用**，没动） |
+| `tools/night/make_release.py` `OPTIONAL_SOURCES` | "可选源目录"元组 | 0 处引用；真正的清单是 `APP_DIRS` / `APP_FILES`。它俩把同一个意思写了两遍，组装循环用的是后者，前者是改方案时留下的影子 |
+| `tools/night/measure_session.py` `_hover_depth_std` | 悬停深度噪声的标准差 | 0 处调用。函数体里还有一个赋值后从不使用的局部变量 `calibration`——这本身就说明它没被跑通过。顺带删掉只被它用的 `PalmDepthEstimator` 导入 |
+| `tools/night/soak.py` `_series` | 从样本里抽一条数值序列 | 0 处调用；活的那份是 `_trend()` 里内联的同构 12 行。**没有**把 `_trend` 改成调它：`_trend` 需要 x（分钟）与 y 严格对齐着一起抽，`_series` 只回 y，硬改要重排两处跳过逻辑，收益小于风险 |
+| `tools/night/thumb_landmark_quality.py` 里一句 `finger = bone.split(...) if False else None` | 死表达式 | `if False` 恒不成立，`finger` 赋值后从不使用。删掉**不改任何输出**。该脚本是 §31 里骨长 CV 数字的溯源脚本，所以删完用同一段录屏（`_output/taps_20261209-000321.mp4`，915 帧）重跑对账：`_output/thumb_landmark_quality.json` 的 sha256 改前改后同为 `4840ff68254a2a07…c73d4e`，**逐字节不变** |
+
+### 36.4 消掉的 1 处重复：镜像折算只此一份
+
+`src/core/vision/contact_model.py` 里原来自己写了 4 行「像素 → 归一化 → 若镜像则
+`1-x`」，与 `shadow_veto.py` 的 `_to_normalized()` 逐字等价。**这 4 行是整条链路里
+最容易出错的地方**（镜像只在这一点折算一次，折两次画面就左右颠倒），写两遍就有一次
+改对一次忘改的风险。改成调 `_to_normalized()`——`contact_model` 本来就在
+`from ...shadow_veto import locate_finger`，只多导一个名字，没有新增依赖方向。
+
+### 36.5 改正的 1 处旧注释
+
+`src/core/vision/depth.py` 的 `raw_depths_mm` docstring 写着「`anchors` ……默认全用
+各自的 MCP」，而下面第 142 行是 `table = THUMB_CMC_ANCHOR if anchors is None else anchors`
+——默认早就改成拇指走 CMC 了（§31）。注释停留在改参照点之前，会让下一个读代码的人
+以为拇指这条特殊路径不存在。改成把三件事说清：传 `None` 走哪张表、显式传 `{}` 是复现
+旧口径（`tests/test_thumb.py` 靠它把改前改后钉住）、拇指为什么特殊。
+
+### 36.6 验收（全量，不是抽样）
+
+- 单元测试 **45 文件 / 970 项 0 失败**（`_output/r18_tests.log`）——**和干净前一项不差**。
+- `run_all` **13/13 步通过**，176.5s（`_output/r18_run_all.log`）。**确定性的数字逐字相同**：
+  录屏事件仍 21 个、阴影否决仍另丢 0 个、指尖在键床上 55.4%、槽位抖动 23 次 / 手别翻转
+  53 次、角标子集 0.36~4.81mm 那七档、键位映射 25/25 与 0.20% / 0.40%、时延偏差最大
+  0.38ms / p95 8.36ms、无头渲染 16 张 984×900 与重投影 0.1083px、发布物 163 条清单全过。
+  **墙钟计时不同**：帧耗时 p50 17.08ms（上一跑 16.95）、每帧剖析 p50 18.802 / p99 28.031ms
+  （上一跑 18.803 / 28.011）、热点占比 85.5%（上一跑 85.9%）——这几项本来就是跑间 ±1% 的
+  测量噪声，不是这轮改动带来的；跨机只引用占比，不引用绝对值。
+
+### 36.7 查过但**故意没删**的（这一节比上面重要）
+
+机械扫描加人工复核一共否掉了 7 类"看起来该删"的东西。写下来是为了下一轮别再来删一遍：
+
+| 位置 | 为什么留着 |
+| --- | --- |
+| `src/core/config.py` `KEY_IDS` | 代码里 0 处引用，但 `docs/teammate/B阶段小结.md` 把「全局约定集中在 `config.py`：`NUM_KEYS=25`、`KEY_IDS=0..24`」当成对外约定写在纸上。删一行换不来什么，却让导入的队友文档变成假话 |
+| `src/core/vision/depth.py` `anchors` 形参 | 生产调用点（`PalmDepthEstimator`）不传它，只有 `tests/test_thumb.py` 显式传 `{}` 复现旧口径。**半死但有用**：它是"改参照点到底改变了多少"这个结论的实验开关 |
+| `src/core/vision/smooth.py` OneEuroFilter 的向量版 + 标量快路径 | 同一算法写两遍，看着像重复；docstring 声明两者逐位一致，而且标量快路径是实测出来的瓶颈修复（0.81ms/帧）。合并会把性能退回去 |
+| `src/core/calibration.py` 的中位+MAD×1.4826 与 `src/core/latency.py` 的同名逻辑 | 公式逐字相同，但**配对方式不同**（按 key 找音符 vs 最近嘀声）、接受判据也不同。抽公共函数只能抽到 `robust_center()` 那一层，省不下几行 |
+| `live_check.percentile` / `quality_grade.percentile` / `depth_baseline.quantile` | 三份线性插值分位数。看着最该合并，实际上是最不该在这轮动的：`live_check` 那份被 6 个离线工具引用、输出的数字已经写进本报告，合并哪怕差一个 ulp 都要重新核所有已发表数字。要合并得单开一轮并附「数字不变」的复核 |
+| `shadow_veto` 与 `contact_model` 的 `should_veto` 守卫链 | 逐行同构（`checked += 1` → 取 layout → 三连空判断 → `locate_finger` → 空再 +1），确实是"改一层忘一层"的风险源。但这是线上摄像头路径上两层各自的决策主体（contact 层还要额外判 `low_res` / `excluded` / 概率阈值），抽基类要动 100+ 行。**记在这里，下一轮单独做**，不和删除混在一个提交里 |
+| `scripts/vision_demo.py` | 一开始怀疑它被 `tools/night/` 取代了。核实结果相反：**18 个文件引用它**（1 个 App 模块 `camera_play.py`、6 个 `tools/night/` 脚本、10 个本仓测试、1 个队友测试 `test_session.py`）。它是合成手模与假摄像头的公共层，删了整个离线评测链就断了 |
+
+### 36.8 边界
+
+- 扫描器是**一次性脚本**，不进 `tools/`、不进测试。它的误报率不低（`_series` 这种
+  名字在 12 处出现却仍是死的），只适合出线索。要长期用就得带上「按 AST 判断调用」
+  而不是「按字符串出现次数判断」，那是另一个工具的事。
+- **没有做**任何行为改动：这一轮的 diff 应当可以整段回滚而不改变任何输出。唯一例外是
+  §36.4 那 4 行——它改的是代码形状，不是数值（`contact_model` 默认关且缺 `.h5` 时
+  直接降级，`run_all` 里不经过这条路径）。
+- 死代码只清到 `src/ tools/ scripts/`。`tests/teammate/` 下 13 个队友 pytest 文件里有
+  若干无人调用的 helper，但它们不属于我们的代码，原样保留。
+
+### 36.9 下一步
+
+- 「`shadow_veto` / `contact_model` 守卫链抽基类」单开一轮，前置条件是把
+  `tests/test_shadow_veto.py`（33 项）与 `tests/test_contact_model.py`（33 项）的
+  断言按"两层行为契约"重排一遍。
+- `README` 的工具表缺 5 个脚本（`shadow_probe`、`baseline_study`、`threshold_curve`、
+  `thumb_anchor_compare`、`thumb_motion_axes`），一个都没提 → 收口轮补齐。

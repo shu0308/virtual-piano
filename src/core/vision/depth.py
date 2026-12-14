@@ -129,7 +129,9 @@ def raw_depths_mm(world_mm: np.ndarray, anchors: dict[str, int] | None = None) -
 
     静止时五指这个值同号（都略朝掌心），调用方据此确定掌心方向。
 
-    `anchors` 让每根手指可以换参照点，默认全用各自的 MCP。**拇指默认用 CMC（点 1）**：
+    `anchors` 让每根手指可以换参照点。传 None 走默认表 `THUMB_CMC_ANCHOR`（拇指用 CMC，
+    其余四指各自的 MCP）；显式传 `{}` 可以复现"全用 MCP"的旧口径，`tests/test_thumb.py`
+    靠它把改参照点前后的差别钉住。**拇指默认用 CMC（点 1）**：
     拇指敲击时整根拇指（含 MCP）会一起走，用 MCP 当参照会把这个共同运动减掉，
     实测相对位移只剩其他手指的一半（`_output/thumb_motion_axes.json`：
     拇指 3.67mm/帧 vs 食指 7.82mm/帧）；换成 CMC 后读数从 p50 11.77mm 回到 22.18mm

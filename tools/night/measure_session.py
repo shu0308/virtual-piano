@@ -20,7 +20,6 @@ import numpy as np
 from src.app.keyboard import KeyboardLayout
 from src.core.audio.midi import NoteTrack
 from src.core.session import PianoSession
-from src.core.vision.depth import PalmDepthEstimator
 from src.core.vision.smooth import VisionSmoother
 from src.core.vision.schema import Hand as VisionHand, HandFrame as VisionHandFrame
 from tools.night.tilt_model import (
@@ -160,32 +159,6 @@ def _run(paper, config, camera, *, hover, tap, with_world, seed=SEED, depth_sour
     for frame in _frames(paper, camera, hover=hover, tap=tap, with_world=with_world, seed=seed):
         session.process(smoother.process(list(frame.hands), frame.ts), camera.width, camera.height)
     return synth.played
-
-
-def _hover_depth_std(paper, camera, with_world: bool, frames: int = 60) -> float:
-    """悬停时“下压深度估计”的标准差（毫米），衡量噪声水平。"""
-    rng = np.random.default_rng(SEED + 7)
-    rest = _pose(paper, STYLE_CURL["rest"], tip_height=45.0)
-    estimator = PalmDepthEstimator(smoothing=0.55)
-    values = []
-    for index in range(frames):
-        world_mm = rest.world()
-        image = to_image(world_mm, camera)
-        image[:, 0] += rng.normal(0.0, IMAGE_NOISE_PX / camera.width, size=21)
-        image[:, 1] += rng.normal(0.0, IMAGE_NOISE_PX / camera.height, size=21)
-        world = None
-        if with_world:
-            world = to_hand_local(world_mm) + rng.normal(
-                0.0, WORLD_NOISE_MM / 1000.0, size=(21, 3))
-        ts = index / 30.0
-        if with_world:
-            depths = estimator.depths(world, "Right", ts)
-            values.append(depths.get("index", np.nan))
-        else:
-            calibration = paper_calibration(camera, paper)
-            px = image[8, :2] * np.array([camera.width, camera.height])
-            values.append(float(px[1]) * 5.0)  # 仅用于给"图像口径"一个同量纲参照
-    return float(np.nanstd(values))
 
 
 def main() -> int:

@@ -521,22 +521,6 @@ def _fit(xs: list[float], ys: list[float]) -> dict:
             "t": t_value, "r2": r2}
 
 
-def _series(samples: list, path: tuple[str, ...]) -> list[float] | None:
-    """从样本里抽出某个数值序列（None 值整点跳过）。"""
-    values: list[float] = []
-    for sample in samples:
-        node = sample
-        for key in path:
-            if not isinstance(node, dict) or key not in node:
-                node = None
-                break
-            node = node[key]
-        if node is None:
-            continue
-        values.append(float(node))
-    return values or None
-
-
 def _trend(samples: list, path: tuple[str, ...], *, unit: str,
            margin: float | None = None) -> dict:
     """对一条序列做趋势判断：斜率（每分钟）、单调性、显著性与"够不够算泄漏"。

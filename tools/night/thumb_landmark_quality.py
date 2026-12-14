@@ -90,7 +90,6 @@ def main() -> int:
     def finger_cv(report: dict) -> dict:
         agg = defaultdict(list)
         for bone, info in report.items():
-            finger = bone.split(str(bone[5:6]))[0] if False else None
             for name in BONES:
                 if bone.startswith(name):
                     agg[name].append(info["cv"])

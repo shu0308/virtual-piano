@@ -127,11 +127,6 @@ class CalibrationGrade:
         return advice_for(self.grade, self.p95_mm)
 
     @property
-    def band_text(self) -> str:
-        """状态带用的短串；`unknown`（或未知档）返回空串表示"不画这一项"。"""
-        return BAND_TEXTS.get(self.grade, "")
-
-    @property
     def detail_text(self) -> str:
         """诊断页那一行的**值**：`良好（p95 0.79mm，4 个角标）`。
 

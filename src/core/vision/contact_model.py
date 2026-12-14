@@ -68,7 +68,7 @@ import numpy as np
 from src.core.vision.paper_contact import (
     CROP_SIZE, MODEL_PATH as DEFAULT_MODEL_PATH, fingertip_crop,
 )
-from src.core.vision.shadow_veto import locate_finger
+from src.core.vision.shadow_veto import _to_normalized, locate_finger
 
 # 开关默认值（与 `config/dev.json` 的 `detector.paper_contact_ai` 对齐，两边一致由
 # `tests/test_contact_model.py` 钉住）：没验证过的东西默认关。
@@ -378,9 +378,8 @@ class PaperContactGate:
             self.no_finger += 1
             return False
         tip_px = np.asarray(located[0], dtype=float).reshape(-1)[:2]
-        point = tip_px / np.array([float(width), float(height)], dtype=float)
-        if mirrored:
-            point[0] = 1.0 - point[0]
+        # 归一化与镜像折算只此一份（阴影否决层那条路径），不在这里写第二遍。
+        point = _to_normalized([tip_px], width, height, mirrored=mirrored)[0]
         probs = contact_probs(self.model, image, [point])
         if not probs:
             self.no_reading += 1
