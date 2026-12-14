@@ -10,7 +10,14 @@
 | 文件 | 作用 |
 | --- | --- |
 | `fake_camera.py` | 合成“手机拍到的 A3 键盘纸”画面；用**真实检测链路**标定回来；按 App 同路径生成 `CameraSnapshot` |
-| `render_pages.py` | 用 `GameView` 无头渲染 15 个页面到 `_output/pages/`，并打印一张 JSON 汇总（`--only 08,09` 只重渲指定前缀的几页，不覆盖 `summary.json`） |
+| `render_pages.py` | 用 `GameView` 无头渲染 16 个页面到 `_output/pages/`，并打印一张 JSON 汇总（`--only 08,09` 只重渲指定前缀的几页，不覆盖 `summary.json`） |
+| `threshold_curve.py` | **入阈阈值的代价曲线（第 24 轮）**：`press_depth_enter` 从 6 扫到 14 × `min_down_velocity` 三档，共 21 格，每格跑完整录屏，记事件数 / 峰值深度分位数 / 事件间隔。用来回答"抬阈值能不能治'没碰到就响'"——**答案是不能**：抬到 10/14 事件数反而从 19 涨到 21/22（按压变短后被拆成两条）。写 `_output/threshold_curve.json` | python -m tools.night.threshold_curve --video <mp4> |
+| `baseline_study.py` | **深度自适应零点的手术式验证（第 23 轮）**：7 个**合成**场景（静态蜷曲 / 渐变蜷曲+抖一下 / 整手下沉 / 正常敲击 / 长按不动 / 悬停抖动 / 快速换姿态），每个都把零点层关一遍、开一遍，比事件数与伪触发。证明的机制是"悬停深度常驻偏高 → 状态机空响一次后再也不响"（S1b 关 0 次 / 开 10 次）。写 `_output/baseline_study.json` | python -m tools.night.baseline_study |
+| `thumb_study.py` | **拇指专项（第 31 轮）**：逐指统计"尝试 / 接受 / 中断"，并把拇指的失败拆到三个可测的原因上（落点出键床、边缘容忍、增益）；带合成场景矩阵。写 `_output/thumb_study.json` | python -m tools.night.thumb_study --video <mp4> |
+| `thumb_motion_axes.py` | **拇指运动轴分解**：把相邻帧的指尖位移按掌面法向 / 掌面内分解，比五指的 `normal/inplane`。用来判"拇指下压小"是几何事实还是模型问题——实测拇指 0.724，与其余四指（0.682~0.801）一致。写 `_output/thumb_motion_axes.json` | python -m tools.night.thumb_motion_axes |
+| `thumb_anchor_compare.py` | **拇指参照点对比**：同一批帧上分别用 MCP(2) / CMC(1) / 腕 当参照算下压量，比 p50 与越阈比例。实测 MCP p50 11.77mm → CMC **22.18mm**（越 6mm 阈值），这是把拇指参照点改成 CMC 的依据。写 `_output/thumb_anchor_compare.json` | python -m tools.night.thumb_anchor_compare |
+| `thumb_landmark_quality.py` | **拇指关键点质量**：用"骨长是常量"这个物理约束反推模型准不准——逐指算三段骨长的变异系数 CV。实测拇指 CV **0.165**，是五指里最稳的 ⇒ 排除"模型不认识拇指"。写 `_output/thumb_landmark_quality.json` | python -m tools.night.thumb_landmark_quality |
+| `shadow_probe.py` | **阴影证据的阳性率**：把**每一个**指尖样本（不只是敲出事件的那些）都喂给 `shadow_veto.shadow_separates`，统计它说"悬空"的比例，顺手记指尖周围纸面亮度。回答"否决 0 条"是"手确实没悬空误响"还是"这套判据在 460×252 上根本不可能成立"。**只吃 `--video`，没有 `--camera`**。写 `_output/shadow_probe.json` | python -m tools.night.shadow_probe --video <mp4> |
 | `layout_sweep.py` | **多分辨率扫描（第 32 轮）**：四个窗口尺寸各跑一遍 `render_pages`（另补 2 张它没有的页），用矩形数学量每页的**溢出/重叠**、用墨迹量像素余量、按客户区折算最小字号，写 `_output/layout_sweep.json`（`--no-render` 只算数、`--sizes` 换尺寸、`--json` 换输出） |
 | `README.md` | 本文件 |
 
@@ -142,7 +149,7 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
 | `soak.py` | **长时浸泡与资源泄漏（第 16 轮）**：回放录屏、按 30fps 墙钟节奏驱动 App 自己的 `CameraPlay._frames`，每 `--interval-s` 秒采一次 tracemalloc / RSS / gc 对象数 / 线程数 / 句柄数 / **每张状态表的 len 与代码上限**；周期性发「切曲」「重标定」命令；对时间做最小二乘，按"斜率>0 且 t≥2 且单调 且超过量级门槛"判无界。写 `_output/soak.json`（半路被打断也留 `soak.partial.json`）。默认 10 分钟，**不进 `run_all`** | python -m tools.night.soak --minutes 10 |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
-| `run_all.py` | 一键复跑：45 个测试文件 + 8 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析（有录屏时共 12 步），最后打印可对账的摘要 | python -m tools.night.run_all |
+| `run_all.py` | 一键复跑：45 个测试文件 + 11 组实验/构建步骤（机位扫描、灵敏度分档、纯几何复核、新旧口径对照、角标子集、键位映射审计、时延标定、麦克风离线、无头渲染、发布物组装、发布物校验）+ 录屏端到端评测 + 每帧开销剖析 = **13 步**（后两步需要录屏），最后打印可对账的摘要；**任何一步红都会在摘要里点名**。完整 393MB 的发布物组装不在这里跑（`--no-runtime` 足够验证流程） | python -m tools.night.run_all |
 | `layout_sweep.py` | **多分辨率扫描（第 32 轮）**：1280×720 / 1366×768 / 1440×900 / 1920×1080 各跑一遍出图，再按矩形量每页的**溢出像素**（stage px 与 viewport px）、关键矩形（键盘/侧边栏/得分盒/按钮行/逐音表）的**重叠与余量**、最小字号在屏幕上剩几个像素、以及 `layout_guard` 的判定，写 `_output/layout_sweep.json`。`--no-render` 复用已有图（5s）、`--sizes 1024x768` 换尺寸 | python -m tools.night.layout_sweep |
 
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
@@ -150,7 +157,13 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 `live_check.json`、`offline_eval.json`、`frame_profile.json`、`latency_study.json`、
 `smooth_check.json`、`median_study.json`、`mic_study.json`、`pages/*.png`、`taps_*.json`、
 `layout_sweep.json`（+ `pages_<W>x<H>/` 四套图）、`soak.json`（+ `soak.partial.json`）、
-`release/VirtualPiano-<版本>-win64/`（发布目录）。
+`threshold_curve.json`、`baseline_study.json`、`shadow_probe.json`、`tap_protocol.json`、
+`thumb_study.json`、`thumb_motion_axes.json`、`thumb_anchor_compare.json`、
+`thumb_landmark_quality.json`、`frame_tradeoff.json`、
+`release/VirtualPiano-<版本>-win64/`（发布目录，含 `MANIFEST.sha256` 与 `RELEASE_NOTES.md`）。
+
+> 每个实验的**数字、口径与复跑命令**汇总在 `docs/附录-实验汇总.md`（34 行表）；
+> 哪些数字不能当结论引用，见那份文档的 §3。
 
 ## `median_study.py` 的口径（数字进报告前先看这段）
 
