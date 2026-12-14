@@ -6,27 +6,49 @@
     .gitignore 排除）。所以"在工作副本里双击"注定失败——发布物必须另外组装。
 
     V7 之前的发布流程是手工拷目录，没有版本号、没有清单、也没有校验：拷漏 models/
-    或漏拷一个 .bat，用户看到的就是"双击没反应"。这里把三件事固化下来：
+    或漏拷一个 .bat，用户看到的就是"双击没反应"。这里把五件事固化下来：
     ① 从哪儿拷（`--base`，默认自动探测原始便携版）；
     ② 拷了什么（`build_info.json` 里实算的文件数与字节数）；
-    ③ 拷完对不对（关键文件 + 无 `__pycache__`/`*.pyc` 残留，任一不满足就删掉半成品）。
+    ③ 拷完对不对（关键文件 + 无 `__pycache__`/`*.pyc` 残留，任一不满足就删掉半成品）；
+    ④ 拿到手的人怎么知道它没坏（`MANIFEST.sha256` 逐文件 sha256 + 字节数，
+       配 `--verify <目录>` 复核，退出码 0/1）；
+    ⑤ 这一版改了什么（`RELEASE_NOTES.md`，正文摘自 `docs/CHANGELOG.md`，
+       没有就退化成"文件数 + 字节数 + commit + 日期"的极简版）。
+
+    `docs/patches` 这类东西进不了包，所以"用哪份源码组装的"只能靠 `build_info.json`
+    里的 commit + 清单里的 sha256 反推——这就是 ④ 存在的理由：目录不是可复现产物
+    （`built_at` 每次都不同），但**同一个目录**能不能逐位验回去，是可以的。
+
+三份元数据的分工（互不替代）：
+    `build_info.json`  给程序读：版本/提交/时间/文件数（`app.main --version` 读它）
+    `MANIFEST.sha256`  给校验用：每个文件的 sha256 + 字节数，一行一个，按路径排序
+    `RELEASE_NOTES.md` 给人读：这一版是什么、怎么验、改了哪些
 
 数字口径：
     摘要里的文件数/字节数都是**组装完成后重新遍历输出目录实算**的，不是拷贝时的
-    累加值；`build_info.json` 自身不计入 `file_count`/`bytes`（它记录的是**载荷**），
-    末行会把两者相加与目录总占用对一遍，对不上就报错。
+    累加值；`build_info.json` 自身不计入 `file_count`/`bytes`（口径与
+    tests/test_release.py 一致：目录总数减它自己，含清单与说明），末行拿它跟目录
+    总占用对一遍，对不上就报错。`payload_*` 是另一回事——只算**拷进来的**文件。
+
+    三份元数据互相指（build_info 记目录合计、说明抄它的数、清单记两者的 sha256），
+    而它们自己的字节数又都进"目录合计"，所以先算到不动点再落盘（见
+    `_compose_metadata`）：写完再量、量完再写，不收敛就报错，绝不写一份自相矛盾的
+    元数据。
 
 用法::
 
     python -m tools.night.make_release --no-runtime      # 只组装代码，秒级，给测试/联调用
     python -m tools.night.make_release                    # 完整组装（需 391MB 原始便携版）
     python -m tools.night.make_release --zip --force      # 覆盖旧输出并额外打 zip
+    python -m tools.night.make_release --verify <发布目录>  # 只读校验，退出码 0/1
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import shutil
 import sys
 import zipfile
@@ -46,6 +68,17 @@ PLATFORM_TAG = "win64"
 APP_DIRS = ("src", "tests", "config", "scripts", "fixtures", "assets", "docs")
 APP_FILES = ("README.txt", "README.md", "Start-Piano.bat", "SelfCheck.bat")
 RUNTIME_DIRS = ("runtime", "models")
+
+# 三份由本工具**生成**的元数据（其余文件都是拷进来的载荷）。
+MANIFEST_NAME = "MANIFEST.sha256"
+NOTES_NAME = "RELEASE_NOTES.md"
+CHANGELOG_NAME = "CHANGELOG.md"
+GENERATED_FILES = (BUILD_INFO_NAME, MANIFEST_NAME, NOTES_NAME)
+
+# 清单一行：`<sha256>  <字节数>  <相对路径>`。分隔用 `\s+` 而不是固定两个空格：
+# 路径里带空格是允许的，反过来靠列数切会切错。刻意不是 `sha256sum` 的两列格式
+# （多了一列字节数），所以不能直接喂 `sha256sum -c`——见 §35。
+MANIFEST_LINE = re.compile(r"^([0-9a-f]{64})\s+(\d+)\s+(.+)$")
 
 # 仓库自带但**不该**进发布物的东西：字节码缓存、产物目录、补丁目录（纯文本，体积不小），
 # 以及本机的用户设置 `config/user.json`——那是"我这台机器量出来的值"，打进发布物
@@ -152,6 +185,126 @@ def walk_totals(path: Path) -> tuple[int, int]:
     return files, size
 
 
+# ---------------------------------------------------------------- 校验和
+
+
+def sha256_file(path: Path, *, chunk: int = 1 << 20) -> str:
+    """流式算一个文件的 sha256（不整块读入内存：runtime 里有几十 MB 的 dll）。"""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(chunk), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _blob_entry(path: str, data: bytes) -> dict:
+    """清单里的一个条目：路径 + sha256 + 字节数（三个字段就是清单的三列）。"""
+    return {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+
+
+def scan_files(base: Path, *, exclude: tuple[str, ...] = ()) -> list[dict]:
+    """遍历目录实算每个文件的 (相对 POSIX 路径, sha256, 字节数)，按路径排序。
+
+    相对路径一律用 `/` 分隔：清单要能跨平台比对（`as_posix()` 在 Windows 上也给 `/`）。
+    """
+    base = Path(base)
+    skip = set(exclude)
+    entries: list[dict] = []
+    for item in base.rglob("*"):
+        if not item.is_file():
+            continue
+        path = item.relative_to(base).as_posix()
+        if path in skip:
+            continue
+        entries.append({"path": path, "sha256": sha256_file(item),
+                        "size": item.stat().st_size})
+    # 自己按 posix 路径排序：`sorted(Path)` 在 Windows 上按小写比较，顺序会跟清单里
+    # 写出来的大小写混排对不上（清单要"给出即所见"，不能靠调用方再排一遍）。
+    entries.sort(key=lambda entry: entry["path"])
+    return entries
+
+
+def format_manifest(entries: list[dict]) -> str:
+    """清单正文：一行一个文件，`<sha256>  <字节数>  <相对路径>`，按路径排序。"""
+    ordered = sorted(entries, key=lambda entry: entry["path"])
+    return "".join(f"{entry['sha256']}  {entry['size']}  {entry['path']}\n"
+                   for entry in ordered)
+
+
+def parse_manifest(text: str) -> list[dict]:
+    """把清单解析成 `[{path, sha256, size}]`；格式坏了抛 :class:`ReleaseError`（带行号）。
+
+    重复路径也当错误：手改过的清单最容易在"同一行出现两次"上给出假通过——其中一份
+    对得上就以为整包没事。空行忽略（长度不受行尾差异影响）。
+    """
+    entries: list[dict] = []
+    seen: set[str] = set()
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        match = MANIFEST_LINE.match(line)
+        if match is None:
+            raise ReleaseError(
+                f"{MANIFEST_NAME} 第 {number} 行不是 `<sha256>  <字节数>  <路径>`：{raw!r}")
+        path = match.group(3).strip()
+        if path in seen:
+            raise ReleaseError(f"{MANIFEST_NAME} 第 {number} 行重复登记了 {path}")
+        seen.add(path)
+        entries.append({"path": path, "sha256": match.group(1), "size": int(match.group(2))})
+    return entries
+
+
+def verify_release(out_dir: Path) -> dict:
+    """逐文件比 sha256 与字节数，返回可断言的报告（`ok` 为真＝完全一致）。
+
+    三种不一致分开记，因为修法不同：
+        缺失  清单里有、磁盘上没有 → 拷贝/解压漏了文件
+        改动  两边都有但 sha256 或字节数不同 → 文件被改过、或传输截断
+        多余  磁盘上有、清单里没有 → 不是这次组装的产物（或清单漏记）
+    """
+    out_dir = Path(out_dir)
+    report: dict = {
+        "out_dir": str(out_dir), "ok": False, "manifest": None, "note": "",
+        "checked": 0, "bytes": 0, "missing": [], "changed": [], "extra": [],
+    }
+    if not out_dir.is_dir():
+        report["note"] = f"目录不存在：{out_dir}"
+        return report
+    manifest_path = out_dir / MANIFEST_NAME
+    if not manifest_path.is_file():
+        report["note"] = (f"缺 {MANIFEST_NAME}：{out_dir} 不是本工具组装的发布目录，"
+                          "或者清单被删了")
+        return report
+    report["manifest"] = str(manifest_path)
+    try:
+        expected = {entry["path"]: entry
+                    for entry in parse_manifest(manifest_path.read_text(encoding="utf-8"))}
+    except OSError as exc:
+        report["note"] = f"读不了 {MANIFEST_NAME}：{exc}"
+        return report
+    except ReleaseError as exc:
+        report["note"] = str(exc)
+        return report
+
+    # 清单自己不进清单（否则要算自己算出来的 hash）；其余文件一个都不能少。
+    actual = {entry["path"]: entry for entry in scan_files(out_dir, exclude=(MANIFEST_NAME,))}
+    report["checked"] = len(expected)
+    report["bytes"] = sum(entry["size"] for entry in expected.values())
+    report["missing"] = sorted(set(expected) - set(actual))
+    report["extra"] = sorted(set(actual) - set(expected))
+    for path in sorted(set(expected) & set(actual)):
+        want, got = expected[path], actual[path]
+        if (want["sha256"], want["size"]) == (got["sha256"], got["size"]):
+            continue
+        report["changed"].append({
+            "path": path, "sha256": want["sha256"], "size": want["size"],
+            "actual_sha256": got["sha256"], "actual_size": got["size"],
+        })
+    report["ok"] = not (report["missing"] or report["changed"] or report["extra"])
+    return report
+
+
 def forbidden_artifacts(out_dir: Path, *, skip_roots: tuple[str, ...] = ()) -> list[str]:
     """输出目录里不该出现的残留（字节码缓存）。返回相对路径，便于直接打印。
 
@@ -177,6 +330,192 @@ def entry_totals(out_dir: Path) -> list[dict]:
         files, size = walk_totals(item) if item.is_dir() else (1, item.stat().st_size)
         entries.append({"name": item.name, "files": files, "bytes": size})
     return entries
+
+
+# ---------------------------------------------------------------- 元数据（清单/说明/构建信息）
+
+
+def changelog_section(text: str, version: str) -> str | None:
+    """取 CHANGELOG 里某版本的正文段（`## <版本> …` 到下一个 `## ` 之间）。
+
+    找不到这个版本就退回最新一段（第一个 `## ` 段）——"这一版改了什么"哪怕拿的是
+    上一段的正文，也比空着强，缺信息这件事在正文里看得见。连一段都没有返回 None，
+    交给调用方去写极简版。
+    """
+    blocks: list[tuple[str, list[str]]] = []
+    for line in text.splitlines():
+        heading = re.match(r"^##\s+(.+?)\s*$", line)
+        # `^##\s` 已经排除了 `###`（第三个字符是 `#` 不是空白），不用再单独判。
+        if heading:
+            blocks.append((heading.group(1), []))
+        elif blocks:
+            blocks[-1][1].append(line)
+    if not blocks:
+        return None
+    for title, body in blocks:
+        if version in title:
+            return "\n".join(body).strip() or None
+    return "\n".join(blocks[0][1]).strip() or None
+
+
+def read_changelog(root: Path, out_dir: Path, version: str) -> tuple[str | None, str | None]:
+    """找 `docs/CHANGELOG.md`（先看发布目录里的副本，再看工作副本），返回 (正文, 来源)。
+
+    发布目录里的那一份优先：说明要写的是"包里实际带着的变更记录"。读不到、读坏、
+    没有对应版本段，一律返回 (None, None) 让调用方退化到极简版——组装不该因为
+    一份文档写歪了就失败。
+    """
+    for base in (Path(out_dir), Path(root)):
+        path = base / "docs" / CHANGELOG_NAME
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        section = changelog_section(text, version)
+        if section:
+            return section, f"docs/{CHANGELOG_NAME}"
+    return None, None
+
+
+def build_notes(ctx: dict, file_count: int, total_bytes: int) -> str:
+    """一页发布说明：这是什么、怎么验没坏、这一版改了什么。
+
+    `file_count`/`total_bytes` 由 :func:`_compose_metadata` 迭代到自洽后传进来，
+    与 `build_info.json` 里的同名字段**逐字相同**——两个文件同时打开对不上数字，
+    是最容易被当成"包坏了"的假故障。
+    """
+    commit = ctx["commit"] or "无"
+    runtime = ("随包（`runtime/` + `models/`）" if ctx["with_runtime"]
+               else "未随包（本包只含代码与配置）")
+    lines = [
+        f"# {APP_NAME} {ctx['version']}（发布说明）",
+        "",
+        f"- 构建时间（UTC）：{ctx['built_at']}",
+        f"- 提交：{commit}（{'有未提交改动' if ctx['dirty'] else 'clean'}）",
+        f"- 文件数：{file_count:,} 个；字节数：{total_bytes:,} 字节",
+        f"  （口径同 `{BUILD_INFO_NAME}` 的 `file_count`/`bytes`：目录里除 "
+        f"`{BUILD_INFO_NAME}` 以外的全部文件，含本说明与 `{MANIFEST_NAME}`）",
+        f"- 平台：{PLATFORM_TAG}；运行时：{runtime}",
+        "",
+        "## 怎么确认这个包没坏",
+        "",
+        f"1. 包根的 `{MANIFEST_NAME}` 逐行给出 `<sha256>  <字节数>  <相对路径>`"
+        "（按路径排序，不含清单自己）。",
+        "2. 整包复核（在源码仓库里跑，只读，不改任何文件）：",
+        "",
+        "   ```",
+        "   python -m tools.night.make_release --verify <解压出来的目录>",
+        "   ```",
+        "",
+        "   退出码 0 = 全部一致；1 = 有缺失/改动/多余，逐条列出来。",
+        "3. 只看一个文件：`certutil -hashfile src\\app\\main.py SHA256`，与该行的 sha256 对比。",
+        f"4. 有 `.zip` 的话，`{BUILD_INFO_NAME}` 的 `zip_sha256` 就是它的 sha256。",
+        "",
+    ]
+    section = ctx.get("changelog")
+    if section:
+        source = ctx.get("changelog_source") or f"docs/{CHANGELOG_NAME}"
+        lines += [f"## 本次变更（摘自 {source}）", "", section, ""]
+    else:
+        lines += [
+            "## 本次变更（极简版）",
+            "",
+            f"这次构建没有找到可用的 `docs/{CHANGELOG_NAME}`，只留摘要："
+            f"{file_count:,} 个文件 / {total_bytes:,} 字节，commit {commit}，"
+            f"构建于 {ctx['built_at']}。",
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def _info_payload(ctx: dict, file_count: int, total_bytes: int) -> dict:
+    """`build_info.json` 的字段集合与顺序（顺序固定，diff 才看得懂）。"""
+    return {
+        "app": APP_NAME,
+        "version": ctx["version"],
+        "channel": RELEASE_CHANNEL,
+        "platform": PLATFORM_TAG,
+        "commit": ctx["commit"],
+        "dirty": bool(ctx["dirty"]),
+        "built_at": ctx["built_at"],
+        "file_count": file_count,
+        "bytes": total_bytes,
+        "with_runtime": bool(ctx["with_runtime"]),
+        "zip_sha256": ctx.get("zip_sha256"),
+    }
+
+
+def _compose_metadata(ctx: dict, payload_entries: list[dict]) -> tuple[dict, str, str, str]:
+    """算出 (build_info, 说明正文, build_info 文本, 清单文本) 四件，三份文件互指。
+
+    互指关系：`build_info` 记"目录合计减去自己"，说明抄它的这两个数，清单记前两者
+    的 sha256 与字节数——而这三份文件自己的字节数又都算进"目录合计"。所以先按一个
+    初值算、再用算出来的数重算，直到不变（实测 2 轮收敛）。不收敛就报错：写一份
+    自相矛盾的元数据，比不写更糟——用户会照着它验出一堆假故障。
+    """
+    payload_bytes = sum(entry["size"] for entry in payload_entries)
+    # 目录文件数 = 载荷 + build_info + 说明 + 清单；`file_count` 口径要减掉 build_info。
+    file_count = len(payload_entries) + len(GENERATED_FILES) - 1
+    total_bytes = payload_bytes
+    for _ in range(8):
+        notes = build_notes(ctx, file_count, total_bytes)
+        info_text = json.dumps(_info_payload(ctx, file_count, total_bytes),
+                               ensure_ascii=False, indent=2) + "\n"
+        notes_blob, info_blob = notes.encode("utf-8"), info_text.encode("utf-8")
+        manifest = format_manifest([*payload_entries,
+                                    _blob_entry(NOTES_NAME, notes_blob),
+                                    _blob_entry(BUILD_INFO_NAME, info_blob)])
+        # 目录合计含这三份元数据，`bytes` 的口径是"目录合计减去 build_info 自己"。
+        measured = (payload_bytes + len(notes_blob) + len(info_blob)
+                    + len(manifest.encode("utf-8")) - len(info_blob))
+        if measured == total_bytes:
+            return json.loads(info_text), notes, info_text, manifest
+        total_bytes = measured
+    raise ReleaseError(
+        "元数据不收敛：说明/清单/构建信息的字节数与它们记录的数字互相追逐（不该发生）")
+
+
+def write_metadata(out_dir: Path, *, ctx: dict, payload_entries: list[dict]) -> dict:
+    """把三份元数据落盘（先算到自洽再写），返回 build_info 字典。
+
+    一律 `write_bytes`：清单里的 sha256 是按这些字节算的，走 `write_text` 会额外
+    做换行翻译，落盘字节与算 hash 时用的字节就未必一致了。
+    """
+    info, notes, info_text, manifest = _compose_metadata(ctx, payload_entries)
+    out_dir = Path(out_dir)
+    (out_dir / NOTES_NAME).write_bytes(notes.encode("utf-8"))
+    (out_dir / BUILD_INFO_NAME).write_bytes(info_text.encode("utf-8"))
+    (out_dir / MANIFEST_NAME).write_bytes(manifest.encode("utf-8"))
+    return info
+
+
+def format_verify(report: dict) -> str:
+    """校验报告的可读版：通过就给一行，不通过就逐条列（每类最多 10 条）。"""
+    lines = [f"校验目录：{report['out_dir']}"]
+    if report["manifest"]:
+        lines.append(f"清单：{MANIFEST_NAME}（{report['checked']:,} 条，"
+                     f"{report['bytes']:,} 字节）")
+    if report["ok"]:
+        lines.append(f"[通过] {report['checked']:,} 个文件的 sha256 与字节数全部一致")
+        return "\n".join(lines)
+    lines.append(f"[失败] 缺失 {len(report['missing'])} / 改动 {len(report['changed'])} / "
+                 f"多余 {len(report['extra'])}")
+    if report["note"]:
+        lines.append(f"  {report['note']}")
+    for path in report["missing"][:10]:
+        lines.append(f"  缺失：{path}")
+    for item in report["changed"][:10]:
+        lines.append(f"  改动：{item['path']}（清单 {item['size']:,} 字节/"
+                     f"{item['sha256'][:12]}…，实际 {item['actual_size']:,} 字节/"
+                     f"{item['actual_sha256'][:12]}…）")
+    for path in report["extra"][:10]:
+        lines.append(f"  多余：{path}")
+    total = len(report["missing"]) + len(report["changed"]) + len(report["extra"])
+    if total > 30:
+        lines.append(f"  （每类只列前 10 条，合计 {total} 条不一致）")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- 组装
@@ -255,24 +594,25 @@ def assemble(
                 continue
             copy_tree(source, out_dir / name)
 
-        payload_files, payload_bytes = walk_totals(out_dir)
+        # 拷进来的这一份就是"载荷"：`payload_*` 只算这些，与元数据里的 `file_count`
+        # （目录总数减 build_info.json）不是一回事，摘要里分开写、分别标注口径。
+        payload_entries = scan_files(out_dir)
+        payload_files = len(payload_entries)
+        payload_bytes = sum(entry["size"] for entry in payload_entries)
         built_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        info = {
-            "app": APP_NAME,
+        section, section_source = read_changelog(root, out_dir, version)
+        ctx = {
             "version": version,
-            "channel": RELEASE_CHANNEL,
-            "platform": PLATFORM_TAG,
             "commit": commit,
             "dirty": bool(dirty),
             "built_at": built_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-            "file_count": payload_files,
-            "bytes": payload_bytes,
             "with_runtime": bool(with_runtime),
+            "zip_sha256": None,
+            "changelog": section,
+            "changelog_source": section_source,
         }
-        info_path = out_dir / BUILD_INFO_NAME
-        info_path.write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n",
-                             encoding="utf-8", newline="\n")
-        _verify(out_dir, with_runtime=with_runtime, payload=(payload_files, payload_bytes))
+        info = write_metadata(out_dir, ctx=ctx, payload_entries=payload_entries)
+        _verify(out_dir, with_runtime=with_runtime)
         # 输出路径统一给绝对路径：摘要要能被直接粘进文档/工单。
         out_dir = out_dir.resolve()
     except BaseException:
@@ -284,6 +624,7 @@ def assemble(
     report = {
         "out_dir": str(out_dir),
         "zip": None,
+        "zip_sha256": None,
         "dir_name": dir_name,
         "version": version,
         "commit": commit,
@@ -292,20 +633,30 @@ def assemble(
         "with_runtime": bool(with_runtime),
         "payload_files": payload_files,
         "payload_bytes": payload_bytes,
+        "manifest_entries": total_files - 1,
+        "notes_source": section_source,
         "total_files": total_files,
         "total_bytes": total_bytes,
         "entries": entry_totals(out_dir),
         "skipped": skipped,
         "key_files": [*KEY_FILES, *(KEY_FILES_RUNTIME if with_runtime else ())],
         "build_info": info,
+        # make_zip 之后要重写 build_info/清单（它的 sha256 得先有 zip 才有），
+        # 载荷清单与 ctx 留着省一次几万文件的重新 hash。
+        "_meta": {"ctx": ctx, "payload_entries": payload_entries},
     }
     return report
 
 
-def _verify(out_dir: Path, *, with_runtime: bool, payload: tuple[int, int]) -> None:
-    """三道校验：关键文件在不在、有没有字节码残留、数字对不对得上。"""
-    required = [*KEY_FILES, *(KEY_FILES_RUNTIME if with_runtime else ())]
-    missing = [name for name in required if not (out_dir / name).exists()]
+def _verify(out_dir: Path, *, with_runtime: bool) -> None:
+    """四道校验：关键文件在不在、有没有字节码残留、数字自洽、清单自洽。
+
+    最后一道直接用 :func:`verify_release`（就是用户手跑的那条路径）：组装时能过的
+    包，用户手里也一定能过——两套逻辑各写一份，迟早会出现"组装说好、校验说坏"。
+    """
+    required = [*KEY_FILES, MANIFEST_NAME, NOTES_NAME,
+                *(KEY_FILES_RUNTIME if with_runtime else ())]
+    missing = [name for name in required if not (out_dir / name).is_file()]
     if missing:
         raise ReleaseError(f"组装结果缺关键文件：{'、'.join(missing)}（{out_dir}）")
 
@@ -313,20 +664,33 @@ def _verify(out_dir: Path, *, with_runtime: bool, payload: tuple[int, int]) -> N
     if bad:
         raise ReleaseError("组装结果里有不该出现的残留：" + "、".join(bad[:5]))
 
-    payload_files, payload_bytes = payload
-    json_files, json_bytes = 1, (out_dir / BUILD_INFO_NAME).stat().st_size
+    info = json.loads((out_dir / BUILD_INFO_NAME).read_text(encoding="utf-8"))
+    info_size = (out_dir / BUILD_INFO_NAME).stat().st_size
     total_files, total_bytes = walk_totals(out_dir)
-    if (total_files, total_bytes) != (payload_files + json_files, payload_bytes + json_bytes):
+    if (info["file_count"], info["bytes"]) != (total_files - 1, total_bytes - info_size):
         raise ReleaseError(
-            "组装结果与统计对不上："
+            "组装结果与 build_info.json 对不上："
             f"目录实算 {total_files:,} 个文件/{total_bytes:,} 字节，"
-            f"而统计是 {payload_files:,}+{json_files:,} 个文件/"
-            f"{payload_bytes:,}+{json_bytes:,} 字节"
+            f"而 build_info 记 {info['file_count']:,} 个/{info['bytes']:,} 字节"
+            f"（口径：目录总数减去 {BUILD_INFO_NAME} 自己）"
         )
+
+    checked = verify_release(out_dir)
+    if not checked["ok"]:
+        raise ReleaseError("清单与磁盘对不上（组装阶段）：\n" + format_verify(checked))
 
 
 def make_zip(report: dict, *, out_root: Path | None = None) -> Path:
-    """把组装好的目录打成 zip（解压出同名目录，路径与便携版习惯一致）。"""
+    """把组装好的目录打成 zip（解压出同名目录，路径与便携版习惯一致）。
+
+    打完把 zip 的 sha256 记进 `build_info.json`（字段 `zip_sha256`），并重写清单
+    让目录里的两份文件继续自洽。
+
+    **zip 是目录的快照**：快照里那份 `build_info.json` 的 `zip_sha256` 还是 null
+    ——自己算不出自己的 sha256。解压出来照样能 `--verify` 通过（清单与快照配套），
+    只是"zip 的身份"这件事只在目录侧（和摘要）里记着。这是刻意的取舍：要让它也
+    自洽就得打两遍 zip（390MB 那档多花约 3 分钟），换一个字段不值得。
+    """
     out_dir = Path(report["out_dir"])
     target = (Path(out_root) if out_root is not None else out_dir.parent) / f"{report['dir_name']}.zip"
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -334,7 +698,24 @@ def make_zip(report: dict, *, out_root: Path | None = None) -> Path:
             if item.is_file():
                 archive.write(item, Path(report["dir_name"]) / item.relative_to(out_dir))
     report["zip"] = str(target)
+    report["zip_sha256"] = _restamp_zip_sha(report, sha256_file(target))
     return target
+
+
+def _restamp_zip_sha(report: dict, digest: str) -> str:
+    """把 zip 的 sha256 写进 build_info.json 并重写清单（目录保持自洽）。"""
+    meta = report.get("_meta") or {}
+    entries = meta.get("payload_entries")
+    if not entries:
+        return digest  # 手工拼出来的 report 没有载荷清单：记不上，但 zip 本身没问题
+    out_dir = Path(report["out_dir"])
+    ctx = dict(meta["ctx"], zip_sha256=digest)
+    report["build_info"] = write_metadata(out_dir, ctx=ctx, payload_entries=entries)
+    meta["ctx"] = ctx
+    report["total_files"], report["total_bytes"] = walk_totals(out_dir)
+    report["entries"] = entry_totals(out_dir)
+    report["manifest_entries"] = report["total_files"] - 1
+    return digest
 
 
 # ---------------------------------------------------------------- 打印
@@ -351,10 +732,14 @@ def format_summary(report: dict) -> str:
         f"版本：{report['version']}（{RELEASE_CHANNEL}，commit "
         f"{report['commit'] or '无'}，{'dirty' if report['dirty'] else 'clean'}，"
         f"built_at {report['built_at']}）",
-        f"载荷：{report['payload_files']:,} 个文件，{report['payload_bytes']:,} 字节"
-        f"（{_mib(report['payload_bytes'])}；不含 {BUILD_INFO_NAME}）",
+        f"载荷（拷进来的）：{report['payload_files']:,} 个文件，{report['payload_bytes']:,} 字节"
+        f"（{_mib(report['payload_bytes'])}）",
+        f"生成物：{BUILD_INFO_NAME}、{MANIFEST_NAME}（{report['manifest_entries']:,} 条）、"
+        f"{NOTES_NAME}",
         f"目录合计：{report['total_files']:,} 个文件，{report['total_bytes']:,} 字节"
         f"（{_mib(report['total_bytes'])}，含 {BUILD_INFO_NAME}）",
+        f"口径：{BUILD_INFO_NAME} 的 file_count/bytes = 目录合计减去它自己"
+        f"（{report['manifest_entries']:,} 个文件）；载荷那一行只算拷进来的",
         "顶层条目：",
     ]
     width = max((len(entry["name"]) for entry in report["entries"]), default=8)
@@ -365,11 +750,14 @@ def format_summary(report: dict) -> str:
         )
     lines.append("关键文件：" + "、".join(
         name for name in report["key_files"] if name != BUILD_INFO_NAME) + " 全部就位")
+    source = report["notes_source"] or f"本次构建摘要（没有可用的 docs/{CHANGELOG_NAME}）"
+    lines.append(f"说明：{NOTES_NAME}（来源 {source}）")
     if report["skipped"]:
         lines.append("跳过（不存在）：" + "、".join(report["skipped"]))
     if report.get("zip"):
         size = Path(report["zip"]).stat().st_size
-        lines.append(f"zip：{report['zip']}（{size:,} 字节）")
+        lines.append(f"zip：{report['zip']}（{size:,} 字节，sha256 "
+                     f"{(report.get('zip_sha256') or '未知')[:16]}…）")
     return "\n".join(lines)
 
 
@@ -385,11 +773,20 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         help="只组装代码（不拷 runtime/models），用于快速验证")
     parser.add_argument("--force", action="store_true", help="覆盖已存在的输出目录")
     parser.add_argument("--version", default=None, help=f"覆盖版本号（默认 {VERSION}）")
+    parser.add_argument("--verify", type=Path, default=None, metavar="发布目录",
+                        help=f"只校验：逐文件比对 {MANIFEST_NAME} 的 sha256 与字节数，"
+                             "退出码 0=一致 / 1=有缺失、改动或多余（不写任何文件）")
     return parser.parse_args(argv)
 
 
 def main(argv=None) -> int:
     args = _parse_args(argv)
+    if args.verify is not None:
+        # 校验是只读操作：目录不存在、清单缺了、清单坏了都走到这里，一律给中文说明 + 退出码 1，
+        # 不抛栈——用户手上拿到的可能就是一个已经不完整的目录。
+        report = verify_release(args.verify)
+        print(format_verify(report))
+        return 0 if report["ok"] else 1
     try:
         report = assemble(
             ROOT,

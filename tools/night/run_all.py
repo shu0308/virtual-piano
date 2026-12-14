@@ -6,7 +6,8 @@
 
 依次跑：全部单元测试 → 机位扫描 → 灵敏度分档 → 纯几何复核 → 新旧口径端到端对照
 → 角标子集实验 → 全键位映射审计 → 真实画面体检（有录屏才跑）→ 15 页无头渲染
-→ 发布物组装 → 录屏端到端评测（有录屏才跑），最后打印摘要。全程不开窗口、不接摄像头、不出声。
+→ 发布物组装 → 按清单校验发布物 → 录屏端到端评测（有录屏才跑），最后打印摘要。
+全程不开窗口、不接摄像头、不出声。完整 390MB 的组装不在这里跑（`--no-runtime` 足够验证流程）。
 
 为什么每个实验都在子进程里跑：
     这些工具各自 import cv2/mediapipe、各自建 MediaPipe graph，同进程连跑会互相
@@ -28,8 +29,16 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:  # `python tools/night/run_all.py` 时也要能 import src
+    sys.path.insert(0, str(ROOT))
+
+from src.core.build_info import VERSION  # noqa: E402
+from tools.night.make_release import PLATFORM_TAG  # noqa: E402
+
 OUT = ROOT / "_output"
 RELEASE_CHECK = OUT / "release_check"
+# 与 `make_release` 组装出来的目录名一致：校验那一步要指着上一步刚组出来的目录。
+RELEASE_DIR = RELEASE_CHECK / f"VirtualPiano-{VERSION}-{PLATFORM_TAG}"
 
 # `Ran 12 tests in 0.34s` —— unittest 把统计写进 stderr，两个流都要看。
 RAN_RE = re.compile(r"^Ran (\d+) tests?", re.MULTILINE)
@@ -251,13 +260,19 @@ def _summary(test_total: int, video: Path | None) -> None:
         folder = info_path.parent
         total = sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
         count = sum(1 for path in folder.rglob("*") if path.is_file())
-        print(f"发布物组装（--no-runtime）：{info['file_count']} 个文件 / {info['bytes']:,} 字节；"
-              f"目录合计 {count} 个 / {total:,} 字节"
-              f"（含 build_info.json {total - info['bytes']} 字节）")
+        # `file_count`/`bytes` 的口径是"目录合计减 build_info.json 自己"（含清单与说明），
+        # 所以两边不等是正常的——把它们分开写，别让下一个人去对一遍还以为是 bug。
+        manifest = folder / "MANIFEST.sha256"
+        lines = (sum(1 for line in manifest.read_text(encoding="utf-8").splitlines() if line)
+                 if manifest.is_file() else 0)
+        notes = "有" if (folder / "RELEASE_NOTES.md").is_file() else "缺"
+        print(f"发布物组装（--no-runtime）：build_info 记 {info['file_count']} 个文件 / "
+              f"{info['bytes']:,} 字节（口径：目录合计减 build_info.json）；"
+              f"目录实算 {count} 个 / {total:,} 字节；清单 {lines} 条、说明{notes}")
 
 
 def main() -> int:
-    print("一键复跑：单元测试 → 六组实验 → 渲染 → 发布物组装 → 录屏端到端评测 → 每帧开销剖析")
+    print("一键复跑：单元测试 → 六组实验 → 渲染 → 发布物组装与校验 → 录屏端到端评测 → 每帧开销剖析")
     started = time.perf_counter()
     passed, failed, test_total = _tests()
 
@@ -275,6 +290,10 @@ def main() -> int:
         ("无头渲染", ["-m", "tools.night.render_pages"]),
         ("发布物组装", ["-m", "tools.night.make_release", "--no-runtime",
                         "--out", str(RELEASE_CHECK), "--force"]),
+        # 组装完立刻按用户会走的那条路复核一遍（只读，3MB 量级，实测 0.68s）：
+        # 清单与磁盘对不上时这一步会红，而"组装成功"本身不会红——两者是不同的问题。
+        # 完整 390MB 的组装**不放进这里**（--no-runtime 就够验证流程）。
+        ("发布物校验", ["-m", "tools.night.make_release", "--verify", str(RELEASE_DIR)]),
     ]
     if video is not None:
         # 录屏只跑 `offline_eval`，**不再跑 `live_check --video`**：后者按墙钟停，

@@ -7,9 +7,17 @@
 发出去的东西必须自己说得清自己是什么、以及它在这台机器上跑不跑得起来。
 
 三条硬约束（都在这里钉住）：
-1. `build_info.json` 里的 file_count/bytes 必须与磁盘实算一致（载荷口径，不含它自己）；
+1. `build_info.json` 里的 file_count/bytes 必须与磁盘实算一致（口径：目录总数减它自己）；
 2. 组装失败**不许**留下半成品目录（半成品比没有更糟：用户会拿去双击）；
 3. `.bat` 只能是 ASCII + CRLF，且 `Start-Piano.bat` 必须把 `%*` 透传给 Python。
+
+第 17 轮补上交付面的三件事（见文末 `ManifestTest` / `VerifyTest` / `ReleaseNotesTest`）：
+`MANIFEST.sha256` 逐文件校验和、`--verify` 的三种结论与退出码、`RELEASE_NOTES.md`
+的模板来源与极简回退。四条新约束：
+4. 清单必须覆盖"除清单自己以外的每一个文件"，且 sha256/字节数与磁盘逐位一致；
+5. `--verify` 的三种不一致（缺失/改动/多余）各能单独报出，退出码 0/1；
+6. `build_info.json` 的 `zip_sha256` 必须等于那个 zip 的真实 sha256；
+7. 说明文件里的文件数/字节数必须与 `build_info.json` 同名字段逐字相同（互指元数据要收敛）。
 
 摄像头探测一律用注入的假相机：本项目的测试不许点亮真机摄像头。
 """
@@ -17,8 +25,10 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -36,8 +46,11 @@ from src.app.selfcheck import (  # noqa: E402
 )
 from src.core.build_info import VERSION, describe, read_build_info  # noqa: E402
 from tools.night.make_release import (  # noqa: E402
-    ReleaseError, assemble, find_base, format_summary, is_base_dir, make_zip, walk_totals,
+    CHANGELOG_NAME, MANIFEST_NAME, NOTES_NAME, ReleaseError, assemble, find_base,
+    format_manifest, format_summary, format_verify, is_base_dir, make_zip, parse_manifest,
+    scan_files, sha256_file, verify_release, walk_totals,
 )
+from tools.night.make_release import main as release_main  # noqa: E402
 
 
 # ---------------------------------------------------------------- 测试夹具
@@ -455,6 +468,254 @@ class CliExitCodeTest(unittest.TestCase):
         self.assertIn("仓库根", lines[1])
         self.assertTrue(any(line.startswith("配置：") for line in lines))
         self.assertTrue(any(line.startswith("模型：") for line in lines))
+
+
+# ---------------------------------------------------------------- 清单与校验和
+
+
+class MetadataFixture(unittest.TestCase):
+    """组装一个 `--no-runtime` 的发布目录供子类使用（每个用例一个临时区）。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.repo = make_fake_repo(self.base)
+        self.out_root = self.base / "out"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def build(self, *, out_root: Path | None = None, **kwargs) -> dict:
+        kwargs.setdefault("with_runtime", False)
+        kwargs.setdefault("git_probe", lambda root: ("abc1234", False))
+        return assemble(self.repo, out_root or self.out_root, kwargs.pop("base", None), **kwargs)
+
+
+class ManifestTest(MetadataFixture):
+    """清单是"这个目录有没有被动过"的唯一凭据：格式、覆盖面、排序稳定都得钉死。"""
+
+    def test_manifest_covers_every_file_with_hash_and_size(self) -> None:
+        """除清单自己以外，每一个文件都要有一行，且 sha256/字节数与磁盘逐位一致。"""
+        out_dir = Path(self.build()["out_dir"])
+        listed = {entry["path"]: entry
+                  for entry in parse_manifest((out_dir / MANIFEST_NAME).read_text(
+                      encoding="utf-8"))}
+        on_disk = {entry["path"]: entry
+                   for entry in scan_files(out_dir, exclude=(MANIFEST_NAME,))}
+        self.assertEqual(set(listed), set(on_disk))
+        self.assertNotIn(MANIFEST_NAME, listed)  # 清单不记自己：算不出自己的 sha256
+        for path, entry in listed.items():
+            self.assertEqual(entry["sha256"], sha256_file(out_dir / path), path)
+            self.assertEqual(entry["size"], (out_dir / path).stat().st_size, path)
+        # 三份元数据里另外两份也在清单里：它们才是"最容易被手改"的文件
+        self.assertIn("build_info.json", listed)
+        self.assertIn(NOTES_NAME, listed)
+
+    def test_manifest_is_sorted_lf_and_stable(self) -> None:
+        """按路径排序、纯 LF、行尾无残留；同一份载荷再组一次，逐行一致。"""
+        out_dir = Path(self.build()["out_dir"])
+        data = (out_dir / MANIFEST_NAME).read_bytes()
+        self.assertNotIn(b"\r", data)
+        self.assertTrue(data.endswith(b"\n"))
+        paths = [line.split("  ", 2)[2] for line in data.decode("utf-8").splitlines()]
+        self.assertEqual(paths, sorted(paths))
+
+        second = Path(self.build(out_root=self.base / "out2")["out_dir"])
+        repeat = (second / MANIFEST_NAME).read_text(encoding="utf-8").splitlines()
+        first = data.decode("utf-8").splitlines()
+        # `built_at` 每次都不同，所以两份清单只在元数据那两行上有差别；
+        # 载荷（拷进来的文件）必须逐行相同——否则"同一份源码两条清单"就没法对账。
+        unstable = {"build_info.json", NOTES_NAME}
+        payload_first = [line for line in first if line.split("  ", 2)[2] not in unstable]
+        payload_repeat = [line for line in repeat if line.split("  ", 2)[2] not in unstable]
+        self.assertEqual(payload_first, payload_repeat)
+
+    def test_manifest_parser_rejects_duplicates_and_garbage(self) -> None:
+        """手改过的清单最容易在重复行/坏行上给出假通过，两种都要报错。"""
+        line = "a" * 64 + "  12  src/app/main.py"
+        self.assertEqual(parse_manifest(line), [
+            {"path": "src/app/main.py", "sha256": "a" * 64, "size": 12}])
+        with self.assertRaises(ReleaseError) as caught:
+            parse_manifest(f"{line}\n{line}\n")
+        self.assertIn("重复", str(caught.exception))
+        with self.assertRaises(ReleaseError) as caught:
+            parse_manifest("这不是清单\n")
+        self.assertIn("第 1 行", str(caught.exception))
+
+    def test_format_manifest_round_trips_through_parser(self) -> None:
+        """写出去的三列能被自己的解析器读回来，且顺序永远是路径序。"""
+        text = format_manifest([
+            {"path": "b/x.py", "sha256": "b" * 64, "size": 3},
+            {"path": "a/y.py", "sha256": "a" * 64, "size": 10},
+        ])
+        self.assertEqual(text.splitlines()[0].split("  "),
+                         ["a" * 64, "10", "a/y.py"])
+        self.assertEqual([entry["path"] for entry in parse_manifest(text)],
+                         ["a/y.py", "b/x.py"])
+
+
+class VerifyTest(MetadataFixture):
+    """`--verify` 是用户手里唯一的"这个包还完整吗"的答案：三种结论 + 退出码。"""
+
+    def test_fresh_build_verifies_with_exit_code_zero(self) -> None:
+        out_dir = Path(self.build()["out_dir"])
+        report = verify_release(out_dir)
+        self.assertTrue(report["ok"], format_verify(report))
+        self.assertEqual((report["missing"], report["changed"], report["extra"]), ([], [], []))
+        self.assertEqual(report["checked"], len(scan_files(out_dir, exclude=(MANIFEST_NAME,))))
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = release_main(["--verify", str(out_dir)])
+        self.assertEqual(code, 0)
+        self.assertIn("[通过]", buffer.getvalue())
+
+    def test_changed_file_is_reported_with_exit_code_one(self) -> None:
+        out_dir = Path(self.build()["out_dir"])
+        (out_dir / "src" / "app" / "main.py").write_text(
+            "print('hi')\nprint('extra')\n", encoding="utf-8")
+        report = verify_release(out_dir)
+        self.assertFalse(report["ok"])
+        self.assertEqual([item["path"] for item in report["changed"]], ["src/app/main.py"])
+        self.assertEqual((report["missing"], report["extra"]), ([], []))
+        item = report["changed"][0]
+        self.assertNotEqual(item["sha256"], item["actual_sha256"])
+        self.assertGreater(item["actual_size"], item["size"])
+        self.assertIn("改动：src/app/main.py", format_verify(report))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(release_main(["--verify", str(out_dir)]), 1)
+
+    def test_missing_file_is_reported(self) -> None:
+        """清单里有、磁盘上没有：拷贝或解压漏了文件。"""
+        out_dir = Path(self.build()["out_dir"])
+        (out_dir / "docs" / "notes.md").unlink()
+        report = verify_release(out_dir)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["missing"], ["docs/notes.md"])
+        self.assertEqual((report["changed"], report["extra"]), ([], []))
+        self.assertIn("缺失：docs/notes.md", format_verify(report))
+
+    def test_extra_file_is_reported(self) -> None:
+        """磁盘上有、清单里没有：不是这次组装的产物。"""
+        out_dir = Path(self.build()["out_dir"])
+        (out_dir / "leftover.tmp").write_text("junk\n", encoding="utf-8")
+        report = verify_release(out_dir)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["extra"], ["leftover.tmp"])
+        self.assertIn("多余：leftover.tmp", format_verify(report))
+
+    def test_three_kinds_of_drift_are_reported_together(self) -> None:
+        """一次修一处太慢：三类同时出现时各报各的，不互相盖掉。"""
+        out_dir = Path(self.build()["out_dir"])
+        (out_dir / "README.txt").write_text("changed\n", encoding="utf-8")
+        (out_dir / "config" / "dev.json").unlink()
+        (out_dir / "extra.py").write_text("x = 1\n", encoding="utf-8")
+        report = verify_release(out_dir)
+        self.assertEqual(report["missing"], ["config/dev.json"])
+        self.assertEqual([item["path"] for item in report["changed"]], ["README.txt"])
+        self.assertEqual(report["extra"], ["extra.py"])
+        text = format_verify(report)
+        self.assertIn("缺失 1 / 改动 1 / 多余 1", text)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(release_main(["--verify", str(out_dir)]), 1)
+
+    def test_missing_manifest_is_a_clean_failure_not_a_crash(self) -> None:
+        """空目录（=拿到的不是发布物）：给中文说明 + 退出码 1，不许抛栈。"""
+        with tempfile.TemporaryDirectory() as folder:
+            empty = Path(folder)
+            report = verify_release(empty)
+            with contextlib.redirect_stdout(io.StringIO()) as buffer:
+                code = release_main(["--verify", str(empty)])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["checked"], 0)
+        self.assertIn(MANIFEST_NAME, report["note"])
+        self.assertIn("失败", buffer.getvalue())
+        self.assertEqual(code, 1)
+
+    def test_missing_directory_is_reported(self) -> None:
+        report = verify_release(self.base / "no-such-release")
+        self.assertFalse(report["ok"])
+        self.assertIn("不存在", report["note"])
+        self.assertIn("失败", format_verify(report))
+
+    def test_zip_sha_field_matches_the_zip(self) -> None:
+        """`zip_sha256` 记的必须是那个 zip 的真实 sha256，且在目录里可复核。"""
+        report = self.build()
+        out_dir = Path(report["out_dir"])
+        self.assertIsNone(report["build_info"]["zip_sha256"])  # 没打 zip 就没有
+        archive = make_zip(report)
+        digest = sha256_file(archive)
+        self.assertEqual(report["zip_sha256"], digest)
+        info = json.loads((out_dir / "build_info.json").read_text(encoding="utf-8"))
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(info["zip_sha256"], digest)
+        # 记完 zip 的 sha 之后目录自己仍然自洽（清单得跟着重写）
+        self.assertTrue(verify_release(out_dir)["ok"])
+
+    def test_unzipped_copy_verifies_and_is_a_snapshot(self) -> None:
+        """解压出来的目录自带配套清单，所以它自己也能验过；它的 build_info 是快照。"""
+        report = self.build()
+        archive = make_zip(report)
+        with tempfile.TemporaryDirectory() as folder:
+            with zipfile.ZipFile(archive) as zipped:
+                zipped.extractall(folder)
+            copy = Path(folder) / report["dir_name"]
+            self.assertTrue(verify_release(copy)["ok"])
+            inner = json.loads((copy / "build_info.json").read_text(encoding="utf-8"))
+            self.assertIsNone(inner["zip_sha256"])  # 快照里没有：自己算不出自己的 sha256
+
+
+class ReleaseNotesTest(MetadataFixture):
+    """说明讲两件用户真会问的事：这一版改了什么、我的包还完整吗。"""
+
+    def test_notes_take_the_section_for_the_current_version(self) -> None:
+        (self.repo / "docs" / CHANGELOG_NAME).write_text(
+            "# 变更记录\n\n## 1.1.0\n\n- 甲：3D 深度口径\n\n## 1.0.0\n\n- 乙：基线\n",
+            encoding="utf-8")
+        report = self.build()
+        text = (Path(report["out_dir"]) / NOTES_NAME).read_text(encoding="utf-8")
+        self.assertIn("甲：3D 深度口径", text)
+        self.assertNotIn("乙：基线", text)  # 只抄当前版本那一段
+        self.assertIn(f"docs/{CHANGELOG_NAME}", text)
+        self.assertIn(f"--verify", text)  # 说明里要告诉人怎么验
+        self.assertEqual(report["notes_source"], f"docs/{CHANGELOG_NAME}")
+
+    def test_notes_fall_back_to_minimal_when_changelog_is_missing(self) -> None:
+        """没有 CHANGELOG 时退化成极简版：文件数 + 字节数 + commit + 日期，一样不少。"""
+        report = self.build()
+        info = report["build_info"]
+        text = (Path(report["out_dir"]) / NOTES_NAME).read_text(encoding="utf-8")
+        self.assertIn("极简版", text)
+        self.assertIn(f"{info['file_count']:,} 个文件", text)
+        self.assertIn(f"{info['bytes']:,} 字节", text)
+        self.assertIn("abc1234", text)
+        self.assertIn(report["built_at"], text)
+        self.assertIsNone(report["notes_source"])
+
+    def test_notes_and_build_info_numbers_agree(self) -> None:
+        """两份文件同时打开时数字必须逐字相同：对不上是最容易被当成"包坏了"的假故障。"""
+        report = self.build()
+        out_dir = Path(report["out_dir"])
+        info = report["build_info"]
+        text = (out_dir / NOTES_NAME).read_text(encoding="utf-8")
+        self.assertIn(f"{info['file_count']:,}", text)
+        self.assertIn(f"{info['bytes']:,}", text)
+        total_files, total_bytes = walk_totals(out_dir)
+        info_size = (out_dir / "build_info.json").stat().st_size
+        self.assertEqual((info["file_count"], info["bytes"]),
+                         (total_files - 1, total_bytes - info_size))
+
+    def test_minimal_repo_without_optional_dirs_does_not_crash(self) -> None:
+        """只剩必需条目的工作副本（没有 tests/docs/assets…）：照样能组、能验、能出说明。"""
+        for name in ("tests", "scripts", "fixtures", "assets", "docs"):
+            shutil.rmtree(self.repo / name, ignore_errors=True)
+        report = self.build()
+        out_dir = Path(report["out_dir"])
+        self.assertTrue((out_dir / MANIFEST_NAME).is_file())
+        self.assertTrue((out_dir / NOTES_NAME).is_file())
+        self.assertTrue(verify_release(out_dir)["ok"])
+        self.assertIn("极简版", (out_dir / NOTES_NAME).read_text(encoding="utf-8"))
+        self.assertTrue(report["skipped"])  # 跳过的不为空，摘要里看得见
+        self.assertTrue(report["manifest_entries"] > 0)
 
 
 if __name__ == "__main__":

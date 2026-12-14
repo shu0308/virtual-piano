@@ -25,7 +25,7 @@ $env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
 ```
 
 - 起 App：`& $py -X utf8 -m src.app.main`（等价双击原包的 `Start-Piano.bat`）
-- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 40 个文件 / 812 项）
+- 跑测试：`Get-ChildItem tests\test_*.py | ForEach-Object { & $py -X utf8 $_.FullName }`（当前 45 个文件 / 970 项）
 - 看版本：`& $py -X utf8 -m src.app.main --version`
 - 看能不能跑：`& $py -X utf8 -m src.app.main --selfcheck`（加 `--camera` 才真探摄像头）
 - 离线量麦克风辅助：`& $py -X utf8 -m tools.night.mic_study`（合成音频块，不开麦克风）
@@ -41,8 +41,26 @@ $env:PYTHONPATH = "E:\大二上\pyhton小组作业\vp-night"
 & $py -X utf8 -m tools.night.make_release --zip --force           # 完整组装（约 7 分钟 / 391MB）
 ```
 
-产物在 `_output/release/VirtualPiano-<版本>-win64/`，根目录的 `build_info.json` 记着实算的
-版本、提交号与文件数；进目录双击 `Start-Piano.bat` 即可，`SelfCheck.bat` 是同一套自检的 GUI-free 入口。
+产物在 `_output/release/VirtualPiano-<版本>-win64/`，根目录三份元数据各管一件事：
+
+| 文件 | 给谁看 | 里面是什么 |
+| --- | --- | --- |
+| `build_info.json` | 程序 | 版本/提交/构建时间/实算的文件数与字节数；打 zip 时还有 `zip_sha256`（`--version` 读它） |
+| `MANIFEST.sha256` | 校验 | 每个文件的 `<sha256>  <字节数>  <相对路径>`，一行一个、按路径排序（不含清单自己） |
+| `RELEASE_NOTES.md` | 人 | 这一版改了什么 + 怎么验（正文摘自 `docs/CHANGELOG.md` 当前版本那一段，没有就退化成极简摘要） |
+
+**拿到包怎么确认它没坏**：逐文件比对清单（只读，不改任何文件）——
+
+```powershell
+& $py -X utf8 -m tools.night.make_release --verify _output\release\VirtualPiano-1.1.0-win64
+```
+
+退出码 `0` = 每个文件的 sha256 与字节数都对得上；`1` = 有**缺失 / 改动 / 多余**，逐条列出来
+（清单缺了、目录不存在也只给中文说明 + 1，不抛栈）。只看单个文件可以
+`certutil -hashfile src\app\main.py SHA256` 对着那一行比。口径、zip 快照与分工见
+`docs/NIGHT_SHIFT_20261208.md` §35。
+
+进目录双击 `Start-Piano.bat` 即可，`SelfCheck.bat` 是同一套自检的 GUI-free 入口。
 
 ## 现场开关
 
