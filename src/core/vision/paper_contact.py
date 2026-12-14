@@ -24,17 +24,25 @@ class PaperContactClassifier:
         if model.input_shape[1:] != (40, 40, 3) or model.output_shape[1:] != (1,):
             raise ValueError("Expected a Paper-Piano 40×40×3 binary classifier")
         self.model = model
+        self._predict = lambda batch: model(batch, training=False)
 
     @classmethod
     def load(cls, path):
+        import tensorflow as tf
         from tensorflow.keras.models import load_model
 
-        return cls(load_model(str(path), compile=False))
+        classifier = cls(load_model(str(path), compile=False))
+        # Trace once at startup, not on the first light tap or a new chord size.
+        classifier._predict = tf.function(
+            classifier._predict, input_signature=[tf.TensorSpec([None, 40, 40, 3], tf.float32)]
+        )
+        classifier._predict(tf.zeros([1, 40, 40, 3]))
+        return classifier
 
     def touch_probabilities(self, crops):
         # Upstream predicts the alphabetical class index: touched=0, untouched=1.
         batch = np.asarray(crops, dtype=np.float32) / 255.0
-        untouched = np.asarray(self.model(batch, training=False)).reshape(-1)
+        untouched = np.asarray(self._predict(batch)).reshape(-1)
         if untouched.shape != (len(batch),) or not np.isfinite(untouched).all():
             raise ValueError("Invalid Paper-Piano classifier output")
         return 1.0 - np.clip(untouched, 0.0, 1.0)

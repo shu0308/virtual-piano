@@ -109,7 +109,8 @@ class CameraPlay:
     def _frames(self, source, tracker, synth, contact_model=None, model_status=""):
         paper = self.config["keyboard_paper"]
         layout = load_layout(paper)
-        smoother = VisionSmoother()
+        # Keep the red overlay close to the raw fingertip during fast passages.
+        smoother = VisionSmoother(min_cutoff=7., beta=2., hold_s=.10)
         calibration = session = chart = tap = None
         last_frame = monotonic()
         interval_start, frame_count, fps = last_frame, 0, 0.0
@@ -190,13 +191,15 @@ class CameraPlay:
                     session = PianoSession(self.config, synth, NoteTrack(), calibration,
                                            live=True, contact_model=contact_model)
                 raw_hands = tracker.detect(frame, ts)
-                hand_frame = smoother.process(raw_hands, ts)
+                detection_frame = HandFrame(ts, raw_hands)
+                events = session.process(detection_frame, width, height, image=frame)
+                # Use the same hand identities for display and sound. Smoothing
+                # the preview must not attenuate the downstroke velocity.
+                hand_frame = smoother.process(session.motion.tracked_hands, ts)
                 tip = hand_frame.tip("index") if not hand_frame.interpolated else None
                 if tip is not None:
                     hover = calibration.key_at((tip[0] * width, tip[1] * height))
-                # Smoothing helps the preview but attenuates B's downstroke velocity.
-                detection_frame = HandFrame(ts, raw_hands)
-                for event, judgement in session.process(detection_frame, width, height, image=frame):
+                for event, judgement in events:
                     shown_at = monotonic()
                     tap = (event.key_id, shown_at)
                     self.taps.put(TapEvent(

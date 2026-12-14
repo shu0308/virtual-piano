@@ -177,13 +177,27 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             tracker.rest_y = tracker.last_y = tracker.last_t = None
             tracker.prev_depth = tracker.prev_t = None
             tracker.smooth_v = 0.0
-        tracker.last_seen = now  # 记录本帧“看到了”这个指尖
-        valid = self._is_valid(tip)  # 判断指尖样本是否可信
+        valid = self._is_valid(tip)
+        if self._trigger_on_press and not valid:
+            # A merged or invisible tip cannot update a baseline or start a
+            # new attack. _expire_missing releases a held note by time, not fps.
+            tracker.prev_depth = tracker.prev_t = None
+            tracker.smooth_v = 0.0
+            return None
+        tracker.last_seen = now
         if valid and tracker.last_t is not None and now <= tracker.last_t:  # 时间没有前进（重复帧/乱序）
             return None  # 忽略该样本，避免除零与状态错乱
+        if self._trigger_on_press and tracker.prev_t is None and tracker.press is None:
+            tracker.rest_y = tracker.last_y = tracker.last_t = None
         if tracker.rest_y is None:  # 首次看到这个指尖
             tracker.rest_y = tip.y  # 用当前高度作为静止基线
         depth = tip.y - tracker.rest_y  # 当前深度：正值表示比静止位置更靠下（按下方向）
+        if (self._trigger_on_press and tracker.press is None and tracker.prev_t is not None
+                and depth < cfg.press_depth_enter and tip.y - tracker.last_y >= cfg.press_depth_enter):
+            # A fast repeat can start above the slow-moving rest estimate.
+            tracker.rest_y = tracker.last_y
+            tracker.prev_depth = 0.
+            depth = tip.y - tracker.rest_y
         velocity = self._velocity(tracker, now, tip.y, valid)  # 计算平滑后的纵向速度
         was_pressed = tracker.press is not None
         if tracker.state is _State.IDLE:  # 空闲状态：寻找“按下开始”
@@ -295,7 +309,8 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         tracker.state = _State.IDLE  # 回到空闲态
         tracker.press = None  # 清空按压记录
         tracker.missing = 0  # 清空丢失计数
-        tracker.cooldown_until = now if self._trigger_on_press else now + cfg.refractory_seconds  # 同一指尖短暂冷却，避免抖出第二次
+        tracker.cooldown_until = (max(now, press.t_start + cfg.refractory_seconds)
+                                  if self._trigger_on_press else now + cfg.refractory_seconds)  # 同一指尖短暂冷却，避免抖出第二次
         return event  # 返回可能为 None 的事件
 
     # ------------------------------------------------------------------
