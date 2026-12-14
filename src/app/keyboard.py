@@ -2,6 +2,15 @@
 
 from dataclasses import dataclass
 
+# 边缘容忍的上界（毫米）。它不是审美值：
+# - 一把白键宽 23.5mm（`keybed_mm` 363.5mm / 15 把白键），3mm 只有 1/8 键宽，
+#   夹过去的点绝不会跨到隔一个的键上；
+# - 实测（`_output/thumb_study.json`，915 帧）拇指落在键床外时的“到键床距离”
+#   分档是 30+mm:447 帧 / 10-30:17 / 5-10:6 / 2-5:3 / ≤2mm:0 —— 2mm 以内一帧都没有。
+#   也就是说真实的“差一点点”最多出现在 2~5mm 这一档，3mm 刚好是不越权又有用的上限；
+# - 再大就开始把“手在键盘前面晃”判成敲键了，而那正是最坏的误判方向。
+MAX_KEY_EDGE_MM = 3.0
+
 
 @dataclass(frozen=True)
 class KeyRegion:
@@ -42,7 +51,8 @@ class KeyboardLayout:
 
     def key_at_stable(self, point_mm: tuple[float, float] | None,
                       last_key_id: int | None = None,
-                      hysteresis_mm: float = 3.0) -> int | None:
+                      hysteresis_mm: float = 3.0,
+                      edge_mm: float = 0.0) -> int | None:
         """带滞回的键位命中，专门给“手指落在哪个键”用。
 
         为什么不能直接复用 key_at：
@@ -57,10 +67,28 @@ class KeyboardLayout:
         4. 否则用严格命中的白键；
         5. 完全在键床外 → 只有仍在上一个键的外扩范围内才保持，否则 None。
         这样既不会卡在黑键/白键切换上，又能压住键缝抖动。
+
+        `edge_mm`（**默认 0 = 完全等价于改动前**）是有界的边缘容忍：
+        点落在键床外、但离键床**四个方向都在 `edge_mm` 以内**时，先把点夹回键床
+        （夹到最近的那条边），再走上面 1~5 的规则。
+
+        为什么要“有界”而不是直接把点夹进来：没有上界的话，指尖在画面任何位置都会被
+        投成某个键，等于把“手根本不在琴键上”判成敲键——那是最坏的误判方向。
+        上界取 3mm（见 `MAX_KEY_EDGE_MM`），理由与实测见
+        `docs/NIGHT_SHIFT_20261208.md` §28。
         """
         if point_mm is None:
             return None
         x, y = point_mm
+        limit = max(0.0, float(edge_mm))
+        if limit > 0.0:
+            dx = max(self.left - x, 0.0, x - self.right)
+            dy = max(self.top - y, 0.0, y - self.bottom)
+            if (dx > 0.0 or dy > 0.0) and dx <= limit and dy <= limit:
+                # 右/下边界是开区间（`x < right` / `y < bottom`），夹到边界上会落成“越界”，
+                # 所以退一点点进去，否则右侧出界的点永远救不回来。
+                x = min(max(x, self.left), self.right - 1e-9)
+                y = min(max(y, self.top), self.bottom - 1e-9)
         margin = max(0.0, float(hysteresis_mm))
 
         # 1) 黑键严格命中

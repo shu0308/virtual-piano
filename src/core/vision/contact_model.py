@@ -80,6 +80,19 @@ DEFAULT_THRESHOLD = 0.35
 # 帧宽下限（像素）。理由见模块头第 2 条：本机素材 460×252 裁出的 40×40 覆盖 ≈82mm，
 # 与训练尺度差约 3 倍；低于这个宽度时概率不可信，宁可不推理。
 MIN_FRAME_WIDTH = 460
+# 默认**跳过拇指**（`detector.paper_contact_exclude_fingers`）。
+#
+# 队友原话：“我训练那个模型的时候没训练拇指”——没有拇指样本的网络，对拇指输出的
+# 概率不是“低置信”，而是**没有定义**。把未定义的概率当成否决证据，就是把“模型没见过”
+# 判成“没有接触”，症状正是队友反馈的“拇指彻底不响”。
+#
+# 这一条与"只否决、不判定"的方向一致：排除一只手指 = 对那只手指少一票，判定链路上
+# 它回到 3D 深度口径（本仓库的主口径），不会因此多响一次。
+# 想让拇指也参与否决时，把配置改成 `[]` 或 `["index"]` 这类明确列表。
+DEFAULT_EXCLUDE_FINGERS = ("thumb",)
+# 与 `core.detector_types.FINGERS` 同表（同一顺序：下标 0~4）。这里拷一份是为了让本模块
+# 只依赖 numpy（见模块头“TensorFlow 是可选依赖”那一节：接触层不该顺手把判定层拖进来）。
+FINGER_NAMES = ("thumb", "index", "middle", "ring", "pinky")
 
 # 状态文案（`CameraSnapshot.contact_source` / 诊断页那一行直接显示这三个之一）。
 SOURCE_RULE = "规则"
@@ -179,6 +192,49 @@ def contact_probs(model, image, points) -> list[float]:
 # 接线用的门（开关 + 只加载一次 + 计数）
 # ---------------------------------------------------------------------------
 
+def _as_exclusions(value) -> tuple[str, ...]:
+    """`paper_contact_exclude_fingers` 的容错解析。
+
+    与 `_as_threshold` 同一套路：配置是手改的，写错时退回**默认值**（跳过拇指），
+    而不是悄悄变成“谁都不跳过”——后者会把拇指的误否决又放回来，而那正是要修的东西。
+    区分三种输入：
+    - 缺省（None）：用 `DEFAULT_EXCLUDE_FINGERS`；
+    - 明确给了列表（含空列表 `[]`）：只认其中合法的手指名，空列表就是“一个都不跳”；
+    - 其它（字符串、数字、字典、不可迭代对象）：退回默认值。
+    手指名不合法（拼错）的条目被丢掉而不是整体报错——一只手指拼错不该让整张表失效。
+    """
+    if value is None:
+        return DEFAULT_EXCLUDE_FINGERS
+    if isinstance(value, str):
+        # 单个字符串当“一个手指名”处理而不是“一串字母”，这是现场最可能的写法。
+        value = [value]
+    if isinstance(value, dict):
+        return DEFAULT_EXCLUDE_FINGERS  # 形状写错了（像是从别处抄了字典）
+    try:
+        items = list(value)
+    except TypeError:
+        return DEFAULT_EXCLUDE_FINGERS
+    picked = tuple(str(name).strip().lower() for name in items
+                   if str(name).strip().lower() in FINGER_NAMES)
+    if items and not picked:
+        # 给了内容、却一个合法名字都没有 ⇒ 写错了（拼错/抄错），不是“故意不排除”。
+        # 这两件事必须分开：`[]` 是明确表态，`["thum"]` 是笔误，笔误要退回安全默认值。
+        return DEFAULT_EXCLUDE_FINGERS
+    return picked
+
+
+def _finger_of(event) -> str | None:
+    """事件里的手指名（`TapEvent.finger` 是 0~4 的下标）。取不到返回 None。"""
+    raw = getattr(event, "finger", None)
+    try:
+        index = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if 0 <= index < len(FINGER_NAMES):
+        return FINGER_NAMES[index]
+    return None
+
+
 def _as_threshold(value) -> float:
     """`config/dev.json` 是手改的：阈值写错（字符串、null、越界）时退回默认值而不是崩。
 
@@ -201,19 +257,23 @@ class PaperContactGate:
     与 `ShadowVetoGate` 同一层、同一套路：`should_veto()` 只回答"要不要丢掉这一次
     敲击"，返回 False 时什么都不改变（包括"看不清"的情况）。
 
-    计数按"事件走到哪一步停下"分工，`checked` 恒等于后五项之和：
+    计数按"事件走到哪一步停下"分工，`checked` 恒等于前五项之和：
     - `checked`：走进这一层的事件数（开关关掉时连这个都不加）；
     - `low_res`：帧太窄，没推理就放行；
+    - `excluded`：这根手指在排除列表里（默认就是拇指），不推理、直接放行；
     - `no_finger`：在手部结果里找不到"指尖确实落在事件那个键上"的那根手指；
     - `no_reading`：推理跑了但没拿到概率（裁切失败 / 模型异常）；
     - `ai_checks`：真的拿到了一次概率；
-    - `vetoed`：被 CNN 否决的条数。**不进** `CameraSnapshot.vetoed`（见模块头 ⑤）。
+    - `vetoed`：被 CNN 否决的条数（**`ai_checks` 的子集**，不进上面那条等式）。
+      **不进** `CameraSnapshot.vetoed`（见模块头 ⑤）。
     """
 
     enabled: bool = DEFAULT_ENABLED
     threshold: float = DEFAULT_THRESHOLD
     model_path: Path = field(default_factory=lambda: Path(DEFAULT_MODEL_PATH))
     min_frame_width: int = MIN_FRAME_WIDTH
+    # 不参与否决的手指（默认拇指）：模型没训过的手指，它的概率不是证据。
+    exclude_fingers: tuple[str, ...] = DEFAULT_EXCLUDE_FINGERS
     layout: object | None = None
     model: object | None = None
     # `status` 是加载结果的中文说明（成功也有一句"已加载 …"），`attempts` 只可能是 0 或 1。
@@ -221,6 +281,7 @@ class PaperContactGate:
     attempts: int = 0
     checked: int = 0
     low_res: int = 0
+    excluded: int = 0
     no_finger: int = 0
     no_reading: int = 0
     ai_checks: int = 0
@@ -238,6 +299,8 @@ class PaperContactGate:
         gate = cls(
             enabled=bool(detector.get("paper_contact_ai", DEFAULT_ENABLED)),
             threshold=_as_threshold(detector.get("paper_contact_threshold")),
+            exclude_fingers=_as_exclusions(
+                detector.get("paper_contact_exclude_fingers")),
             layout=layout,
         )
         gate.ensure_loaded()
@@ -272,6 +335,7 @@ class PaperContactGate:
         """
         self.checked = 0
         self.low_res = 0
+        self.excluded = 0
         self.no_finger = 0
         self.no_reading = 0
         self.ai_checks = 0
@@ -285,15 +349,21 @@ class PaperContactGate:
                     layout=None) -> bool:
         """这一次敲击该不该因为"接触概率太低"被丢掉（True = 丢掉）。
 
-        顺序就是优先级：开关 → 模型可用 → 分辨率 → 认手 → 推理 → 阈值。
+        顺序就是优先级：开关 → 模型可用 → **逐指排除** → 分辨率 → 认手 → 推理 → 阈值。
         前几步任何一步不满足都直接 False，**且不会调用模型**（开关关掉时连
         `contact_probs` 都不该被碰一次，`tests/test_contact_model.py` 用 spy 钉住）。
+
+        排除放在分辨率之前：它是“这根手指根本没有证据”的**定性**判断，与这一帧多大、
+        裁不裁得出来无关；放在最前面也不会白花 `locate_finger` 的几何计算。
         """
         if not self.enabled:
             return False
         if self.ensure_loaded() is None:
             return False  # 加载失败过：这层永远沉默，判定链路照旧
         self.checked += 1
+        if _finger_of(event) in self.exclude_fingers:
+            self.excluded += 1
+            return False  # 模型没训过这根手指：它的概率不是证据，放行
         if int(width) < int(self.min_frame_width):
             self.low_res += 1
             return False  # 尺度不对：概率不可信（模块头第 2 条），放行
@@ -328,7 +398,8 @@ class PaperContactGate:
 
 
 __all__ = [
-    "CROP_SIZE", "DEFAULT_ENABLED", "DEFAULT_MODEL_PATH", "DEFAULT_THRESHOLD",
-    "MIN_FRAME_WIDTH", "PaperContactGate", "SOURCE_AI", "SOURCE_AI_UNAVAILABLE",
-    "SOURCE_RULE", "contact_probs", "load_contact_model",
+    "CROP_SIZE", "DEFAULT_ENABLED", "DEFAULT_EXCLUDE_FINGERS", "DEFAULT_MODEL_PATH",
+    "DEFAULT_THRESHOLD", "FINGER_NAMES", "MIN_FRAME_WIDTH", "PaperContactGate",
+    "SOURCE_AI", "SOURCE_AI_UNAVAILABLE", "SOURCE_RULE", "contact_probs",
+    "load_contact_model",
 ]

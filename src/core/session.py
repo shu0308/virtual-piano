@@ -4,7 +4,7 @@ from dataclasses import fields, replace
 
 import numpy as np
 
-from src.app.keyboard import KeyboardLayout
+from src.app.keyboard import MAX_KEY_EDGE_MM, KeyboardLayout
 from src.core.config import DETECTOR_CONFIG, DetectorConfig
 from src.core.detector_types import FINGERS, TIP_INDEX, Hand, HandFrame, Landmark
 from src.core.judge.rules import Judge
@@ -18,12 +18,32 @@ from src.core.vision.half_keyboard import band_from_meta
 _TIP_NAMES = {index: finger for finger, index in TIP_INDEX.items()}
 
 
+def _clamp_edge(value) -> float:
+    """`vision.key_edge_mm` 是手改的：坏值退回 0（=改动前的行为），上限 `MAX_KEY_EDGE_MM`。
+
+    配置是系统边界，写错（字符串、null、负数、nan）不该让启动失败；但也不能照单全收——
+    容忍开得太大等于“手在键盘前面也响”，所以上界在这里硬夹一次。
+    """
+    try:
+        edge = float(value if value is not None else 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(edge) or edge <= 0.0:
+        return 0.0
+    return min(edge, MAX_KEY_EDGE_MM)
+
+
 class PianoSession:
     def __init__(self, config, synth, track, calibration):
         self.synth = synth
         self.calibration = calibration
         self.layout = KeyboardLayout(config["keyboard_paper"])
         self.hysteresis_mm = float(config.get("vision", {}).get("key_hysteresis_mm", 3.0))
+        # 键床边缘容忍（`vision.key_edge_mm`）：指尖差一点点出界时夹回最近的键。
+        # 默认 0 = 完全等价于改动前（`key_at_stable` 的边界行为逐位不变）。
+        # 上界 `MAX_KEY_EDGE_MM` 见 `src/app/keyboard.py`：3mm 是“1/8 键宽、
+        # 有实测支撑、不会把手在键盘前的晃动画成敲键”的那条线。
+        self.key_edge_mm = _clamp_edge(config.get("vision", {}).get("key_edge_mm", 0.0))
         # 配置里可以覆盖敲击检测参数，方便现场调阈值而不用改代码。
         # 只接受 DetectorConfig 真正有的字段，防止 config 里多余的键导致崩溃。
         valid_fields = {item.name for item in fields(DetectorConfig)}
@@ -257,5 +277,6 @@ class PianoSession:
             if not (y0 <= point[1] <= y1):
                 return None
         return self.layout.key_at_stable(
-            point, last_key_id=last_key, hysteresis_mm=self.hysteresis_mm
+            point, last_key_id=last_key, hysteresis_mm=self.hysteresis_mm,
+            edge_mm=self.key_edge_mm,
         )

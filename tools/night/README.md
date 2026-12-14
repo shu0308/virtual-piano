@@ -220,6 +220,34 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 时间基是**按视频 pts 推进的假时钟**（`AudioClock` 被 tick 出来，不开声卡），
 合成器是只记账不发声的替身。计数类字段跑两次逐位相同；`timing` 段逐次不同（测的是机器负载）。
 
+## `thumb_study.py` 的口径（数字进报告前先看这段）
+
+第 31 轮（拇指专项）的测量脚本。默认跑 `_output` 里最大的那份 `taps_*.mp4`，
+写 `_output/thumb_study.json`：
+
+```powershell
+& $py -X utf8 -m tools.night.thumb_study                          # 真实录屏 + 合成场景
+& $py -X utf8 -m tools.night.thumb_study --thumb-gain 2.3 --no-synthetic --out _output\thumb_gain_ab
+& $py -X utf8 -m tools.night.thumb_study --max-frames 300          # 先看形状（快）
+```
+
+| 指标 | 定义 |
+| --- | --- |
+| 完整会话管线 | `HandTracker` → `VisionSmoother` → `PianoSession`（标定/单应性/键位滞回/3D 深度/状态机/判定/发声调用），与 `offline_eval.py` 同一套，不发一声、不点摄像头 |
+| 事件 | `PianoSession.process()` 真正返回的事件（会走到发声那一份） |
+| 按压尝试 | 拦检测器的 `_finish_press` / `_abort`（签名与返回值原样透传，只观察），**含被拒收与放弃的**——只看事件数会漏掉"动了但不响"的那部分 |
+| 丢弃原因 | 接管检测器的 `_log` 按关键字归类（`没落在键上` / `键稳定性` / `同键冷却` / `时长不合` / `帧数不足` / `可信度低` / `横向漂移` / `按住超时` / `连续丢失`）。"没落在键上"= `_finish_press` 里那条"整次按压都没落在键上" |
+| `peak_mm` | 每次按压的最大深度，**相对该指自己的静止基线**（就是判定用的那个量），不是解剖位 |
+| `anatomical_mm` | `dot(tip−MCP, 掌面法向)` 的绝对值。它主要反映"这根手指平时就蜷多少"，**不能**拿来比"谁按得更深" |
+| `excursion_mm` | 行程代理：解剖位减去自己最近 60 帧（2 秒）的"最抬起值"。与检测器"抬起当基线"同一套约定，但没有事件的指头也能看这一组 |
+| 键床外 | 指尖的**桌面毫米坐标**落在 `keybed_mm` 矩形外；同时记四个方向与"到矩形的最近距离"。`thumb_snap_keys` 是"夹回最近边缘会归到哪个键" |
+| `edge_mm`（按压行里） | 这一次按压**结算那一帧**指尖到键床的距离。用它回答"边缘容忍开 2mm 能不能救回来"，而不是拿全片帧数猜 |
+| 合成场景 | `thumb_tap_frames` 造"拇指敲某个键"的序列（落点对齐的是**桌面毫米坐标**，因为单应性假设点在纸面上）；`synthetic_matrix` 一次只动一个自变量（落点 / 增益 / 边缘容忍） |
+
+只读 `config/dev.json`、`src/`、`tools/night/tilt_model.py` 与一段已有录屏：
+不接摄像头、不开麦克风、不写帧到磁盘。实测（本机）整片 915 帧约 **25s**（含解释器启动），
+合成场景六行 **0.53s**。
+
 ## 一条容易踩的坑（写在这里免得再踩）
 
 合成相机的 target 参数必须对准**纸面中心**。早先默认 target 在原点，纸偏在画面一角，

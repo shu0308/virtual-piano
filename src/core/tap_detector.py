@@ -34,8 +34,13 @@ from .detector_types import (  # 公共数据类型
 )
 
 
-class _State(str, Enum):  # 跟踪器状态
-    """单个指尖的状态。"""
+# 逐指深度增益的合理区间（见 `TapDetector._parse_finger_gain`）：0.2 以下等于
+# “这根手指永不发声”，5 以上会把 0.6mm 的抖动放大成一次越阈。区间外的配置项被丢弃。
+MIN_FINGER_GAIN = 0.2
+MAX_FINGER_GAIN = 5.0
+
+
+class _State(str, Enum):  # 跟踪器状态    """单个指尖的状态。"""
 
     IDLE = "idle"  # 空闲：等待下一次“按下”
     PRESSING = "pressing"  # 按压中：已经越过进入阈值，等待回弹
@@ -107,12 +112,51 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         # 图像口径的几何增益：mm/单位乘上它（=tan(相机仰角)），用于把“纸面投影位移”
         # 换算回垂直下落。1.0 表示不校正（改动前的行为）。
         self.image_depth_gain: float = 1.0
+        # 逐指深度增益（`detector.finger_gain`，缺省空 = 五指全 1.0）。只乘进**判定用的
+        # 深度**（进而带出速度），不动阈值本身，也不动图像口径的 scale 与“抬起”判据。
+        self._finger_gain: dict[str, float] = self._parse_finger_gain(
+            getattr(config, "finger_gain", None))
         self._trackers: dict[tuple[str, str], _Tracker] = {}  # 每个 (手, 手指) 一个跟踪器
         self._last_tap_time: dict[int, float] = {}  # 每个琴键最近一次敲击的按下时刻，用于去抖
 
     # ------------------------------------------------------------------
     # 对外接口
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_finger_gain(raw) -> dict[str, float]:
+        """把配置里的 `finger_gain` 洗成 {手指: 增益}。
+
+        配置是手改的（JSON），所以这里只做**边界**校验：未知手指名、非数字、
+        非有限值、小于 `MIN_FINGER_GAIN` 或大于 `MAX_FINGER_GAIN` 的条目一律丢掉
+        （丢掉 = 该指退回 1.0），而不是抛异常把启动带走。
+        上下界不是审美：增益直接乘在毫米深度上，0 会让该指永远敲不响，
+        10 会把 0.6mm 的抖动放大成一次越阈。1.0 之外的取值都算“改判定”，
+        必须落在一个还能解释的区间里。
+        """
+        if not raw:
+            return {}
+        try:
+            items = dict(raw).items()
+        except (TypeError, ValueError):  # 配置写成了字符串/列表
+            return {}
+        out: dict[str, float] = {}
+        for finger, value in items:
+            if finger not in FINGERS:
+                continue
+            try:
+                gain = float(value)
+            except (TypeError, ValueError):
+                continue
+            if not isfinite(gain) or not (MIN_FINGER_GAIN <= gain <= MAX_FINGER_GAIN):
+                continue
+            if gain != 1.0:  # 1.0 是“没有这一项”，不占字典（乘 1.0 也是精确运算）
+                out[str(finger)] = gain
+        return out
+
+    def _gain_for(self, finger: str) -> float:
+        """某根手指的深度增益（没有配置项时是 1.0）。"""
+        return self._finger_gain.get(finger, 1.0)
 
     def process(self, frame: HandFrame) -> list[TapEvent]:  # 处理一帧，返回本帧新产生的敲击
         """处理一帧手部数据，返回本帧产生的新敲击事件（可能为空）。"""
@@ -284,10 +328,14 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             tracker.rest_y = raw  # 先用当前值占位，预热期会继续修正
         # 深度换算成毫米：world 口径已经是毫米（scale=1）；image 口径要按指尖
         # 所在位置把归一化 y 换算成毫米（近处/远处灵敏度不同）。
-        depth = (raw - tracker.rest_y) * scale  # 正值表示比静止位置更靠下（按下方向）
+        # `gain` 是逐指增益（缺省 1.0）：只乘在判定用的深度上，`scale` 本身不动，
+        # 所以下面“抬得比基线高”的判据不受它影响。
+        gain = self._gain_for(tracker.finger)
+        depth = (raw - tracker.rest_y) * scale * gain  # 正值表示比静止位置更靠下（按下方向）
         velocity = self._velocity(tracker, now, depth, valid)  # 计算平滑后的纵向速度
         if tracker.state is _State.IDLE:  # 空闲状态：寻找“按下开始”
-            event = self._handle_idle(tracker, now, tip, raw, depth, velocity, valid, scale)  # 空闲态处理
+            event = self._handle_idle(tracker, now, tip, raw, depth, velocity, valid, scale,
+                                      gain)  # 空闲态处理
         else:  # 按压中：寻找“回弹结束”或“判定为滑音”
             event = self._handle_pressing(tracker, now, tip, depth, velocity, valid)  # 按压态处理
         if not valid:  # 无效样本不更新插值/速度历史
@@ -321,7 +369,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             scale = 400.0
         return float(tip.y), scale * float(self.image_depth_gain), "image"
 
-    def _handle_idle(self, tracker: _Tracker, now: float, tip: Landmark, raw: float, depth: float, velocity: float, valid: bool, scale: float) -> TapEvent | None:  # 空闲态逻辑
+    def _handle_idle(self, tracker: _Tracker, now: float, tip: Landmark, raw: float, depth: float, velocity: float, valid: bool, scale: float, gain: float = 1.0) -> TapEvent | None:  # 空闲态逻辑
         """空闲态：更新基线，并在满足条件时进入按压态。"""
         cfg = self._config  # 参数别名
         if tracker.rest_y is None:  # 理论防御：基线还没建立
@@ -341,12 +389,14 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         # 基线要能跟手整体上下移动，但必须“上快下慢”：
         # - 手指抬得比基线还高（> baseline_lift_mm）：说明基线估计偏低，快速跟上去；
         # - 手指在基线附近/略低：慢慢跟，避免把真正的下压当成基线漂移吃掉。
+        # 这里**不乘**逐指增益：`baseline_lift_mm` 描述的是“抬起来多少毫米”，
+        # 与判定口径无关；乘上增益会让拇指的“抬起快跟”阈值被 2.3 倍地收紧。
         lift_mm = (tracker.rest_y - raw) * scale
         if lift_mm > cfg.baseline_lift_mm:
             tracker.rest_y += cfg.baseline_fast_alpha * (raw - tracker.rest_y)
         elif depth < cfg.press_depth_enter * 0.5:
             tracker.rest_y += cfg.baseline_alpha * (raw - tracker.rest_y)
-        depth = (raw - tracker.rest_y) * scale  # 基线变化后按毫米重算深度
+        depth = (raw - tracker.rest_y) * scale * gain  # 基线变化后按毫米重算深度
         if now < tracker.cooldown_until:  # 仍处于丢弃后的冷却期
             return None  # 暂不接受新按压
         if tracker.prev_depth is None:  # 没有相邻的上一帧观测

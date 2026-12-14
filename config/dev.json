@@ -60,6 +60,7 @@
     "thumb_y_beta": 30.0,
     "thumb_median_window": 1,
     "key_hysteresis_mm": 3.0,
+    "key_edge_mm": 0.0,
     "calibrate_frames": 10,
     "calibrate_timeout_s": 2.0,
     "world_depth_smoothing": 0.55,
@@ -110,7 +111,11 @@
     "shadow_veto": true,
     "shadow_veto_live_only": false,
     "paper_contact_ai": false,
-    "paper_contact_threshold": 0.35
+    "paper_contact_threshold": 0.35,
+    "paper_contact_exclude_fingers": [
+      "thumb"
+    ],
+    "finger_gain": {}
   },
   "keyboard_paper": {
     "page_mm": [

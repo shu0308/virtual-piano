@@ -11,7 +11,7 @@
 
 from __future__ import annotations  # 延迟解析类型注解
 
-from dataclasses import dataclass  # 用数据类声明不可变配置
+from dataclasses import dataclass, field  # 用数据类声明不可变配置
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +74,20 @@ class DetectorConfig:  # 敲击检测器参数
     velocity_smoothing: float = 0.45  # 纵向速度的一阶低通系数，越大越平滑
     frame_dt_hint: float = FRAME_DT  # 首帧没有上一帧时用于估速的默认帧间隔
     confidence_threshold: float = 0.30  # 综合可信度低于该值的敲击事件直接丢弃
+    # 逐指深度增益：`{"thumb": 2.3}` 表示判定用的下压深度乘 2.3（只影响判定，
+    # 不改 `press_depth_enter/exit` 与 `min_down_velocity` 的默认值）。
+    #
+    # 缺省空字典 = 五指全 1.0，**行为与没有这一项时逐位相同**（乘 1.0 在 IEEE754 下
+    # 是精确运算，`tests/test_thumb.py` 用 struct 逐位比对钉住这条）。
+    # 为什么需要它：`depth.py` 量的是“指尖沿**掌面法向**低于自己 MCP 的距离”，
+    # 而拇指的屈曲方向与掌面法向不共面（拇指在掌面外旋），同一个真实下落只能换到
+    # 一部分深度。量出来的比值见 `docs/NIGHT_SHIFT_20261208.md` §28：
+    # 真机录屏（`_output/thumb_study.json`）拇指峰值深度 p50 = 16.40mm，
+    # 食指 36.34mm、中指 38.05mm（2.27 倍）；几何模型给同向结论（2.31 倍）。
+    # 默认**不开启**：本仓库的红线是“未在真机验证过的判定默认关”，
+    # 且这段录屏上拇指的 61/66 次按压是被键位几何丢掉的、不是被深度阈值丢掉的
+    # （阈值 6mm 而拇指峰值 p50 16.40mm），把增益当默认值改的是没被测到的那一段。
+    finger_gain: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
