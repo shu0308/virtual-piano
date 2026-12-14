@@ -348,10 +348,11 @@ class DiagnosticsPage:
 
     def layout(self, *, camera_text: str, width: int, height: int,
                settings: tuple[str, str] = (), settings_note: str = "",
-               contact_text: str = "", mic_text: str = "") -> tuple[Line, ...]:
+               contact_text: str = "", mic_text: str = "",
+               quality_text: str = "") -> tuple[Line, ...]:
         key = (self.runner.checks, self.runner.environment, self.runner.running,
                self.runner.elapsed_s, self.runner.error, camera_text, width, height,
-               tuple(settings), settings_note, contact_text, mic_text)
+               tuple(settings), settings_note, contact_text, mic_text, quality_text)
         if key != self._layout_key:
             self._layout_key = key
             self._layout = build_layout(
@@ -360,7 +361,7 @@ class DiagnosticsPage:
                 error=self.runner.error, camera_text=camera_text,
                 width=width, height=height, settings=settings,
                 settings_note=settings_note, contact_text=contact_text,
-                mic_text=mic_text)
+                mic_text=mic_text, quality_text=quality_text)
         return self._layout
 
 
@@ -402,11 +403,26 @@ def _mic_color(text: str) -> tuple[int, int, int]:
     return WHITE
 
 
+# 标定质量那一行的读法：良好=蓝（与诊断页“有结果”同一个“正常”色）、
+# 未知=灰（没标定过，不是故障）、其余三档=黄（提醒该重标/补角标，但不判失败）。
+QUALITY_BAD = ("可用", "有风险", "仅半边")
+
+
+def _quality_color(text: str) -> tuple[int, int, int]:
+    """标定质量读数该用什么颜色（只看档名，不看数字）。"""
+    if text.startswith(QUALITY_BAD):
+        return HOVER
+    if text.startswith("未知"):
+        return MUTED
+    return TAP
+
+
 def build_layout(environment: Environment | None, checks: tuple[Check, ...], *,
                  running: bool, camera_text: str, width: int, height: int,
                  elapsed_s: float | None = None, error: str = "",
                  settings: tuple[str, str] = (), settings_note: str = "",
-                 contact_text: str = "", mic_text: str = "") -> tuple[Line, ...]:
+                 contact_text: str = "", mic_text: str = "",
+                 quality_text: str = "") -> tuple[Line, ...]:
     """整页的排版。纯函数：同输入同输出，测试不用起窗口也能断言每行的位置与颜色。
 
     纵向是从上往下累加的游标（`y`），因为自检项可能折成两行，总高度事先不可知；
@@ -424,6 +440,12 @@ def build_layout(environment: Environment | None, checks: tuple[Check, ...], *,
     "摄像头（实时）"那条读数的右面：整页纵向只剩约 4px 余量（自检表已经压到
     `TABLE_MAX_Y`，再加一行就会把最后一项挤成"另有 N 项"），而这两路都是
     "现场输入通不通"的读数，同一行反而更好对照。不传就一行都不加。
+
+    `quality_text` 是第 15 轮的"标定质量"分级读数（`良好（p95 0.79mm，4 个角标）`）。
+    它**自己占一行**（紧跟"摄像头（实时）"之后）：这一条要跟上面的摄像头读数对着看
+    （标定是这一路输入的质量），而且它带两个数字，挤进右半截会被 `elide` 截掉。
+    代价是自检表少画一行——这是有意的取舍：自检永远能从 `--selfcheck` 重跑，
+    现场"该不该重标"却只有这一屏能说清。不传就整段不画，与接线前逐字一致。
     """
     right = width - MARGIN
     lines: list[Line] = []
@@ -473,6 +495,14 @@ def build_layout(environment: Environment | None, checks: tuple[Check, ...], *,
         after = MARGIN + 320 + text_width(camera_text, .5) + 24
         add(elide(mic_text, .5, right - after), after, y, .5, _mic_color(mic_text))
     y += ROW_STEP
+    if quality_text:
+        # 第 15 轮：标定质量分级。自己占一行（要带 p95 与角标数两个数字，挤右半截会被截断），
+        # 颜色沿用本页读法：良好=蓝、黄=该动手、灰=还不知道（没标定过）。
+        add("标定质量（角标数 + 残差 p95）", MARGIN, y, .5, MUTED)
+        column = right - MARGIN - 320
+        add(elide(quality_text, .5, column), MARGIN + 320, y, .5,
+            _quality_color(quality_text))
+        y += ROW_STEP
     if contact_text:
         # P3：触键策略。灰标签 + 白值，与上面几行同一套读法；降级时值用 MUTED，
         # 让"AI 不可用"看起来是"这台机器没开这条链路"而不是"出错了"。

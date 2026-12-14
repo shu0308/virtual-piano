@@ -26,6 +26,7 @@ from src.core.vision import (
     CameraCapture, CameraOpenError, HandTracker, VisionSmoother, detect_markers,
 )
 from src.core.vision.contact_model import PaperContactGate
+from src.core.vision.quality_grade import grade_from_calibration
 from src.core.vision.shadow_veto import ShadowVetoGate
 
 BPM = 72
@@ -258,6 +259,13 @@ class CameraSnapshot:
     # 标定质量读数：残差（毫米）与相机仰角（度），给状态带做诊断。
     reproj_mm: float | None = None
     elevation_deg: float | None = None
+    # 标定质量分级（第 15 轮）：`good`/`usable`/`risky`/`poor`，空串表示这一份快照
+    # 没有分级（未标定、或老调用点）。状态带据此把"已标定"换成一句可操作的话，
+    # 诊断页用它拼"标定质量：xxx（p95 Ymm，N 个角标）"。**只提示、不阻塞**：
+    # 能不能弹仍然只看 `calibrated`，分级不改任何判定（见 vision/quality_grade.py）。
+    calib_grade: str = ""
+    calib_p95_mm: float | None = None
+    calib_markers: int = 0
     # 3D 深度口径的实际使用率（used/world_present）。None 表示“没有可显示的读数”：
     # 还没有手进入过门控、或读数已过期（手离开画面超过 stale_after_s）。界面显示“3D —”，
     # 与 0%（有数据但全被拒了）分开。
@@ -793,6 +801,9 @@ class CameraPlay:
             else:
                 preview = fit_preview(cv2, overlay)
                 preview = _preview_notice(cv2, preview, message)
+            # 标定质量分级（第 15 轮）：只在有标定时算一次。它**只进显示**，
+            # 不参与任何判定，也不影响 `calibrated`——分级说"该做什么"，不负责拦人。
+            grade = grade_from_calibration(calibration) if calibration is not None else None
             self.snapshot = CameraSnapshot(
                 message, preview, calibration is not None,
                 tap, chart, elapsed, stats, feedback, finished, fps,
@@ -802,6 +813,9 @@ class CameraPlay:
                 reproj_mm=(float(calibration.reproj_err_mm) if calibration else None),
                 elevation_deg=(float(calibration.plane_elevation_deg())
                                if calibration else None),
+                calib_grade=(grade.grade if grade is not None else ""),
+                calib_p95_mm=(grade.p95_mm if grade is not None else None),
+                calib_markers=(grade.n_markers if grade is not None else 0),
                 world_use_rate=world_use_rate,
                 hand_age_s=hand_age_s, since_last_tap_s=since_last_tap_s,
                 vetoed=self.veto.vetoed,

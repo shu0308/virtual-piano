@@ -31,6 +31,9 @@ from src.app.teaching import TeachingRound, teaching_frame
 from src.core import user_settings
 from src.core.latency import BeatAlignment, OffsetEstimate, format_estimate
 from src.core.types import TapEvent
+from src.core.vision.quality_grade import (
+    BAND_TEXTS, GOOD, POOR, RISKY, USABLE, CalibrationGrade,
+)
 
 # 舞台加高到 1024：摄像头预览加到 684×380 后，练习页仍能完整放下
 # “成绩条 + 键盘 + 预览”，上下留白也保持对称，不溢出、不遮挡。
@@ -126,6 +129,13 @@ HINT_COLORS = {"info": HOVER, "warn": TAP}
 HINT_NO_HAND = "把手抬到镜头前，距纸面 20~40cm"
 HINT_HAND_LOST = "手离开画面了，把双手放回琴键上方"
 HINT_LOW_3D = "3D 跟踪不稳，把手掌摊平正对镜头"
+
+# --- 标定质量分级（第 15 轮）--------------------------------------------------
+# 状态带上把“标定残差 x.xxmm”这一个数字换成一句可操作的话（见 quality_grade.py）：
+# 残差小 ≠ 不会错键，用户看着 2.4mm 无从判断该重标还是换机位。
+# 颜色沿用本文件既有读法：良好=TAP（与“纸键运行中”同一个“正常”色）；
+# 其余三档=HOVER（与“3D 使用率偏低”同一个黄灯色，提醒但不判失败）。
+GRADE_COLORS = {GOOD: TAP, USABLE: HOVER, RISKY: HOVER, POOR: HOVER}
 
 # --- 练习页的“对齐节拍” -----------------------------------------------------
 # 判定器用的 offset_ms 原来是手工填的，而真实系统偏差（帧量化 + 平滑滞后 +
@@ -290,6 +300,17 @@ def _beats_per_bar(value) -> int:
     ——换曲时由 `apply_song_meter` 覆盖。
     """
     return beats_per_bar_of(value)
+
+
+def grade_band_text(snapshot) -> str:
+    """状态带上那一段标定质量短串；没有分级（未标定 / 老快照）时返回空串。
+
+    纯函数：只看快照上的 `calib_grade`，不读 self，所以能脱离渲染直接断言文案
+    （无头像素里读不出中文）。返回空串时调用方继续显示原来的“标定残差 x.xxmm”，
+    这样接线前后的老快照渲染逐字一致。
+    """
+    grade = str(getattr(snapshot, "calib_grade", "") or "")
+    return BAND_TEXTS.get(grade, "") if grade else ""
 
 
 def factory_settings(config: dict | None = None) -> dict:
@@ -795,6 +816,24 @@ class GameView:
         status = str(getattr(snapshot, "mic_status", "") or "")
         return f"麦克风辅助 {status}" if status else "麦克风辅助 未启动（摄像头未开启）"
 
+    def quality_text(self) -> str:
+        """诊断页里的"标定质量"读数：`良好（p95 0.79mm，4 个角标）`。
+
+        只读**已经标定过**的相机快照（`CameraSnapshot.calib_grade` 等三项），从不为了
+        显示去标一次；没标定（或那一份快照还没跑到第一帧）就返回空串，整行不画——
+        没标定时这一行只会写"未知"，白占一行版面。
+        """
+        camera = self.camera
+        snapshot = getattr(camera, "snapshot", None) if camera is not None else None
+        grade = str(getattr(snapshot, "calib_grade", "") or "")
+        if not grade:
+            return ""
+        return CalibrationGrade(
+            grade,
+            int(getattr(snapshot, "calib_markers", 0) or 0),
+            getattr(snapshot, "calib_p95_mm", None),
+        ).detail_text
+
     def diagnostics_frame(self):
         """诊断页的一帧：先非阻塞地收一次后台结果，再照着排版画。
 
@@ -808,7 +847,8 @@ class GameView:
                                           settings=self.settings_summary(),
                                           settings_note=self.settings_note,
                                           contact_text=self.contact_text(),
-                                          mic_text=self.mic_text()):
+                                          mic_text=self.mic_text(),
+                                          quality_text=self.quality_text()):
             put_text(stage, line.text, line.x, line.baseline, line.size, line.color,
                      line.thickness, serif=line.serif)
         self.draw_button(stage, HOME_BUTTON, "返回主页")
@@ -1170,7 +1210,14 @@ class GameView:
             detail.append((f"下压 {snapshot.depth_mm:.1f}mm（{channel}）", None))
         if snapshot.fps:
             detail.append((f"{snapshot.fps:.0f}fps", None))
-        if snapshot.reproj_mm is not None:
+        grade_text = grade_band_text(snapshot)
+        if grade_text:
+            # 第 15 轮：把"标定残差 0.36mm"这一个数字换成一句可操作的话。
+            # 换而不是加，是因为状态带 684px 已经只剩 22px 余量（最满的一屏 520px）；
+            # 这两条说的是同一件事（这次标定靠不靠谱），留旧的数字反而会误导——
+            # 残差小不等于不会错键（同侧两角 p95 0.41mm 却成片错，见 quality_grade.py）。
+            detail.append((grade_text, GRADE_COLORS.get(snapshot.calib_grade, None)))
+        elif snapshot.reproj_mm is not None:
             detail.append((f"标定残差 {snapshot.reproj_mm:.2f}mm", None))
         # 3D 深度口径的**实际**使用率：门控拒掉就用不上世界坐标，会静默退回图像口径。
         # 低于 60% 说明这局大半时间在走图像口径，用 HOVER 色提醒（不是故障灯，是黄灯）。
@@ -1183,9 +1230,10 @@ class GameView:
             detail.append(("3D —", None))
         else:
             detail.append((f"3D {rate:.0%}", HOVER if rate < 0.60 else None))
-        if snapshot.restricted_band:
+        if snapshot.restricted_band and getattr(snapshot, "calib_grade", "") != POOR:
             # 宽度预算紧（含 3D 使用率后最坏情况只剩几 px），这里只留短标签：
             # “只认靠角标的一半”的完整解释由标定提示语给出（camera_play 的 message）。
+            # `poor` 档的短串已经写着“仅半边”，同一件事不再说第二遍。
             detail.append(("半键盘", None))
         # 阴影否决层丢掉了多少次敲击（P2）。只在真的有否决时出现：0 的时候占位会挤掉
         # 上面几条更该看的读数；一旦出现就说明"你听见的音比判定器记的少"，
