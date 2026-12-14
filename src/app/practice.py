@@ -176,9 +176,11 @@ def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcut
         return result_frame(renderer, trial)
 
     score = len(trial.song.pitches)
+    # footer=False：练习页的摄像头预览紧贴键盘正下方，键盘下方的进度线/
+    # 提示文字不画，避免被预览盖住；进度改由上方成绩条体现。
     frame = renderer.frame(
         trial.score, score, active_key, hovered_key, tap_level,
-        mode="看谱练习", shortcuts=shortcuts,
+        mode="看谱练习", shortcuts=shortcuts, footer=False,
     )
     draw_score_counter(frame, renderer.right, trial.score, score, score_age)
     band = np.full((SCORE_HEIGHT, frame.shape[1], 3), APP_BACKGROUND, dtype=np.uint8)

@@ -15,20 +15,24 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from src.app.backdrop import PianoBackdrop
-from src.app.camera_play import CameraPlay
+from src.app.camera_play import CAMERA_PREVIEW_SIZE, PREVIEW_SIDE_PX, CameraPlay
 from src.app.practice import SCORE_HEIGHT, SONGS, PracticeRound, practice_frame
 from src.app.render import (
-    APP_BACKGROUND, DIVIDER, HEIGHT, HOVER, MUTED, SURFACE, TAP, WHITE, WIDTH, put_text,
+    APP_BACKGROUND, DIVIDER, HOVER, MUTED, SURFACE, TAP, WHITE, WIDTH, put_text,
 )
 from src.app.sound import PianoSound
 from src.app.teaching import TeachingRound, teaching_frame
 from src.core.types import TapEvent
 
-STAGE_WIDTH, STAGE_HEIGHT = 1120, 820
+# 舞台加高到 1024：摄像头预览加到 684×405（键床上下各多留 65mm 显示手背）后，
+# 练习页仍能完整放下
+# “成绩条 + 键盘 + 预览”，上下留白也保持对称，不溢出、不遮挡。
+STAGE_WIDTH, STAGE_HEIGHT = 1120, 1024
 PANEL_X = (STAGE_WIDTH - WIDTH) // 2
-TEACH_BUTTON = (72, 294, 464, 376)
-PLAY_BUTTON = (72, 388, 464, 470)
-FREE_BUTTON = (72, 482, 464, 564)
+# 主页在 1024 高的舞台上重新垂直居中（原设计按 820 高排版），上下留白对称。
+TEACH_BUTTON = (72, 434, 464, 516)
+PLAY_BUTTON = (72, 528, 464, 610)
+FREE_BUTTON = (72, 622, 464, 704)
 CAMERA_BUTTON = (965, 94, 1093, 141)
 CALIBRATE_BUTTON = (965, 149, 1093, 196)
 DEVICE_BUTTON = (965, 204, 1093, 251)
@@ -36,9 +40,12 @@ PLAY_PAGES = ("free", "practice", "teaching")
 HOME_BUTTON = (20, 35, 148, 82)
 ROUND_BUTTON = (965, 35, 1093, 82)
 SKIP_BUTTON = (20, 94, 148, 141)
-SONG_BUTTONS = tuple((72 + (i % 2) * 500, 260 + (i // 2) * 112,
-                      548 + (i % 2) * 500, 357 + (i // 2) * 112) for i in range(len(SONGS)))
+SONG_BUTTONS = tuple((72 + (i % 2) * 500, 350 + (i // 2) * 112,
+                      548 + (i % 2) * 500, 447 + (i // 2) * 112) for i in range(len(SONGS)))
 FLASH_SECONDS = .26
+# 摄像头画面放在键盘正下方：高度取预览画布高度；宽度还包含左右手部活动边距。
+CAMERA_PREVIEW_GAP = 10
+CAMERA_PREVIEW_HEIGHT = CAMERA_PREVIEW_SIZE[1]
 PRESSED_SCALE = .94
 SPRING_STIFFNESS = 260
 SPRING_DAMPING = 12
@@ -151,6 +158,7 @@ class GameView:
         self.camera_index = 0
         self.camera_error = ''
         self.flash_at = 0.0
+        self.debug_taps = False  # 由 run_game 按 config.debug_taps 打开链路日志
         self.background = np.full((STAGE_HEIGHT, STAGE_WIDTH, 3), APP_BACKGROUND, dtype=np.uint8)
 
     def button_scale(self, bounds):
@@ -164,8 +172,8 @@ class GameView:
     def home(self, width=STAGE_WIDTH, height=STAGE_HEIGHT):
         frame = np.full((height, width, 3), APP_BACKGROUND, dtype=np.uint8)
         sx, sy = width / STAGE_WIDTH, height / STAGE_HEIGHT
-        put_text(frame, "虚拟钢琴", round(72 * sx), round(230 * sy), 2.95 * sy, WHITE, serif=True)
-        rounded_fill(frame, (round(60 * sx), round(282 * sy), round(476 * sx), round(576 * sy)),
+        put_text(frame, "虚拟钢琴", round(72 * sx), round(370 * sy), 2.95 * sy, WHITE, serif=True)
+        rounded_fill(frame, (round(60 * sx), round(422 * sy), round(476 * sx), round(716 * sy)),
                      max(1, round(18 * sy)), MENU_SURFACE)
         for index, (bounds, title, detail) in enumerate((
             (TEACH_BUTTON, "跟灯教学", "按亮起的琴键练习旋律"),
@@ -195,7 +203,7 @@ class GameView:
                                           (arrow_x - dx, arrow_y + dy)])],
                           False, color, 1, cv2.LINE_AA)
         if self.sound.error:
-            put_text(frame, "音频输出不可用，请检查扬声器。", round(72 * sx), round(746 * sy), .58 * sy, TAP)
+            put_text(frame, "音频输出不可用，请检查扬声器。", round(72 * sx), round(886 * sy), .58 * sy, TAP)
         return frame
 
     def enter(self, page):
@@ -224,11 +232,11 @@ class GameView:
         frame = self.background.copy()
         self.draw_button(frame, HOME_BUTTON, "返回主页")
         label = "跟灯教学" if self.lesson_mode == "teaching" else "看谱练习"
-        put_text(frame, "选择曲目", 72, 185, 1.95, WHITE, serif=True)
-        put_text(frame, label, 74, 223, .62, MUTED)
+        put_text(frame, "选择曲目", 72, 275, 1.95, WHITE, serif=True)
+        put_text(frame, label, 74, 313, .62, MUTED)
         for bounds, song in zip(SONG_BUTTONS, self.songs):
             self.draw_button(frame, bounds, song.title, f"{len(song.pitches)} 音")
-        put_text(frame, "方向键选曲   回车开始   Esc 返回", 72, 756, .53, MUTED)
+        put_text(frame, "方向键选曲   回车开始   Esc 返回", 72, 846, .53, MUTED)
         return frame
 
     def controls(self):
@@ -248,6 +256,19 @@ class GameView:
         snapshot = self.camera.snapshot
         return (CAMERA_BUTTON, CALIBRATE_BUTTON) if snapshot.preview is not None else (CAMERA_BUTTON,)
 
+    def camera_preview_rect(self):
+        """摄像头预览在 stage 上的目标矩形 (left, top, width, height)。
+
+        预览框比主键盘向左右各多 PREVIEW_SIDE_PX，用来容纳 C4 左侧的拇指和
+        最右侧的小指。预览内部的键床从 PREVIEW_SIDE_PX 开始，因此偏移相同
+        边距后，键床左右边框和每一列琴键仍与主键盘严格重合。
+        """
+        left = PANEL_X + self.renderer.left - PREVIEW_SIDE_PX
+        width = self.renderer.right - self.renderer.left + 2 * PREVIEW_SIDE_PX
+        top = self.panel_y + self._content_bottom() + CAMERA_PREVIEW_GAP
+        height = min(CAMERA_PREVIEW_HEIGHT, STAGE_HEIGHT - 8 - top)
+        return left, top, width, max(1, height)
+
     def draw_camera(self, stage):
         snapshot = self.camera.snapshot if self.camera else None
         self.draw_button(stage, CAMERA_BUTTON, "关闭纸键" if self.camera else "开启纸键",
@@ -256,10 +277,26 @@ class GameView:
             self.draw_button(stage, DEVICE_BUTTON, f"摄像头 {self.camera_index}")
         elif snapshot.preview is not None:
             self.draw_button(stage, CALIBRATE_BUTTON, "标定琴键")
-            frame = snapshot.preview
-            width = 145
-            height = max(1, round(frame.shape[0] * width / frame.shape[1]))
-            stage[263:263+height, 957:957+width] = cv2.resize(frame, (width, height))
+        # 练习/教学结束时会显示成绩表或节拍分析，内容可能延伸到面板下半部，
+        # 这时不画预览，避免把结果遮挡住。
+        show_result = (self.page in ("practice", "teaching") and self.practice is not None
+                       and self.practice.finished)
+        if not show_result:
+            left, top, width, height = self.camera_preview_rect()
+            if snapshot is not None and snapshot.preview is not None:
+                # 摄像头画面铺满预留框，宽度与键盘一致
+                preview = cv2.resize(snapshot.preview, (width, height),
+                                     interpolation=cv2.INTER_AREA)
+                stage[top:top+height, left:left+width] = preview
+                cv2.rectangle(stage, (left - 1, top - 1), (left + width, top + height),
+                              DIVIDER, 1, cv2.LINE_AA)
+            else:
+                # 未开启纸键时也保留这块位置（占位框），页面布局不会忽高忽低。
+                rounded_fill(stage, (left, top, left + width, top + height), 10, (28, 28, 29))
+                cv2.rectangle(stage, (left, top), (left + width, top + height),
+                              DIVIDER, 1, cv2.LINE_AA)
+                put_text(stage, "开启纸键后，这里实时显示琴键纸画面",
+                         left + 18, top + 30, .58, MUTED)
         text = snapshot.message if snapshot else self.camera_error or "A3琴键纸四角入镜"
         if self.camera and self.camera.stop_event.is_set():
             text = "正在关闭摄像头"
@@ -283,10 +320,29 @@ class GameView:
             index += 2
         self.focus_index = index + 1
 
+    def _content_bottom(self) -> int:
+        """键盘面板里“真正有内容”的底部，用来决定预览贴多近。
+
+        renderer.bottom 只是琴键下沿；下面还有进度线/提示文字：
+        - 练习页成绩条把键盘整体下移 SCORE_HEIGHT，且提示文字已关闭；
+        - 教学页在琴键下方还有一行“弹亮起的 xx”的指引用文字；
+        - 自由页只有一行快捷键提示。
+        """
+        if self.page == "practice":
+            return self.renderer.bottom + SCORE_HEIGHT
+        if self.page == "teaching":
+            return self.renderer.bottom + 100
+        return self.renderer.bottom + 75
+
     @property
     def panel_y(self):
-        height = HEIGHT + SCORE_HEIGHT if self.page == "practice" else HEIGHT
-        return (STAGE_HEIGHT - height) // 2
+        """键盘面板的纵向起点：把“面板内容 + 摄像头预览”作为一个整体居中。
+
+        上下留白对称，避免上半太空、下半挤成一团；预览始终紧贴面板内容
+        下方，不再在键盘和画面之间留出一条莫名其妙的空白带。
+        """
+        visible = self._content_bottom() + CAMERA_PREVIEW_GAP + CAMERA_PREVIEW_HEIGHT
+        return max(0, (STAGE_HEIGHT - visible) // 2)
 
     def key_under_pointer(self):
         if self.pointer is None:
@@ -294,6 +350,32 @@ class GameView:
         x, y = self.pointer
         guide = SCORE_HEIGHT if self.page == "practice" else 0
         return self.renderer.key_at_pixel(x - PANEL_X, y - self.panel_y - guide)
+
+    def hover_key(self):
+        """主键盘当前要高亮的键：相机指尖优先，没有手时退回鼠标。
+
+        旧版 frame() 只调用 key_under_pointer()，相机链路算出的 hover 只画在
+        145px 的缩略预览里，主键盘永远不亮——这是“标定成功但没有高亮”的直接断点。
+        """
+        hover = self.key_under_pointer()
+        if self.camera is not None:
+            snapshot = self.camera.snapshot
+            if snapshot is not None and snapshot.hover is not None:
+                hover = snapshot.hover
+        return hover
+
+    def play_camera_note(self, key_id, velocity=1.0) -> None:
+        """摄像头敲击的最终发声入口：统一走界面线程已有的 PianoSound。
+
+        这样摄像头模式不再和界面共用两条 sounddevice 流抢设备；即使音频流
+        异常，也只会表现为“没声音”，不会连累识别、预览和事件。
+        """
+        self.sound.play(int(key_id))
+        if self.debug_taps:
+            stream = getattr(self.sound, "stream", None)
+            print(f"[audio] PianoSound.play key={key_id} "
+                  f"stream={'open' if stream is not None else 'CLOSED'} "
+                  f"error={getattr(self.sound, 'error', False)}", flush=True)
 
     def accept_tap(self, event: TapEvent, *, camera=False) -> None:
         if self.page not in ("free", "practice", "teaching"):
@@ -321,7 +403,8 @@ class GameView:
             return self.library()
 
         panel_y = self.panel_y
-        hover = self.key_under_pointer()
+        # 相机链路算出的指尖落键要回传给主键盘高亮（见 hover_key）。
+        hover = self.hover_key()
         active, level = None, 0.0
         if self.last_tap is not None:
             age = now - self.flash_at
@@ -377,8 +460,10 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
     backdrop = PianoBackdrop()
     backdrop_id = canvas.create_image(0, 0, anchor="nw", state="disabled")
     image_id = canvas.create_image(0, 0, anchor="nw")
-    sound = PianoSound(renderer.names)
+    # 音频配置（audio.master_gain 等）在这里真正生效：0 静音、0.8 为默认响度。
+    sound = PianoSound(renderer.names, config)
     view = GameView(renderer, sound, initial_page)
+    view.debug_taps = bool(config.get("debug_taps", False))
     view.fullscreen = fullscreen
     root.attributes("-fullscreen", fullscreen)
     viewport = Viewport.fit(1, 1)
@@ -452,8 +537,15 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
             return
         view.camera_error = ""
         camera_config = dict(config["camera"], index=view.camera_index)
-        view.sound.close()
-        view.camera = CameraPlay(dict(config, camera=camera_config), model)
+        # 关键：不再关闭界面音频流，也不再在摄像头线程里另开一条声卡流。
+        # 摄像头音符通过 on_note 回调复用同一个 PianoSound，避免两条流抢设备
+        # 导致“偶尔有声、经常完全无声”。
+        if view.debug_taps:
+            print(f"[audio] 开启纸键：PianoSound stream="
+                  f"{'open' if view.sound.stream is not None else 'CLOSED'} "
+                  f"error={view.sound.error}", flush=True)
+        view.camera = CameraPlay(dict(config, camera=camera_config), model,
+                                 on_note=view.play_camera_note)
         view.camera.thread.start()
 
     def poll_camera():
@@ -465,7 +557,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
         if not camera.thread.is_alive():
             view.camera_error = camera.snapshot.message if camera.snapshot.failed else ""
             view.camera = None
-            view.sound = PianoSound(renderer.names)
+            # 界面音频流从未关闭，摄像头退出时不需要重建。
             return
         while True:
             try:

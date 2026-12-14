@@ -8,19 +8,164 @@ from threading import Event, Thread
 from time import monotonic
 
 import cv2
+import numpy as np
 
-from scripts.vision_demo import calibrate_paper, draw_overlay, load_layout
+from scripts.vision_demo import (
+    FingertipFocus, calibrate_paper_samples, draw_overlay, load_layout,
+)
+from src.app.keyboard import KeyboardLayout
+from src.app.render import put_text as draw_text
+from src.core.audio.mic import MicAssist
 from src.core.audio.midi import NoteTrack
-from src.core.audio.synth import Synth
 from src.core.config import DETECTOR_CONFIG
+from src.core.detector_types import FINGERS
 from src.core.session import PianoSession
 from src.core.types import Note, TapEvent
-from src.core.vision import CameraCapture, HandFrame, HandTracker, VisionSmoother
+from src.core.vision import CameraCapture, HandTracker, VisionSmoother, detect_markers
 
 BPM = 72
 LEAD_IN = 3.0
 # B confirms a press on release, but grades the original downstroke.
 RELEASE_GRACE = DETECTOR_CONFIG.max_press_duration + .1
+
+# 游戏界面里摄像头画面的目标尺寸：宽度刚好等于上方键盘的绘制宽度。
+# 高度 405 是“各页面都能完整放下”的上限：练习页的成绩条把键盘整体下移
+# SCORE_HEIGHT=156px，再高就会把预览挤出舞台。
+# CameraPlay 直接输出这个尺寸的俯视预览，GameView 再按同一宽度贴到键盘
+# 正下方，左右边框、同列琴键的横向位置都能严格重合。
+# 键床在预览里仍占 684px，与 PianoRenderer 的主键盘键床宽度一致。
+# 两侧额外各留 32px（当前纸制约 16.5mm、略大于一个白键宽），让 C4 左侧的
+# 拇指和最右侧的小指不会因指尖出画面而丢关键点；预览整体贴图时同步向两侧
+# 扩展，因此多出来的边距不会改变键床与主键盘的对齐位置。
+PREVIEW_KEYBED_WIDTH_PX = 684
+PREVIEW_SIDE_PX = 32
+CAMERA_PREVIEW_SIZE = (PREVIEW_KEYBED_WIDTH_PX + 2 * PREVIEW_SIDE_PX, 405)
+# 标定后预览在键床上/下各保留的纸面与手部区域（毫米）。
+# 用户实际是坐在纸的近侧弹奏，手掌、手腕都落在键床下方，所以取景重心整体下移：
+# 上方只留 12mm（够看到键床上沿），下方留 118mm（能看到手掌、手腕根部）。
+PREVIEW_TOP_MM = 12.0
+PREVIEW_BOTTOM_MM = 118.0
+
+
+def preview_homography(calibration, paper: dict, size=CAMERA_PREVIEW_SIZE,
+                       top_mm: float = PREVIEW_TOP_MM,
+                       bottom_mm: float = PREVIEW_BOTTOM_MM,
+                       side_px: int = PREVIEW_SIDE_PX) -> np.ndarray:
+    """相机像素 → 预览画布的单应性。
+
+    横向：键床左右边映射到 ``side_px`` 与 ``画布宽-side_px``，而不是画布边缘。
+    贴图时预览框比主键盘向两侧各多 ``side_px``，所以键床左右边和每一列琴键
+    仍与主键盘逐像素对齐；两侧新增区域只负责保住拇指/小指的活动空间。
+    纵向：取景范围 = 键床 + 上方 ``top_mm`` + 下方 ``bottom_mm``。
+    画布高度受界面排版限制（405px），因此纵向 px/mm 会比横向小
+    （约 0.745 倍）：琴键矩形稍微扁一点，但横向位置不受影响。
+    """
+    left, top, right, bottom = (float(v) for v in paper["keybed_mm"])
+    width, height = size
+    keybed_width_px = width - 2 * side_px
+    if keybed_width_px <= 0:
+        raise ValueError("预览宽度必须大于左右边距之和")
+    scale_x = keybed_width_px / max(1e-6, right - left)  # 毫米 → 预览像素（横向，保证对齐）
+    span = (bottom - top) + max(0.0, top_mm) + max(0.0, bottom_mm)  # 纵向要覆盖的总毫米数
+    scale_y = height / max(1e-6, span)  # 毫米 → 预览像素（纵向，装下手腕）
+    # A：桌面毫米 → 预览画布像素；calibration.homography：相机像素 → 桌面毫米
+    a = np.array([[scale_x, 0.0, side_px - scale_x * left],
+                  [0.0, scale_y, -scale_y * (top - top_mm)],
+                  [0.0, 0.0, 1.0]], dtype=np.float64)
+    return a @ np.asarray(calibration.homography, dtype=np.float64)
+
+
+def rectify_preview(cv2_module, frame, calibration, paper: dict,
+                    size=CAMERA_PREVIEW_SIZE):
+    """把带键位叠加的相机画面重投影成“键盘纸俯视图”。"""
+    matrix = preview_homography(calibration, paper, size)
+    return cv2_module.warpPerspective(
+        frame, matrix, size, flags=cv2_module.INTER_LINEAR,
+        borderMode=cv2_module.BORDER_CONSTANT, borderValue=(24, 24, 25),
+    )
+
+
+def fit_preview(cv2_module, frame, size=CAMERA_PREVIEW_SIZE):
+    """未标定时把相机画面“铺满”预览框，而不是等比缩放后留黑边。
+
+    旧版用 contain（min 缩放 + 居中黑边），画面比预览框窄很多，看起来是
+    一张悬在中间的小图。这里改成 cover（max 缩放 + 居中裁剪）：预览框的
+    左右边界始终等于键盘左右边界，视觉上和上方键盘同宽同列。
+    裁剪时优先保留画面上方，避免把“未标定”提示条裁掉。
+    """
+    target_w, target_h = size
+    frame_h, frame_w = frame.shape[:2]
+    scale = max(target_w / frame_w, target_h / frame_h)
+    width = max(target_w, round(frame_w * scale))
+    height = max(target_h, round(frame_h * scale))
+    resized = cv2_module.resize(frame, (width, height), interpolation=cv2_module.INTER_AREA)
+    x = (width - target_w) // 2  # 水平居中裁剪
+    y = 0 if height - target_h <= 24 else (height - target_h) // 2  # 优先保留顶部提示条
+    return resized[y:y + target_h, x:x + target_w]
+
+
+def _preview_notice(cv2_module, preview, message: str):
+    """在未标定的预览顶部画一条醒目的中文提示。
+
+    画面被 cover 裁剪后，原相机帧里的小字提示会被裁掉/缩得很小，
+    所以铺满之后重新按预览画布尺寸画一遍，保证“未标定”始终看得清。
+    """
+    label = (message or "未标定：请点击「标定琴键」").split("；")[0][:28]
+    cv2_module.rectangle(preview, (0, 0), (preview.shape[1], 30), (0, 0, 150),
+                         cv2_module.FILLED)
+    draw_text(preview, label, 10, 22, .58, (255, 255, 255))
+    return preview
+
+
+class _VisionClock:
+    """摄像头模式的时钟：用单调墙钟，不再依赖音频回调。
+
+    旧实现把 ``Synth`` 的音频时钟当作视觉/判定的唯一时间源。一旦声卡打不开
+    或音频流异常，整个摄像头线程会连带失败：预览消失、敲击全部没有事件，
+    表现就是“完全不发声”。改用墙钟后，视觉链路和音频输出彻底解耦：
+    音频只负责“把音符发出去”，即使声音设备异常也不影响识别与预览。
+    """
+
+    started = True  # PianoSession 需要这个属性；墙钟永远可用
+
+    def __init__(self) -> None:
+        self._t0 = monotonic()
+
+    def now(self) -> float:
+        return monotonic() - self._t0
+
+
+class _NoteSink:
+    """PianoSession 需要的“合成器”最小接口：只转发音符，不自己开声卡。
+
+    ``PianoSession`` 只用到 ``clock`` 和 ``play``（以及少量 stop_all）。
+    这里把 ``play`` 直接转给界面线程持有的 ``PianoSound``，既沿用已经启动好的
+    音频输出，又避免在摄像头线程里再开一条 ``sounddevice`` 流（两条流抢设备
+    正是“偶尔有声、经常无声”的常见原因）。
+    """
+
+    def __init__(self, clock: _VisionClock, on_note=None, verbose: bool = False) -> None:
+        self.clock = clock
+        self._on_note = on_note
+        self.verbose = verbose
+        self.sent = 0  # 已转发的音符数，供诊断日志使用
+
+    def play(self, key_id: int, velocity: float = 1.0) -> None:
+        self.sent += 1
+        if self._on_note is None:
+            if self.verbose:
+                print(f"[audio] note key={key_id} 无输出回调（声音未启动）", flush=True)
+            return
+        try:
+            self._on_note(int(key_id), float(velocity))
+        except Exception as exc:  # noqa: BLE001 - 声音异常不能杀死摄像头线程
+            print(f"[audio] note key={key_id} 转发失败：{exc}", flush=True)
+        if self.verbose:
+            print(f"[audio] note key={key_id} vel={velocity:.2f} total={self.sent}",
+                  flush=True)
+
+    def stop_all(self) -> None:
+        """摄像头模式没有长音，保持接口兼容即可。"""
 
 
 def song_track(song) -> NoteTrack:
@@ -47,38 +192,112 @@ class CameraSnapshot:
     fps: float = 0.0
     failed: bool = False
     unmatched: int = 0
+    # 当前指尖悬停命中的键号；主界面键盘用它做高亮（旧版只有鼠标悬停，相机链路
+    # 算出来的键根本没有传给主键盘，表现就是“标定成功了但键盘不亮”）。
+    hover: int | None = None
 
 
 class CameraPlay:
-    def __init__(self, config, model: Path):
+    def __init__(self, config, model: Path, on_note=None):
         self.config = config
         self.model = model
+        # 音符统一交给界面线程已有的 PianoSound 播放，不在摄像头线程里另开声卡。
+        self.on_note = on_note
+        self.debug = bool(config.get("debug_taps", False))
         self.commands = SimpleQueue()
         self.taps = SimpleQueue()
         self.stop_event = Event()
-        self.snapshot = CameraSnapshot("正在打开摄像头和音频设备…")
+        self.snapshot = CameraSnapshot("正在打开摄像头…")
         self.thread = Thread(target=self._run, daemon=True)
+
+    @staticmethod
+    def _tip_depth_mm(depth_px, pixel, calibration, height: int) -> float:
+        """把“指尖相对自身悬停基线的下沉像素”换算成毫米。
+
+        麦克风辅助用它判断“手指确实在往下敲”。换算沿用检测器同一套
+        ``depth_scale_mm``，保证两条通道的毫米口径一致。
+        """
+        try:
+            scale = float(calibration.depth_scale_mm(
+                np.asarray(pixel, dtype=np.float64), height))
+        except Exception:  # noqa: BLE001 - 标定信息不全时用经验值兜底
+            scale = 400.0
+        return max(0.0, float(depth_px)) * scale / max(1.0, float(height))
 
     def _run(self):
         try:
+            clock = _VisionClock()
+            sink = _NoteSink(clock, self.on_note, verbose=self.debug)
+            if self.debug:
+                print(f"[camera] 视觉时钟=墙钟（不依赖声卡）；音符输出="
+                      f"{'已连接' if self.on_note else '未连接'}", flush=True)
             with ExitStack() as resources:
-                synth = resources.enter_context(Synth(config=self.config))
                 camera = self.config["camera"]
                 source = resources.enter_context(CameraCapture(
                     index=camera["index"], width=camera["width"], height=camera["height"],
-                    fps=camera["target_fps"], mirror=False, now=synth.clock.now,
+                    fps=camera["target_fps"], mirror=False, now=clock.now,
                 ))
-                tracker = resources.enter_context(HandTracker(model_path=self.model, mirror=False))
-                self._frames(source, tracker, synth)
+                # 双人/双手演奏必须让 MediaPipe 同时输出两只手（旧代码固定 1 只，
+                # 第二只手会被直接忽略）。阈值也从配置读，方便现场调。
+                tracker = resources.enter_context(HandTracker(
+                    model_path=self.model,
+                    mirror=False,
+                    # 手别标签是否交换只由配置决定；图像与关键点坐标保持不镜像
+                    swap_handedness=bool(camera.get("swap_handedness", False)),
+                    num_hands=int(camera.get("num_hands", 2)),
+                    min_hand_detection_confidence=float(
+                        camera.get("min_hand_detection_confidence", 0.4)),
+                    min_hand_presence_confidence=float(
+                        camera.get("min_hand_presence_confidence", 0.4)),
+                    min_tracking_confidence=float(
+                        camera.get("min_tracking_confidence", 0.55)),
+                ))
+                # 麦克风辅助敲击：只开输入流，绝不碰界面的输出流。
+                # 打开失败也只是降级（没有麦克风照样能用视觉弹），不会影响发声。
+                mic = MicAssist(self.config.get("mic") or {}, now=clock.now)
+                mic.start()
+                if self.debug:
+                    print(f"[mic] {mic.status}", flush=True)
+                resources.callback(mic.close)
+                self._frames(source, tracker, clock, sink, mic)
         except Exception as exc:
+            print(f"[camera] 线程退出：{exc}", flush=True)
             self.snapshot = CameraSnapshot(f"无法启动或继续演奏：{exc}", failed=True)
 
-    def _frames(self, source, tracker, synth):
+    def _frames(self, source, tracker, clock, sink, mic=None):
         paper = self.config["keyboard_paper"]
         layout = load_layout(paper)
-        smoother = VisionSmoother()
+        vision_cfg = self.config.get("vision", {})
+        # 平滑参数从配置来：x 强平滑、y 弱平滑，避免把敲击速度一起抹平。
+        smoother = VisionSmoother(
+            min_cutoff=float(vision_cfg.get("x_min_cutoff", 2.5)),
+            beta=float(vision_cfg.get("x_beta", 8.0)),
+            d_cutoff=float(vision_cfg.get("d_cutoff", 1.0)),
+            y_min_cutoff=float(vision_cfg.get("y_min_cutoff", 10.0)),
+            y_beta=float(vision_cfg.get("y_beta", 20.0)),
+            median_window=int(vision_cfg.get("median_window", 3)),
+            max_step=float(vision_cfg.get("max_step", 0.18)),
+            reset_after_s=float(vision_cfg.get("reset_after_s", 0.5)),
+            hold_s=float(vision_cfg.get("hold_s", 0.5)),
+            # 拇指（4 号点）横向摆幅大、滤波滞后明显，单独用更“跟手”的参数。
+            thumb_min_cutoff=float(vision_cfg.get("thumb_x_min_cutoff", 6.0)),
+            thumb_beta=float(vision_cfg.get("thumb_x_beta", 16.0)),
+            thumb_y_min_cutoff=float(vision_cfg.get("thumb_y_min_cutoff", 16.0)),
+            thumb_y_beta=float(vision_cfg.get("thumb_y_beta", 30.0)),
+            thumb_median_window=int(vision_cfg.get("thumb_median_window", 1)),
+        )
         calibration = session = chart = tap = None
+        # 高亮跟随当前“实际在敲 / 压得最深”的指尖，而不是固定画在食指上。
+        # 传入纸面键位布局：黑键优先用 key_at_stable 判定，避免高亮卡在白键。
+        focus = FingertipFocus(self.config.get("detector", {}).get("active_fingers"),
+                               layout=KeyboardLayout(paper))
+        # 多帧标定：点“标定琴键”后连续采集若干帧再取中值，
+        # 单帧标定只要角点抖 1~2px，整张纸的键位映射就会偏。
+        calib_samples = None
+        marker_error = None  # 最近一次角标检测失败的可读原因
+        calib_started = 0.0
         last_frame = monotonic()
+        last_log = last_frame
         interval_start, frame_count, fps = last_frame, 0, 0.0
         message = "让纸上四个角标全部入镜，再点击「标定琴键」"
         feedback = ""
@@ -99,6 +318,7 @@ class CameraPlay:
             height, width = frame.shape[:2]
             if calibration is not None and calibration.meta["image_size"] != [width, height]:
                 calibration = session = chart = tap = None
+                focus.reset()
                 finished = False
                 feedback = ""
                 message = "画面尺寸变化，请重新标定"
@@ -109,44 +329,113 @@ class CameraPlay:
                 except Empty:
                     break
                 if command == "play":
-                    synth.play(song)
+                    sink.play(song)
                 elif command == "calibrate":
                     calibration = session = chart = tap = None
+                    focus.reset()
                     finished = False
                     feedback = ""
                     smoother.reset()
-                    synth.stop_all()
-                    try:
-                        candidate = calibrate_paper(frame, paper, layout)
-                        if not isfinite(candidate.reproj_err_px) or not candidate.is_healthy:
-                            raise ValueError("角标定位误差过大")
-                        calibration = candidate
-                        message = "已标定，可以敲击琴键纸。移动纸或相机后请重标"
-                    except ValueError:
-                        message = "标定失败。请展开琴键纸，让四个角标清晰入镜后再试"
-                elif command == "round" and calibration is not None and synth.clock.started:
+                    sink.stop_all()
+                    calib_samples = []
+                    marker_error = None
+                    calib_started = monotonic()
+                    message = "正在多帧采集角标，请保持纸和手不动…"
+                elif command == "round" and calibration is not None:
                     chart = song_track(song) if song is not None else None
-                    synth.stop_all()
-                    session = PianoSession(self.config, synth, chart or NoteTrack(), calibration)
+                    sink.stop_all()
+                    session = PianoSession(self.config, sink, chart or NoteTrack(), calibration)
                     tap = None
                     finished, feedback, unmatched = False, "", 0
+
+            # 多帧标定采集：只在点过“标定琴键”后进入这个分支。
+            if calib_samples is not None:
+                try:
+                    found = detect_markers(frame, dictionary=paper["marker_dictionary"])
+                except Exception as exc:  # noqa: BLE001 - 保留可读原因，最终回显给用户
+                    found = {}
+                    marker_error = str(exc)
+                needed = tuple(int(k) for k in paper["marker_centers_mm"])
+                if all(k in found for k in needed):
+                    calib_samples.append(found)
+                frames_needed = int(vision_cfg.get("calibrate_frames", 10))
+                timeout_s = float(vision_cfg.get("calibrate_timeout_s", 2.0))
+                if len(calib_samples) >= frames_needed or monotonic() - calib_started >= timeout_s:
+                    samples = calib_samples
+                    calib_samples = None
+                    if len(samples) < 3:
+                        reason = marker_error or "角标没看清"
+                        message = f"标定失败：{reason}；请让四个角标全部入镜、压平纸后重试"
+                        print(f"[标定] {message}", flush=True)
+                    else:
+                        try:
+                            candidate = calibrate_paper_samples(
+                                samples, paper, layout, (width, height))
+                            if not isfinite(candidate.reproj_err_px) or not candidate.is_healthy:
+                                raise ValueError(
+                                    f"角标定位误差过大（重投影 {candidate.reproj_err_px:.2f}px，需 <3px）"
+                                )
+                            calibration = candidate
+                            focus.reset()
+                            message = (
+                                f"已标定（{len(samples)} 帧平均，重投影 "
+                                f"{candidate.reproj_err_px:.2f}px），可以敲击琴键纸；"
+                                "移动纸或相机后请重标"
+                            )
+                            print(f"[标定] {message}", flush=True)
+                        except Exception as exc:  # noqa: BLE001 - 失败原因要可读地回显
+                            message = f"标定失败：{exc}；请压平纸、避免反光后重试"
+                            print(f"[标定] {message}", flush=True)
 
             elapsed, stats = 0.0, None
             hand_frame = None
             hover = None
-            if calibration is not None and synth.clock.started:
+            focus_tip = None
+            triggered_finger = None
+            # 本帧要处理的敲击：视觉判定的 + 麦克风补出来的，统一走下游
+            # （界面高亮、谱面判定、发声）——两条通道只是来源不同，语义相同。
+            tap_results = []
+            if calibration is not None:
                 if session is None:
-                    session = PianoSession(self.config, synth, NoteTrack(), calibration)
+                    session = PianoSession(self.config, sink, NoteTrack(), calibration)
                 raw_hands = tracker.detect(frame, ts)
                 hand_frame = smoother.process(raw_hands, ts)
-                tip = hand_frame.tip("index") if not hand_frame.interpolated else None
-                if tip is not None:
-                    hover = calibration.key_at((tip[0] * width, tip[1] * height))
-                # Smoothing helps the preview but attenuates B's downstroke velocity.
-                detection_frame = HandFrame(ts, raw_hands)
-                for event, judgement in session.process(detection_frame, width, height):
+                # 检测也改用平滑后的点：旧代码把原始抖动用去判定、平滑点只用于预览，
+                # 等于"心里想稳、手上却按抖动的键"。新版平滑器对 y 几乎不拖尾，
+                # 不会削掉敲击速度，因此可以放心把平滑结果同时用于显示和判定。
+                for event, judgement in session.process(hand_frame, width, height):
+                    tap_results.append((event, judgement))
+                    triggered_finger = FINGERS[event.finger]  # 本帧实际触发的手指
+                    if mic is not None:
+                        # 视觉已经为这一击发声，麦克风通道在短窗口内不再补第二声
+                        mic.vision_tap(clock.now())
+                # 高亮：本帧触发者优先，否则跟随相对基线压得最深的指尖
+                picked = focus.pick(hand_frame, calibration, width, height, triggered_finger)
+                if picked is not None:
+                    hover = picked[2]
+                    focus_tip = picked[3]
+                # 麦克风辅助：只有“视觉上确实有手指压向某个键”时才允许补音。
+                # 这样环境噪声、说话声不会被当成敲击；补出的音与视觉音走同一条下游。
+                if mic is not None and mic.active and picked is not None:
+                    depth_mm = self._tip_depth_mm(picked[4], picked[3], calibration, height)
+                    # 只有“指尖确实落在键床上”的候选才允许麦克风补音；
+                    # 键床边缘吸附出来的键仅用于高亮，不能据此发声。
+                    pending = (picked[2], depth_mm) if picked[5] else None
+                    for key, _onset in mic.poll(pending):
+                        injected = session.inject_tap(
+                            key, .85, FINGERS.index(picked[1]))
+                        if injected is None:
+                            continue
+                        tap_results.append(injected)
+                        triggered_finger = picked[1]
+                for event, judgement in tap_results:
                     shown_at = monotonic()
                     tap = (event.key_id, shown_at)
+                    if self.debug:
+                        print(f"[tap] 事件 key={event.key_id} "
+                              f"finger={FINGERS[event.finger]} "
+                              f"vel={event.velocity:.2f} conf={event.confidence:.2f}",
+                              flush=True)
                     self.taps.put(TapEvent(
                         shown_at - max(0.0, ts - session.epoch - event.ts),
                         event.finger, event.key_id, event.velocity, event.confidence,
@@ -156,6 +445,8 @@ class CameraPlay:
                         feedback = {
                             "PERFECT": "准时", "GREAT": "接近拍点", "GOOD": "已命中",
                         }[judgement.grade] if judgement else "错键或超出时窗"
+                    if mic is not None:
+                        mic.note_played(clock.now())
                 elapsed = max(0.0, ts - session.epoch)
                 if chart is not None:
                     if not finished:
@@ -165,7 +456,45 @@ class CameraPlay:
                         finished = stats["judged"] == stats["total"] and elapsed >= chart.duration
                     else:
                         stats = session.judge.stats()
-            preview = draw_overlay(cv2, frame.copy(), hand_frame, calibration, layout, hover, fps, source.stats())
-            self.snapshot = CameraSnapshot(message, preview, calibration is not None and synth.clock.started,
+            overlay = draw_overlay(
+                cv2, frame.copy(), hand_frame, calibration, layout, hover, fps,
+                source.stats(), hud=False, focus_tip=focus_tip,
+                # 未标定提示改在铺满预览后按画布尺寸重画，这里不再画小横幅。
+                banner="" if calibration is None else None,
+            )
+            # 已标定：俯视重投影，让键床左右边框落在预览画布左右边缘；
+            # 未标定：等比缩放并保留顶部“按 C 标定”的醒目提示条。
+            if calibration is not None:
+                preview = rectify_preview(cv2, overlay, calibration, paper)
+                # 诊断回显：把 A→B 链路的关键状态直接写在放大后的预览左下角，
+                # 用户不用猜“到底有没有识别到手指/键位”。
+                state = "HOLD" if hand_frame is not None and hand_frame.interpolated else "live"
+                label = (f"key {hover if hover is not None else '-'} · "
+                         f"hand {len(hand_frame.hands) if hand_frame else 0} · {state}"
+                         f" · notes {sink.sent}")
+                # 第二行单独给麦克风辅助：环境太吵被自动关闭时用户能立刻看到原因。
+                mic_label = mic.status if mic is not None else ""
+                # 半透明底条：取景下方现在是手掌/手腕区，不能用不透明色块盖住，
+                # 否则看不清手到底按在哪。
+                strip = preview[-42:, :420]
+                strip[:] = (strip * .38 + np.array([24, 24, 25], dtype=np.float32) * .62
+                            ).astype(np.uint8)
+                cv2.putText(preview, label, (8, preview.shape[0] - 24),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 235, 235), 1, cv2.LINE_AA)
+                if mic_label:
+                    cv2.putText(preview, mic_label, (8, preview.shape[0] - 7),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.44, (175, 210, 175),
+                                1, cv2.LINE_AA)
+            else:
+                preview = fit_preview(cv2, overlay)
+                preview = _preview_notice(cv2, preview, message)
+            self.snapshot = CameraSnapshot(message, preview, calibration is not None,
                                            tap, chart, elapsed, stats, feedback, finished, fps,
-                                           unmatched=unmatched)
+                                           unmatched=unmatched, hover=hover)
+            # 每秒一条链路健康日志：帧率、识别到的手/悬停键、时钟、已发声数。
+            if self.debug and last_frame - last_log >= 1.0:
+                last_log = last_frame
+                print(f"[camera] fps={fps:.1f} hands="
+                      f"{len(hand_frame.hands) if hand_frame else 0} "
+                      f"hover={hover if hover is not None else '-'} "
+                      f"clock={clock.now():.1f}s notes={sink.sent}", flush=True)

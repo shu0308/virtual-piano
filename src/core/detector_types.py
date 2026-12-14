@@ -23,6 +23,13 @@ class Landmark:
     presence: float = 1.0
     interpolated: bool = False
     key_id: int | None = None
+    # 该点处“图像归一化 y 的 1 个单位”等于多少毫米（由单应性给出）。
+    # 检测器用它把像素深度换算成毫米，避免近处/远处灵敏度不一致。
+    depth_scale_mm: float = 400.0
+    # 相对掌心参考点的纵向坐标（图像归一化单位）。多指/和弦时整只手会一起下沉，
+    # 只看“指尖自身的绝对高度”会把行程算少；两者取较大值才能既接住
+    # “手腕整体落下”的和弦，也接住“手指弯曲下压”的单音。
+    relative_y: float | None = None
 
     @property
     def is_trustworthy(self) -> bool:

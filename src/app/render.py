@@ -160,7 +160,12 @@ class PianoRenderer:
     def frame(self, played: int, total: int, active_key: int | None,
               hovered_key: int | None = None, tap_level: float = 1.0,
               mode: str = "自由练习", shortcuts: tuple[str, ...] = (),
-              target_key: int | None = None) -> np.ndarray:
+              target_key: int | None = None, *, footer: bool = True) -> np.ndarray:
+        """绘制整页键盘。
+
+        footer=False 时不画键盘下方的进度线/提示文字，给“预览紧贴键盘
+        正下方”的练习页腾出空白，避免摄像头画面盖住这些文字。
+        """
         canvas = self.background.copy()
         put_text(canvas, mode, self.left, 74, 1.32, WHITE, serif=True)
         note = self.names[active_key] if active_key is not None else ""
@@ -174,15 +179,16 @@ class PianoRenderer:
             self.draw_key(canvas, key, press, key.key_id == hovered_key, shortcut,
                           key.key_id == target_key)
 
-        line_y = self.bottom + 37
-        if total:
-            cv2.line(canvas, (self.left, line_y), (self.right, line_y), DIVIDER, 2)
-            if played:
-                end = self.left + round((self.right - self.left) * played / total)
-                cv2.line(canvas, (self.left, line_y), (end, line_y), TAP, 2, cv2.LINE_AA)
-        put_text(canvas, "点击琴键或按标注的快捷键", self.left, line_y + 31, 0.48, MUTED)
-        if hovered_key is not None:
-            label = f"悬停：{self.names[hovered_key]}"
-            width = text_width(label, 0.48)
-            put_text(canvas, label, self.right - width, line_y + 31, 0.48, HOVER)
+        if footer:
+            line_y = self.bottom + 37
+            if total:
+                cv2.line(canvas, (self.left, line_y), (self.right, line_y), DIVIDER, 2)
+                if played:
+                    end = self.left + round((self.right - self.left) * played / total)
+                    cv2.line(canvas, (self.left, line_y), (end, line_y), TAP, 2, cv2.LINE_AA)
+            put_text(canvas, "点击琴键或按标注的快捷键", self.left, line_y + 31, 0.48, MUTED)
+            if hovered_key is not None:
+                label = f"悬停：{self.names[hovered_key]}"
+                width = text_width(label, 0.48)
+                put_text(canvas, label, self.right - width, line_y + 31, 0.48, HOVER)
         return canvas

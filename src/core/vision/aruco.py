@@ -302,6 +302,28 @@ class Calibration:
         pt_mm = self.to_desk([pt_px])[0]
         return self.layout.hit_test(pt_mm, last_key_id=last_key_id, hysteresis_mm=hysteresis_mm)
 
+    def depth_scale_mm(self, pt_px, image_height: int) -> float:
+        """指尖处“图像归一化 y 的 1 个单位”对应多少毫米。
+
+        为什么需要它：
+        - 敲击检测用的是归一化坐标的纵向深度（手指下压多少）。同一个 0.02 的深度，
+          在画面近处可能是 3mm，在画面远处可能是 12mm，固定阈值必然一边太灵敏、
+          一边太迟钝。
+        - 相机斜放时，纸面上下两侧的“每像素多少毫米”也不同。
+        这里直接问单应性：把指尖点往下挪 1 个像素，看它落在桌面上走了多少毫米，
+        再乘画面高度，就得到“每归一化 y 单位对应的毫米数”。越靠近相机数值越大，
+        检测器据此把深度换算成毫米，阈值就能全画面统一。
+        """
+        p = np.asarray(pt_px, dtype=np.float64).reshape(1, 2)
+        q = p + np.array([[0.0, 1.0]], dtype=np.float64)
+        desk = self.to_desk(np.vstack([p, q]))
+        mm_per_px = float(np.linalg.norm(desk[1] - desk[0]))
+        scale = mm_per_px * max(1.0, float(image_height))
+        # 单应性在极端角度/异常点上可能给出离谱值，兜底到经验值 400mm/单位
+        if not math.isfinite(scale) or scale <= 1.0:
+            return 400.0
+        return float(min(5000.0, max(50.0, scale)))
+
     @property
     def is_healthy(self) -> bool:
         """重投影误差 < 3 px 才算标定成功，超过就提示重摆纸/重标。"""
@@ -407,6 +429,18 @@ def detect_markers(bgr, dictionary: str = "DICT_6X6_250") -> dict[int, np.ndarra
     if dict_id is None:
         raise ValueError(f"未知字典 {dictionary}")
     params = cv2.aruco.DetectorParameters()
+    # 标定精度的关键：默认角点只精确到整像素，映射到键位会差 1~2mm。
+    # 打开亚像素角点细化 + 更细的自适应阈值步长，让单帧角点也足够稳。
+    # （键宽只有约 23.5mm，1~2mm 已经接近 10% 键宽，是"落点不准"的直接来源之一。）
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    params.cornerRefinementWinSize = 5
+    params.cornerRefinementMaxIterations = 30
+    params.cornerRefinementMinAccuracy = 0.01
+    params.adaptiveThreshWinSizeMin = 5
+    params.adaptiveThreshWinSizeMax = 23
+    params.adaptiveThreshWinSizeStep = 3
+    params.minMarkerPerimeterRate = 0.02
+    params.maxMarkerPerimeterRate = 4.0
     detector = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(dict_id), params)
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
     corners, ids, _ = detector.detectMarkers(gray)
@@ -455,6 +489,28 @@ def marker_corners_mm(
             ]
         )
     return np.asarray(out, dtype=np.float64)
+
+
+def merge_marker_corners(
+    samples: list[dict[int, np.ndarray]],
+    marker_ids=DEFAULT_MARKER_IDS,
+) -> dict[int, np.ndarray]:
+    """把多帧的 marker 角点逐点取中值，返回融合后的角点。
+
+    单帧标定只要有一帧角点抖了 1~2px，整张纸的映射就跟着偏；连续采 8~12 帧取中值，
+    可以同时压掉随机噪声和偶发的单帧误检（中值对离群值不敏感）。
+    """
+    merged: dict[int, np.ndarray] = {}
+    for marker_id in marker_ids:
+        stack = [
+            np.asarray(sample[marker_id], dtype=np.float64).reshape(4, 2)
+            for sample in samples
+            if marker_id in sample
+        ]
+        if not stack:
+            continue
+        merged[int(marker_id)] = np.median(np.stack(stack, axis=0), axis=0)
+    return merged
 
 
 def marker_centers(markers: dict[int, np.ndarray], ids=DEFAULT_MARKER_IDS) -> np.ndarray:

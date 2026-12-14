@@ -33,11 +33,15 @@ class Hand:
                 已按使用者视角镜像，下游不要再翻一次。
     handedness: "Left" / "Right"，镜像后已校正为解剖学意义上的手别。
     visibility: (21,) float32 在 [0, 1]。
+    score: MediaPipe 对这一只手“确实是手”的整体置信度（handedness 分类分数）。
+           把它单独保留下来，下游可以用它给整只手加权/门控；之前的代码把这个
+           分数丢掉了，低置信度的手和确定的手被同等对待，是抖动和误判的来源之一。
     """
 
     landmarks: np.ndarray
     handedness: str = "Right"
     visibility: np.ndarray = field(default_factory=lambda: np.ones(21, dtype=np.float32))
+    score: float = 1.0
 
     def __post_init__(self) -> None:
         self.landmarks = np.asarray(self.landmarks, dtype=np.float32)
@@ -46,6 +50,8 @@ class Hand:
         self.visibility = np.asarray(self.visibility, dtype=np.float32)
         if self.visibility.shape != (21,):
             raise ValueError(f"visibility 必须是 (21,)，收到 {self.visibility.shape}")
+        # 整体置信度钳制到 [0,1]，避免 MediaPipe 分数异常时污染下游加权
+        self.score = float(min(1.0, max(0.0, float(self.score))))
 
     def point(self, idx: int) -> np.ndarray:
         return np.asarray(self.landmarks[idx], dtype=np.float64)
