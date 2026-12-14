@@ -140,15 +140,16 @@ Set-Location "E:\大二上\pyhton小组作业\vp-night"
 | `smooth_check.py` | 平滑器两个最小实验：**静态手 30 帧后 x 是否收敛到输入**、**单点突变是否只影响自己**。输入是 `fixtures/real_hand_frame.json`（录屏第 695 帧的真实 21 点），偏差同时换算成 px / mm / 白键，写 `_output/smooth_check.json`。判据只看因果明确的真值，不看抖动统计 | python -m tools.night.smooth_check |
 | `median_study.py` | x 方向中值窗口取多少：`median_window ∈ {1,2,3,5}` 四档各跑一遍，量 **A 录屏事件/键位吻合率（含成对"救回/弄坏"）、B 单点尖峰衰减与恢复帧数 + 真实数据尖峰普查、C 7 机位悬停误触、D 移动手稳态滞后**，按预置规则给出决策，写 `_output/median_study.json` | python -m tools.night.median_study |
 | smoke_launch.py | 隐藏窗口跑一遍 run_game 的初始化与贴图路径 | python -m tools.night.smoke_launch |
+| `soak.py` | **长时浸泡与资源泄漏（第 16 轮）**：回放录屏、按 30fps 墙钟节奏驱动 App 自己的 `CameraPlay._frames`，每 `--interval-s` 秒采一次 tracemalloc / RSS / gc 对象数 / 线程数 / 句柄数 / **每张状态表的 len 与代码上限**；周期性发「切曲」「重标定」命令；对时间做最小二乘，按"斜率>0 且 t≥2 且单调 且超过量级门槛"判无界。写 `_output/soak.json`（半路被打断也留 `soak.partial.json`）。默认 10 分钟，**不进 `run_all`** | python -m tools.night.soak --minutes 10 |
 | make_release.py | 组装"解压即可双击"的发布目录：拷 runtime/models + 源码，写 build_info.json，三道校验；`--no-runtime` 只组装代码 | python -m tools.night.make_release --no-runtime |
-| `run_all.py` | 一键复跑：40 个测试文件 + 8 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析（有录屏时共 12 步），最后打印可对账的摘要 | python -m tools.night.run_all |
+| `run_all.py` | 一键复跑：45 个测试文件 + 8 组实验 + 渲染 + 发布物组装 + 录屏端到端评测 + 每帧开销剖析（有录屏时共 12 步），最后打印可对账的摘要 | python -m tools.night.run_all |
 | `layout_sweep.py` | **多分辨率扫描（第 32 轮）**：1280×720 / 1366×768 / 1440×900 / 1920×1080 各跑一遍出图，再按矩形量每页的**溢出像素**（stage px 与 viewport px）、关键矩形（键盘/侧边栏/得分盒/按钮行/逐音表）的**重叠与余量**、最小字号在屏幕上剩几个像素、以及 `layout_guard` 的判定，写 `_output/layout_sweep.json`。`--no-render` 复用已有图（5s）、`--sizes 1024x768` 换尺寸 | python -m tools.night.layout_sweep |
 
 产物都在 `_output/`：`tilt_sweep.json`、`sensitivity.json`、`geometry_check.json`、
 `session_compare.json`、`partial_calib.json`、`keymap_audit.json`、`real_hand_check.json`、
 `live_check.json`、`offline_eval.json`、`frame_profile.json`、`latency_study.json`、
 `smooth_check.json`、`median_study.json`、`mic_study.json`、`pages/*.png`、`taps_*.json`、
-`layout_sweep.json`（+ `pages_<W>x<H>/` 四套图）、
+`layout_sweep.json`（+ `pages_<W>x<H>/` 四套图）、`soak.json`（+ `soak.partial.json`）、
 `release/VirtualPiano-<版本>-win64/`（发布目录）。
 
 ## `median_study.py` 的口径（数字进报告前先看这段）

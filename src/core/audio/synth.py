@@ -26,6 +26,17 @@ import numpy as np
 from src.core.audio.clock import AudioClock
 
 DEFAULT_CONFIG = Path("config/dev.json")
+# 排队上限：`play()` 与音频回调之间那条 deque 的长度上限。
+#
+# 为什么要上限（第 16 轮浸泡）：`pending` 是**唯一一处没有 maxlen 的队列**——
+# 正常情况下回调每 5.8ms（block 256 @44.1kHz）就把它排空，人能敲多快都填不满；
+# 但回调一旦停（设备被拔出、`stop()` 之前的窗口、或者干脆没有声卡在跑离线管线），
+# `play()` 就一直 append、再没人 popleft，于是它无界增长。实测：不接回调连敲
+# 5000 个音，队列就停在 5000 条再不动（`tests/test_soak_containers.py`）。
+# 256 条 ≈ 1.5 秒的保险量，是 `voice_cap=64` 的 4 倍，人手不可能把它填满；
+# 满了就丢**新来的**那个（不动已排队的顺序），并记进 `dropped_pending`——
+# 静默丢音比无界增长更难查。
+PENDING_CAP = 256
 ATTACK_S = 0.005
 FADE_S = 0.002
 LAYERS = ("soft", "bright")
@@ -177,6 +188,10 @@ class Synth:
             self.bank = SampleBank.from_config(self.config, self.samplerate)
             self.bank_source = "synthesised"
         self.clock = AudioClock(self.samplerate)
+        self.pending_cap = int(audio.get("pending_cap", PENDING_CAP))
+        if self.pending_cap <= 0:
+            self.pending_cap = PENDING_CAP
+        self.dropped_pending = 0
         self.pending: deque[tuple[int, float]] = deque()
         self._voices: list[_Voice] = []
         self._release: _Release | None = None
@@ -231,6 +246,11 @@ class Synth:
         """
         if not 0 <= int(key_id) < len(self.bank.layers):
             self.rejected += 1
+            return
+        # 队列满了（回调没在跑/太慢）：丢这一个并计数，不让 deque 无界长下去。
+        # 检查与 append 之间没有锁：多线程下最多超出几个，仍是有界的。
+        if len(self.pending) >= self.pending_cap:
+            self.dropped_pending += 1
             return
         self.pending.append((int(key_id), float(velocity)))
 
