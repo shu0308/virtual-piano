@@ -1,0 +1,195 @@
+{
+  "key_names": [
+    "C4",
+    "C#4",
+    "D4",
+    "D#4",
+    "E4",
+    "F4",
+    "F#4",
+    "G4",
+    "G#4",
+    "A4",
+    "A#4",
+    "B4",
+    "C5",
+    "C#5",
+    "D5",
+    "D#5",
+    "E5",
+    "F5",
+    "F#5",
+    "G5",
+    "G#5",
+    "A5",
+    "A#5",
+    "B5",
+    "C6"
+  ],
+  "keyboard_shortcuts": "ZSXDCVGBHNJMQ2W3ER5T6Y7UI",
+  "homography": null,
+  "sensitivity": null,
+  "offset_ms": 0,
+  "debug_taps": true,
+  "camera": {
+    "index": 0,
+    "width": 1280,
+    "height": 720,
+    "target_fps": 30,
+    "fallback_width": 960,
+    "fallback_height": 540,
+    "swap_handedness": false,
+    "num_hands": 2,
+    "min_hand_detection_confidence": 0.4,
+    "min_hand_presence_confidence": 0.4,
+    "min_tracking_confidence": 0.55
+  },
+  "vision": {
+    "x_min_cutoff": 2.5,
+    "x_beta": 8.0,
+    "y_min_cutoff": 10.0,
+    "y_beta": 20.0,
+    "d_cutoff": 1.0,
+    "median_window": 3,
+    "max_step": 0.18,
+    "reset_after_s": 0.5,
+    "hold_s": 0.5,
+    "thumb_x_min_cutoff": 6.0,
+    "thumb_x_beta": 16.0,
+    "thumb_y_min_cutoff": 16.0,
+    "thumb_y_beta": 30.0,
+    "thumb_median_window": 1,
+    "key_hysteresis_mm": 3.0,
+    "calibrate_frames": 10,
+    "calibrate_timeout_s": 2.0
+  },
+  "detector": {
+    "active_fingers": [
+      "thumb",
+      "index",
+      "middle",
+      "ring",
+      "pinky"
+    ],
+    "finger_enter_scale": {
+      "thumb": 0.82,
+      "ring": 0.84,
+      "pinky": 0.76
+    },
+    "palm_press_fingers": 5,
+    "palm_relative": true,
+    "coupling_suppress": true,
+    "coupling_window_s": 0.1,
+    "coupling_depth_ratio": 0.68,
+    "coupling_relative_ratio": 0.55,
+    "min_visibility": 0.3,
+    "baseline_alpha": 0.008,
+    "baseline_fast_alpha": 0.55,
+    "baseline_lift_mm": 2.0,
+    "baseline_warmup_frames": 5,
+    "baseline_reset_gap": 0.35,
+    "press_depth_enter": 3.0,
+    "press_depth_exit": 1.8,
+    "min_down_velocity": 24.0,
+    "velocity_floor_ratio": 0.15,
+    "min_press_frames": 1,
+    "min_press_duration": 0.02,
+    "hold_commit_seconds": 0.07,
+    "max_press_duration": 1.2,
+    "max_missing_frames": 3,
+    "settle_on_loss": true,
+    "slide_x_ratio": 0.9,
+    "key_stability_ratio": 0.5,
+    "refractory_seconds": 0.08,
+    "velocity_smoothing": 0.45,
+    "confidence_threshold": 0.2
+  },
+  "mic": {
+    "enabled": true,
+    "device": null,
+    "samplerate": 44100,
+    "block": 512,
+    "min_snr_db": 14.0,
+    "min_peak_db": -34.0,
+    "max_floor_db": -38.0,
+    "noise_hold_s": 1.2,
+    "refractory_ms": 90,
+    "gate_ms": 220,
+    "vision_gap_ms": 110,
+    "min_depth_mm": 1.5
+  },
+  "keyboard_paper": {
+    "page_mm": [
+      420,
+      297
+    ],
+    "marker_dictionary": "DICT_4X4_50",
+    "marker_size_mm": 27,
+    "marker_centers_mm": {
+      "0": [
+        27,
+        27
+      ],
+      "1": [
+        393,
+        27
+      ],
+      "2": [
+        393,
+        270
+      ],
+      "3": [
+        27,
+        270
+      ]
+    },
+    "keybed_mm": [
+      33.75,
+      73.5,
+      386.25,
+      223.5
+    ],
+    "white_key_ids": [
+      0,
+      2,
+      4,
+      5,
+      7,
+      9,
+      11,
+      12,
+      14,
+      16,
+      17,
+      19,
+      21,
+      23,
+      24
+    ],
+    "black_key_ids_by_gap": [
+      1,
+      3,
+      null,
+      6,
+      8,
+      10,
+      null,
+      13,
+      15,
+      null,
+      18,
+      20,
+      22,
+      null
+    ],
+    "black_key_width_ratio": 0.5829787234042553,
+    "black_key_height_ratio": 0.6333333333333333
+  },
+  "audio": {
+    "samplerate": 44100,
+    "block": 256,
+    "voice_cap": 64,
+    "master_gain": 0.8,
+    "release_ms": 15
+  }
+}
