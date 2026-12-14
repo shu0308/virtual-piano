@@ -15,17 +15,29 @@ from src.core.types import TapEvent
 SCORE_TOP = 119
 SCORE_HEIGHT = 156
 # 乐谱格：9 列 × 2 行填满成绩带。内置 8 首最多 17 个音（两行就画得下），
-# 而 MIDI 曲目有 66~107 个音——超过一页才翻页（见 `score_window`），所以内置
-# 曲目的格子位置与改动前逐位一致。
+# 而 MIDI 曲目有 66~107 个音——超过一页的走**滚动窗口**（见 `score_view`），
+# 所以内置曲目的格子位置与改动前逐位一致。
 SCORE_COLUMNS = 9
 SCORE_ROWS = 2
 SCORE_PAGE = SCORE_COLUMNS * SCORE_ROWS
+# 滚动窗口里"当前待弹音左边留几个音"（第 14 轮）。3 = 刚弹过的两个音 + 当前音：
+# 再少，弹错时看不出前因；再多，往后读谱的位置就没了（18 格里想提前看到更多
+# 待弹音）。纯版面参数，不参与任何判定。
+SCORE_LEAD = 3
 # 结算表最多逐条列几行。18 是"243 + 17×31 + 8 = 742 < 784"能放下的最大行数；
 # 内置曲目最多 17 个音，所以这条上限对它们不生效。超长曲目改用 26px 行距，
 # 18 行 + 一行"其余未逐条列出"都还在画布里。
 RESULT_ROWS = 18
 RESULT_ROW_STEP = 31
 RESULT_ROW_STEP_LONG = 26
+# 逐音表的"值得看"次序（第 14 轮）：长曲列不全，所以先说错的。序号就是权重，
+# 排序键 = (权重, 音号)——同一档里仍按音序，稳定、好回查。
+# 0 未弹对 / 1 已跳过 / 2 未完成 / 3 重试后弹对 / 4 一次弹对。
+RESULT_WRONG = 0
+RESULT_SKIPPED = 1
+RESULT_UNPLAYED = 2
+RESULT_RETRIED = 3
+RESULT_CLEAN = 4
 # 结算页右上那句"最好成绩 / 第几次练习"的字号（第 29 轮）：与节拍摘要同一档 .62，
 # 一档字号只表达一层次要信息。行宽约 269px（"最好成绩 107/107 · 第 12 次练习"），
 # 与左边"得分/正确率"（最宽 346px）之间还剩 69px，两者互不相压。
@@ -478,20 +490,22 @@ def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcut
     put_text(canvas, trial.song.title, 28, SCORE_TOP + 28, .68, WHITE, 2)
     subtitle = "依次弹奏，按标注拍数留出间隔"
     put_text(canvas, subtitle, 28, SCORE_TOP + 51, .52, MUTED)
-    page_note = score_page_note(len(trial.song.pitches), trial.index)
+    cursor = score_cursor_note(len(trial.song.pitches), trial.index)
     note_x = 28 + text_width(subtitle, .52) + 14
-    if page_note:
-        # 翻页说明紧跟副标题：这一带（x≈253~500）本来是空的，反馈文字从 520 起。
-        put_text(canvas, page_note, note_x, SCORE_TOP + 51, .46, MUTED)
+    if cursor:
+        # 游标说明紧跟副标题：这一带（x≈253~500）本来是空的，反馈文字从 520 起。
+        # 长曲滚动时这一句就是"你弹到全曲的哪儿"（第 19/107 音），比"第 19~36 音"
+        # 更能回答"还剩多少"。
+        put_text(canvas, cursor, note_x, SCORE_TOP + 51, .46, MUTED)
     meter = getattr(trial, "beats_per_bar", None)
     if meter:
-        # 拍号（第 30 轮）：接在副标题/翻页说明后面，**同一行、同一个基线**——
+        # 拍号（第 30 轮）：接在副标题/游标说明后面，**同一行、同一个基线**——
         # 练习页顶部（标题行 + 副标题行 + 9×2 的第 181 行起的乐谱格）已经排满，
         # 再起一行就要挤乐谱格。这一句说的是"重音每几拍落一次"，正好对上
-        # 节拍器的新口径；最宽的一档（107 音曲目的翻页说明 140px + “· 12 拍/小节”
-        # 72px）右沿停在 478px，离反馈文字（520）还有 42px。
+        # 节拍器的新口径；最宽的一档（107 音曲目的"第 107/107 音" 96px +
+        # “· 12 拍/小节” 72px）右沿停在 435px，离反馈文字（520）还有 85px。
         label = f"· {meter} 拍/小节"
-        x = note_x + text_width(page_note, .46) + 14 if page_note else note_x
+        x = note_x + text_width(cursor, .46) + 14 if cursor else note_x
         put_text(canvas, label, x, SCORE_TOP + 51, .46, MUTED)
     loop_note = trial.loop_note() if isinstance(trial, PracticeRound) else ""
     if loop_note:
@@ -515,11 +529,16 @@ def practice_frame(renderer, trial, hovered_key, active_key, tap_level, shortcut
 
 
 def score_window(total: int, index: int) -> tuple[int, int]:
-    """成绩带当前显示的音号区间 ``[start, stop)``。
+    """成绩带当前显示的音号区间 ``[start, stop)``：**整页对齐**的那一版。
 
     不超过一页（``SCORE_PAGE`` = 18）时恒为整首歌——内置 8 首全在这一档里，
     所以格子位置与第 26 轮逐位一致。超过一页才按"当前待弹音所在的页"翻页，
     整页整页地挪：半页偏移会让每个音的格子位置在弹奏过程中漂移。
+
+    第 14 轮起界面改用 `score_view`（滚动窗口，不再整页跳）。这一版**保留**，
+    两个用处：`score_view` 在短曲上直接返回它（"一页装得下"这条判据只写一次），
+    以及 `tests/test_midi_songs.py` 那两条断言钉着的就是"整页对齐"这个口径
+    （`(107, 18) → (18, 36)`），改它等于改旧断言。
     """
     if total <= SCORE_PAGE:
         return 0, total
@@ -527,17 +546,52 @@ def score_window(total: int, index: int) -> tuple[int, int]:
     return start, min(start + SCORE_PAGE, total)
 
 
+def score_view(total: int, index: int) -> tuple[int, int]:
+    """成绩带实际画的音号区间 ``[start, stop)``（第 14 轮：滚动窗口）。
+
+    * **短曲（≤ ``SCORE_PAGE``）**：直接交给 `score_window`，恒为 ``(0, total)``
+      ——内置 8 首整首都画得下，格子位置与第 27 轮逐位一致；
+    * **长曲**：当前待弹音停在第 ``SCORE_LEAD+1`` 格，左边留 ``SCORE_LEAD`` 个
+      刚弹过的音做前因，右边剩 14 格是把谱往下读的位置。首尾自动夹住：
+      第 1 音时左边界是 0，快到末尾时窗口贴住 ``total``。
+
+    为什么不再整页跳：整页翻的时候，弹到一页的最后一个音，下一页的第一个音
+    还在视野外——"当前该弹哪个"在，但"下一个该弹哪个"不在。滚动窗口每推进一个音
+    只挪一格，读谱的视线不用重新找。
+    """
+    if total <= SCORE_PAGE:
+        return score_window(total, index)
+    start = min(max(int(index) - SCORE_LEAD, 0), total - SCORE_PAGE)
+    return start, min(start + SCORE_PAGE, total)
+
+
 def score_page_note(total: int, index: int) -> str:
-    """翻页时标题下那行说明（不翻页时是空串）。"""
+    """整页翻页时标题下那行说明（整页口径；不翻页时是空串）。
+
+    第 14 轮起界面改印游标（`score_cursor_note`），这一版保留给短曲那条判据：
+    "一页装得下就不标位置"，与第 27 轮的输出（空串）逐字一致。
+    """
     start, stop = score_window(total, index)
     if start == 0 and stop == total:
         return ""
     return f"第 {start + 1}~{stop} 音 / 共 {total} 音"
 
 
+def score_cursor_note(total: int, index: int) -> str:
+    """成绩带副标题旁那行"第 i/N 音"（长曲才有，短曲是空串）。
+
+    短曲走进 `score_page_note`（恒为空串）：一屏就画得下整首，再标一句"第 3/14 音"
+    只是噪音，而且会让内置 8 首的画面多出几个像素——第 14 轮的红线是短曲逐位不变。
+    """
+    if total <= SCORE_PAGE:
+        return score_page_note(total, index)
+    shown = min(max(int(index), 0), total - 1) + 1
+    return f"第 {shown}/{total} 音"
+
+
 def draw_score(canvas, renderer, trial):
     total = len(trial.song.pitches)
-    start, stop = score_window(total, trial.index)
+    start, stop = score_view(total, trial.index)
     chords = trial.song.chords
     for index in range(start, stop):
         key, beats = trial.song.pitches[index], trial.song.beats[index]
@@ -573,6 +627,63 @@ def history_line(history, total: int) -> str:
     return f"最好成绩 {best}/{total} · 第 {plays} 次练习"
 
 
+def result_category(attempt: Attempt) -> int:
+    """这个音属于逐音表的哪一档（与表里"弹奏结果"那一列印的中文逐条对应）。
+
+    档位就是 `RESULT_*` 那几个常数：0 未弹对、1 已跳过、2 未完成、3 重试后弹对、
+    4 一次弹对。判据与 `result_outcome` 完全同源——**排序不能和显示打架**，
+    否则会出现"标着已跳过却被排进错音那一档"。
+    """
+    if attempt.correct_at is not None:
+        return RESULT_RETRIED if attempt.wrong_count else RESULT_CLEAN
+    if attempt.skipped:
+        return RESULT_SKIPPED
+    return RESULT_WRONG if attempt.wrong_count else RESULT_UNPLAYED
+
+
+def result_outcome(attempt: Attempt) -> str:
+    """逐音表"弹奏结果"那一列的字（第 27 轮的措辞，一个字都没改）。"""
+    if attempt.correct_at is not None:
+        return f"正确（重试 {attempt.wrong_count} 次）" if attempt.wrong_count else "正确"
+    if attempt.skipped:
+        return "已跳过"
+    return "未弹对" if attempt.wrong_count else "未完成"
+
+
+def result_rows(trial, limit: int = RESULT_ROWS) -> list[int]:
+    """逐音表要列的音号（按显示顺序）。
+
+    * **短曲（≤ ``limit``）**：``0…total-1``，音序——内置 8 首都列得全，读谱时
+      "第 5 音接第 6 音"本身就是上下文，排序反而把上下文打散。与第 27 轮逐位一致；
+    * **长曲**：按 `result_category` 排（错音 → 跳过 → 未完成 → 重试 → 一次对），
+      同档按音号，取前 ``limit`` 个。列不全的时候，"值得再看一眼的"先出现。
+    """
+    total = len(trial.song.pitches)
+    if total <= limit:
+        return list(range(total))
+    order = sorted(range(total), key=lambda i: (result_category(trial.attempts[i]), i))
+    return order[:limit]
+
+
+def result_note_line(trial, rows) -> str:
+    """逐音表下面那行"没列出来的还有多少"；短曲全列了 → 空串（一行都不画）。
+
+    长曲的排序把错的音顶到前面，所以没列出来的绝大多数是**弹对的**：这句话直接
+    把"其中有多少是对的"写出来，免得让人以为剩下 89 个都是错的。
+    """
+    total = len(trial.song.pitches)
+    omitted = total - len(rows)
+    if omitted <= 0:
+        return ""
+    listed = set(rows)
+    correct = sum(1 for index in range(total)
+                  if index not in listed and trial.attempts[index].correct_at is not None)
+    if correct == omitted:
+        return f"… 错音优先；另有 {omitted} 个音都弹对了，未逐条列出（共 {total} 音）"
+    return (f"… 错音优先；另有 {omitted} 个音未逐条列出"
+            f"（其中 {correct} 个弹对），共 {total} 音")
+
+
 def result_frame(renderer, trial, history=None):
     canvas = np.full((renderer.background.shape[0] + SCORE_HEIGHT,
                       renderer.background.shape[1], 3), APP_BACKGROUND, dtype=np.uint8)
@@ -605,26 +716,21 @@ def result_frame(renderer, trial, history=None):
                   SURFACE, cv2.FILLED)
     for value, x in zip(("序号", "目标音", "拍数", "弹奏结果", "到下一音的间隔"), columns):
         put_text(canvas, value, left + x, 214, .53, MUTED)
-    rows = min(total, RESULT_ROWS)
+    rows = result_rows(trial, RESULT_ROWS)
     step = RESULT_ROW_STEP if total <= RESULT_ROWS else RESULT_ROW_STEP_LONG
-    for index in range(rows):
+    for position, index in enumerate(rows):
         key, beats, attempt = (trial.song.pitches[index], trial.song.beats[index],
                               trial.attempts[index])
-        y = 243 + index * step
-        if attempt.correct_at is not None:
-            outcome = f"正确（重试 {attempt.wrong_count} 次）" if attempt.wrong_count else "正确"
-        elif attempt.skipped:
-            outcome = "已跳过"
-        else:
-            outcome = "未弹对" if attempt.wrong_count else "未完成"
+        y = 243 + position * step
         direction = rhythm.directions.get(index, "—")
-        values = (str(index + 1), renderer.names[key], f"{beats:g}", outcome, direction)
+        values = (str(index + 1), renderer.names[key], f"{beats:g}", result_outcome(attempt),
+                  direction)
         for value, x in zip(values, columns):
             put_text(canvas, value, left + x, y, .51, TAP if value in ("偏快", "偏慢") else WHITE)
         cv2.line(canvas, (left, y + 8), (canvas.shape[1] - left, y + 8), DIVIDER, 1)
-    if total > rows:
+    note = result_note_line(trial, rows)
+    if note:
         # MIDI 曲目有上百个音，逐条列完会画到键盘上去：只列得下的那些，
         # 剩下的一行说清（不装作"全列了"）。
-        put_text(canvas, f"… 其余 {total - rows} 个音未逐条列出（共 {total} 音）",
-                 left, 243 + rows * step, .5, MUTED)
+        put_text(canvas, note, left, 243 + len(rows) * step, .5, MUTED)
     return canvas
