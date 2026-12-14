@@ -405,7 +405,9 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             return None  # 说明手指一直按着，本次不是新的下压
         if depth < cfg.press_depth_enter:  # 还没达到按下阈值
             return None  # 继续等待
-        if velocity < cfg.min_down_velocity:  # 下压速度不够，可能只是缓慢下沉
+        # 速度下限：velocity_floor_ratio=1.0 时就是旧的硬门槛（行为不变）；
+        # 小于 1 时只挡"几乎没在往下走"的平移（V8 的软下限机制）。
+        if velocity < cfg.min_down_velocity * cfg.velocity_floor_ratio:
             return None  # 不算敲击
         key = tip.key_id if self._calibrated else self._layout.key_at(tip.x)  # 指尖横坐标映射到琴键
         if key is not None and not (0 <= key < NUM_KEYS):  # 异常键号
@@ -540,7 +542,14 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             return None  # 去抖，避免同一次敲击被相邻手指重复触发
         mean_vis = press.vis_sum / press.frames  # 平均可见度
         depth_score = min(1.0, press.depth_peak / (cfg.press_depth_enter * 2.0))  # 深度得分，封顶 1
-        confidence = 0.5 * stability + 0.3 * mean_vis + 0.2 * depth_score  # 综合可信度
+        base_confidence = 0.5 * stability + 0.3 * mean_vis + 0.2 * depth_score  # 旧三项
+        velocity_weight = max(0.0, min(1.0, float(cfg.velocity_confidence_weight)))
+        if velocity_weight > 0.0:
+            # 速度得分：越接近 min_down_velocity 越可信（封顶 1）。
+            velocity_score = min(1.0, press.velocity_peak / max(1e-6, cfg.min_down_velocity))
+            confidence = (1.0 - velocity_weight) * base_confidence + velocity_weight * velocity_score
+        else:
+            confidence = base_confidence  # 默认 0：与旧公式逐位相同
         if confidence < cfg.confidence_threshold:  # 可信度不足
             self._log(f"丢弃 {tracker.hand}/{tracker.finger}：可信度 "
                       f"{confidence:.2f} < {cfg.confidence_threshold}")

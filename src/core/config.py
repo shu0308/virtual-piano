@@ -61,6 +61,15 @@ class DetectorConfig:  # 敲击检测器参数
     press_depth_enter: float = 6.0  # 进入“按下”状态的深度阈值（毫米，迟滞上阈值）
     press_depth_exit: float = 2.5  # 回到“抬起”状态的深度阈值（毫米，迟滞下阈值）
     min_down_velocity: float = 60.0  # 进入按下状态所需的最小下压速度（毫米/秒）
+    # 速度门软化：旧行为是"速度 < min_down_velocity 直接否决"（硬门槛）。
+    # 1.0 = 与旧行为逐位等价（默认，不改任何既有结论）；0.15 = 门槛降到
+    # min_down_velocity × 0.15，只挡"几乎没在往下走"的纯横向平移。
+    # 这是 V8 的 `velocity_floor_ratio` 机制（比值无量纲，可搬；参考速度不可搬）。
+    velocity_floor_ratio: float = 1.0
+    # 综合可信度里"速度得分"的权重：0 = 旧公式 0.5·稳定 + 0.3·可见 + 0.2·深度 原样；
+    # 0.15 = 旧三项整体乘 0.85 再加 0.15 × min(1, v_peak/min_down_velocity)
+    # （对应 V8 的 0.45/0.25/0.15/0.15 四项骨架）。
+    velocity_confidence_weight: float = 0.0
     min_press_frames: int = 1  # 一次敲击至少要有几帧处于按下状态
     min_press_duration: float = 0.020  # 一次敲击的最短持续时间（秒），过滤瞬时抖动
     # 手指按下后不抬起（钢琴里很常见）时，旧逻辑只等回弹，永远等不到事件。

@@ -281,5 +281,44 @@ class FingertipFocusTest(unittest.TestCase):
         self.assertTrue(np.array_equal(frame[focus_px[1], focus_px[0]], (0, 255, 255)))
 
 
+class VelocitySoftGateTest(unittest.TestCase):
+    """为什么有这一项：旧的`速度 < 60mm/s 直接否决`会漏掉"慢而真的按压"。
+    新增的 `velocity_floor_ratio` / `velocity_confidence_weight` 两个开关默认中性
+    （1.0 / 0.0 → 与旧行为逐位相同），只在 A/B 配置里打开。"""
+
+    @staticmethod
+    def _slow_frames():
+        # 每帧下压 0.8mm（≈24mm/s）：慢，但 9 帧走到 7.1mm，远超 6mm 深度阈值
+        t = 0.0
+        frames = _hover_frames(t, {"index": (0.50, 0.50, 5)})
+        t += 5 * DT
+        for k in range(1, 10):
+            frames.append(_frame(t, {"index": (0.50, 0.50 + k * 0.002, 5)}))
+            t += DT
+        frames.append(_frame(t, {"index": (0.50, 0.50, 5)}))
+        return frames
+
+    def test_default_floor_keeps_the_old_hard_gate(self):
+        detector = TapDetector(replace(DETECTOR_CONFIG, active_fingers=("index",)),
+                               calibrated=True)
+        self.assertEqual(_feed(detector, self._slow_frames()), [])
+
+    def test_floor_ratio_lets_a_slow_press_through(self):
+        config = replace(DETECTOR_CONFIG, active_fingers=("index",), velocity_floor_ratio=0.15)
+        events = _feed(TapDetector(config, calibrated=True), self._slow_frames())
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].key, 5)
+        self.assertLess(events[0].peak_velocity, 60.0, msg="这一下本来就慢，旧硬门槛会拦掉")
+
+    def test_velocity_weight_rescales_confidence(self):
+        cfg0 = replace(DETECTOR_CONFIG, active_fingers=("index",), velocity_floor_ratio=0.15)
+        cfg1 = replace(cfg0, velocity_confidence_weight=0.15)
+        base = _feed(TapDetector(cfg0, calibrated=True), self._slow_frames())[0]
+        weighted = _feed(TapDetector(cfg1, calibrated=True), self._slow_frames())[0]
+        expected = 0.85 * base.confidence + 0.15 * min(1.0, weighted.peak_velocity / 60.0)
+        self.assertAlmostEqual(weighted.confidence, expected, places=6)
+        self.assertNotAlmostEqual(weighted.confidence, base.confidence, places=3)
+
+
 if __name__ == "__main__":
     unittest.main()
