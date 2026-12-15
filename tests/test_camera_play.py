@@ -13,8 +13,10 @@ from src.app.keyboard import KeyboardLayout
 from src.core.vision.schema import Hand
 
 
-def test_camera_round_counts_hit_and_miss_and_restart(monkeypatch):
+@pytest.mark.parametrize("multi_frame", [False, True])
+def test_camera_round_counts_hit_and_miss_and_restart(monkeypatch, multi_frame):
     config = json.loads(Path("config/dev.json").read_text(encoding="utf-8"))
+    config["multi_frame_confirmation"] = multi_frame
     paper = config["keyboard_paper"]
     key = KeyboardLayout(paper).white_keys[0]
     x, y = (key.left + key.right) / 2, key.bottom - 25
@@ -70,9 +72,14 @@ def test_camera_round_counts_hit_and_miss_and_restart(monkeypatch):
     assert final.calibrated and final.finished
     assert final.stats["perfect"] == 1
     assert final.stats["miss"] == 1
-    assert final.decision_ms is not None and 0 <= final.decision_ms < 70
+    assert final.decision_ms is not None
     assert [key for key, _ in played] == [0]
-    assert 4 <= played[0][1] < 4.07
+    if multi_frame:
+        assert 100 <= final.decision_ms < 160
+        assert 4.1 <= played[0][1] < 4.16
+    else:
+        assert 0 <= final.decision_ms < 70
+        assert 4 <= played[0][1] < 4.07
     assert player.taps.get_nowait().key_id == 0
     assert player.taps.empty()
     assert player.snapshot.stats["judged"] == 0
@@ -122,10 +129,12 @@ def test_one_calibration_across_free_teaching_and_practice(monkeypatch):
                 assert view.practice.index == 0
             elif view.page != "free":
                 view.enter("free")
+            assert player.single_note == (mode != "free")
             assert player.taps.empty() and player.snapshot.calibrated
             assert view.camera is player and not player.stop_event.is_set()
             for depth in (0, 0, 8, 12, 12, 12, 0, 0):
                 yield frame
+            assert player.snapshot.confirmation == ("多帧确认 · 和弦" if mode == "free" else "多帧确认 · 单音")
             assert player.taps.qsize() == 1
             old = player.taps
             view.enter("home")

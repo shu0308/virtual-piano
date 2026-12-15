@@ -9,6 +9,7 @@ from src.core.config import DETECTOR_CONFIG, DetectorConfig
 from src.core.detector_types import FINGERS, TIP_INDEX, Hand, HandFrame, Landmark
 from src.core.judge.rules import Judge
 from src.core.tap_detector import TapDetector
+from src.core.stroke_window import StrokeWindow
 from src.core.types import TapEvent
 
 # 指尖下标 → 手指名，用于给每个指尖单独维护“上一次命中的键”
@@ -16,7 +17,9 @@ _TIP_NAMES = {index: finger for finger, index in TIP_INDEX.items()}
 
 
 class PianoSession:
-    def __init__(self, config, synth, track, calibration, *, start_ts=None, contact_model=None):
+    def __init__(self, config, synth, track, calibration, *, start_ts=None, contact_model=None,
+                 precision=False, single_note=False):
+        self.precision = precision
         self.contact_model = contact_model
         self.synth = synth
         self.calibration = calibration
@@ -33,9 +36,15 @@ class PianoSession:
         # 打开 debug_taps 后，检测器与合成器调用都会在控制台打印可读日志，
         # 方便按“帧 → 手指 → 深度越阈 → 事件 → 发声调用”逐环定位断点。
         self.verbose = bool(config.get("debug_taps", False))
-        self.detector = TapDetector(replace(DETECTOR_CONFIG, **overrides), calibrated=True,
-                                    verbose=self.verbose)
+        detector_cfg = replace(DETECTOR_CONFIG, **overrides)
+        self.multi_frame = precision and config.get("multi_frame_confirmation", True)
+        if self.multi_frame:
+            self.detector = StrokeWindow(detector_cfg, single_note=single_note)
+        else:
+            self.detector = TapDetector(detector_cfg, calibrated=True, verbose=self.verbose,
+                                        precision=precision)
         # 每个 (手, 手指) 记住上一帧命中的键，供键位滞回使用。
+        self._last_x = {}
         self._last_tip_key: dict[tuple[str, str], int] = {}
         self.judge = Judge(track, offset_ms=config.get("offset_ms", 0))
         if not synth.clock.started:
@@ -47,7 +56,7 @@ class PianoSession:
         """Read at frame capture, before hand inference."""
         return self.synth.clock.now()
 
-    def process(self, frame, width, height, *, mirrored=False, image=None):
+    def process(self, frame, width, height, *, mirrored=False, image=None, onsets=()):
         """Consume A's frame stamped with capture_timestamp()."""
         if frame.ts < self.epoch:
             return []
@@ -76,7 +85,16 @@ class PianoSession:
                     last_key = self._last_tip_key.get(tracker_key)
                     # 键位滞回：指尖压在两键交界处时，只要还没离开上一个键
                     # 外扩 hysteresis_mm 的范围，就继续算上一个键，避免左右乱跳。
+                    if self.multi_frame:
+                        # Keep the key boundary hysteresis only for short same-finger motion.
+                        if abs(float(desk_pt[0]) - self._last_x.get(tracker_key, float(desk_pt[0]))) > 10.:
+                            last_key = None
+                        self._last_x[tracker_key] = float(desk_pt[0])
                     key_id = self._map_key(desk_pt, last_key)
+                    if self.precision and self.layout.key_at(tuple(desk_pt[:2])) is None:
+                        # 键缝保留滞回，但纸键外沿不吸附手指。
+                        key_id = None
+                        self._last_tip_key.pop(tracker_key, None)
                     if key_id is not None:
                         self._last_tip_key[tracker_key] = key_id
                     # 该指尖处的“归一化 y → 毫米”比例，用于把下压深度换算成毫米。
@@ -92,6 +110,7 @@ class PianoSession:
                         key_id,
                         depth_scale,
                         float(y) - palm_y,  # 相对掌心的纵向坐标，供多指/和弦判定
+                        desk_x=float(desk_pt[0]),
                     )
                 )
             hands.append(Hand(points, side, score=score))
@@ -101,7 +120,12 @@ class PianoSession:
         if image is not None and self.contact_model is not None and not frame.interpolated:
             def contact(finger, tip):
                 return self.contact_model.confirms(image, finger, tip, mirrored)
-        for tap in self.detector.process(motion, contact=contact):
+        if self.multi_frame:
+            times = [at - self.epoch for at in onsets if at >= self.epoch]
+            taps = self.detector.process(motion, contact=contact, onsets=times)
+        else:
+            taps = self.detector.process(motion, contact=contact)
+        for tap in taps:
             # peak_velocity 现在是毫米/秒（旧版是归一化/秒）。合成器要 0~1 的力度，
             # 这里按 600mm/s 视为满力度；不改会把所有音都钉在最大音量。
             velocity = min(1.0, max(0.0, tap.peak_velocity / 600.0))

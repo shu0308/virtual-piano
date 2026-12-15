@@ -201,6 +201,21 @@ class CameraSnapshot:
     contact_status: str = "待加载"
     contact_ms: float | None = None
     contact_count: int = 0
+    confirmation: str = ""
+
+
+class ExposureGuard:
+    """Ignore an abrupt global brightness step, not a moving finger or shadow."""
+    def __init__(self):
+        self.previous = None
+
+    def changed(self, frame):
+        sample = frame[::max(1, frame.shape[0] // 18), ::max(1, frame.shape[1] // 24), 1].astype(np.int16)
+        previous, self.previous = self.previous, sample
+        if previous is None or previous.shape != sample.shape:
+            return False
+        delta = sample - previous
+        return max(np.mean(delta > 32), np.mean(delta < -32)) >= .65
 
 
 class CameraPlay:
@@ -211,13 +226,16 @@ class CameraPlay:
         self.on_note = on_note
         self.debug = bool(config.get("debug_taps", False))
         self.commands = SimpleQueue()
+        self.single_note = False
         self.taps = SimpleQueue()
         self._frame_taps = self.taps
         self.stop_event = Event()
         self.snapshot = CameraSnapshot("正在打开摄像头…")
         self.thread = Thread(target=self._run, daemon=True)
 
-    def set_playing(self, active):
+    def set_playing(self, active, *, single_note=None):
+        if single_note is not None:
+            self.single_note = single_note
         # 每轮独立队列。旧帧即使在切页后才完成，也不能推进新曲目。
         self.taps = SimpleQueue() if active else None
 
@@ -280,11 +298,35 @@ class CameraPlay:
             print(f"[camera] 线程退出：{exc}", flush=True)
             self.snapshot = CameraSnapshot(f"无法启动或继续演奏：{exc}", failed=True)
 
+    def _mic_taps(self, mic, session, hand_frame, picked, calibration, height, *, vision_hit):
+        if mic is None or not mic.active:
+            return []
+        # The highlight can follow resting fingers. It is not a strike decision.
+        if vision_hit or picked is None or hand_frame.interpolated or not picked[5]:
+            mic.poll(None)
+            return []
+        hand_index, finger, key, pixel, depth_px, _ = picked
+        side = str(hand_frame.hands[hand_index].handedness).lower()
+        detector = session.detector
+        if detector.is_landing(side) or not detector.can_assist(side, finger, key):
+            mic.poll(None)
+            return []
+        depth = self._tip_depth_mm(depth_px, pixel, calibration, height)
+        hits = []
+        for confirmed_key, onset in mic.poll((key, depth)):
+            if confirmed_key != key:
+                continue
+            hit = session.inject_tap(key, .85, FINGERS.index(finger), captured_at=onset)
+            if hit is not None:
+                hits.append(hit)
+        return hits
+
     def _frames(self, source, tracker, clock, sink, mic=None):
         paper = self.config["keyboard_paper"]
         layout = load_layout(paper)
         vision_cfg = self.config.get("vision", {})
         smoother = VisionSmoother.from_config(vision_cfg)
+        exposure = ExposureGuard() if self.config.get("precision_mode", True) else None
         contact = ContactAssist(self.config.get("paper_contact_ai", True))
         calibration = session = chart = tap = None
         # 高亮跟随当前“实际在敲 / 压得最深”的指尖，而不是固定画在食指上。
@@ -423,10 +465,17 @@ class CameraPlay:
             if calibration is not None:
                 if session is None:
                     session = PianoSession(self.config, sink, chart or NoteTrack(), calibration, start_ts=ts,
-                                           contact_model=contact)
+                                           contact_model=contact, precision=self.config.get("precision_mode", True),
+                                           single_note=self.single_note)
                     decision_ms = None
                 inference_start = monotonic()
-                raw_hands = tracker.detect(frame, ts)
+                if exposure is not None and exposure.changed(frame):
+                    # Break the motion history without changing the paper homography.
+                    smoother.reset()
+                    focus.reset()
+                    raw_hands = []
+                else:
+                    raw_hands = tracker.detect(frame, ts)
                 inference_ms = (monotonic() - inference_start) * 1000
                 if target is not self.taps:
                     continue
@@ -434,7 +483,10 @@ class CameraPlay:
                 # 检测也改用平滑后的点：旧代码把原始抖动用去判定、平滑点只用于预览，
                 # 等于"心里想稳、手上却按抖动的键"。新版平滑器对 y 几乎不拖尾，
                 # 不会削掉敲击速度，因此可以放心把平滑结果同时用于显示和判定。
-                for event, judgement in session.process(hand_frame, width, height, image=frame):
+                # 先收集声音的时刻。多帧模式只允许一次最终发声，麦克风不单独选键。
+                onsets = (mic.supporting_onsets() if session.multi_frame and mic is not None
+                          and mic.active else ())
+                for event, judgement in session.process(hand_frame, width, height, image=frame, onsets=onsets):
                     # 采集时钟内的越阈→确认等待，不包含模型计算或声卡缓冲。
                     decision_ms = max(0.0, ts - session.epoch - event.ts) * 1000
                     tap_results.append((event, judgement))
@@ -449,21 +501,11 @@ class CameraPlay:
                     focus_tip = picked[3]
                 # 麦克风辅助：只有“视觉上确实有手指压向某个键”时才允许补音。
                 # 这样环境噪声、说话声不会被当成敲击；补出的音与视觉音走同一条下游。
-                if mic is not None and mic.active and (picked is None or hand_frame.interpolated):
-                    # 没有真实指尖时清掉旧敲击，避免在下一帧给刚入镜的手补出假首音。
-                    mic.poll(None)
-                elif mic is not None and mic.active:
-                    depth_mm = self._tip_depth_mm(picked[4], picked[3], calibration, height)
-                    # 只有“指尖确实落在键床上”的候选才允许麦克风补音；
-                    # 键床边缘吸附出来的键仅用于高亮，不能据此发声。
-                    pending = (picked[2], depth_mm) if picked[5] else None
-                    for key, onset in mic.poll(pending):
-                        injected = session.inject_tap(
-                            key, .85, FINGERS.index(picked[1]), captured_at=onset)
-                        if injected is None:
-                            continue
-                        tap_results.append(injected)
-                        triggered_finger = picked[1]
+                if not session.multi_frame:
+                    tap_results.extend(self._mic_taps(
+                        mic, session, hand_frame, picked, calibration, height,
+                        vision_hit=bool(tap_results),
+                    ))
                 for event, judgement in tap_results:
                     shown_at = monotonic()
                     tap = (event.key_id, shown_at)
@@ -497,7 +539,7 @@ class CameraPlay:
                 cv2, frame.copy(), hand_frame, calibration, layout, hover if self.debug else None, fps,
                 source.stats(), hud=False, focus_tip=focus_tip if self.debug else None,
                 # 未标定提示改在铺满预览后按画布尺寸重画，这里不再画小横幅。
-                banner="" if calibration is None else None,
+                banner="" if calibration is None else None, fingertip_rings=True,
             )
             # 已标定：俯视重投影，让键床左右边框落在预览画布左右边缘；
             # 未标定：等比缩放并保留顶部“按 C 标定”的醒目提示条。
@@ -525,13 +567,16 @@ class CameraPlay:
             else:
                 preview = fit_preview(cv2, overlay)
                 preview = _preview_notice(cv2, preview, message)
+            confirmation = ""
+            if session is not None and session.multi_frame:
+                confirmation = "多帧确认 · 单音" if self.single_note else "多帧确认 · 和弦"
             self.snapshot = CameraSnapshot(message, preview, calibration is not None,
                                            tap, chart, elapsed, stats, feedback, finished, fps,
                                            unmatched=unmatched, hover=hover,
                                            frame_age_ms=frame_age_ms, inference_ms=inference_ms,
                                            decision_ms=decision_ms if session else None,
                                            contact_status=contact.status, contact_ms=contact.last_ms,
-                                           contact_count=contact.count)
+                                           contact_count=contact.count, confirmation=confirmation)
             # 每秒一条链路健康日志：帧率、识别到的手/悬停键、时钟、已发声数。
             if self.debug and last_frame - last_log >= 1.0:
                 last_log = last_frame

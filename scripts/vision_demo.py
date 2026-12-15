@@ -237,7 +237,8 @@ class FingertipFocus:
 
 def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats, *,
                  hud: bool = True, focus_tip: tuple[int, int] | None = None,
-                 banner: str | None = None, banner_color=(0, 0, 190)):
+                 banner: str | None = None, banner_color=(0, 0, 190),
+                 fingertip_rings: bool = False):
     """在相机画面上叠加键位多边形、手骨架与状态。
 
     focus_tip 是当前最该高亮的指尖像素坐标；只对它画黄色大光圈，
@@ -279,6 +280,16 @@ def draw_overlay(cv2, frame, hand_frame, calib, layout, last_key, fps, stats, *,
 
     if hand_frame and hand_frame.hands:
         for hand in hand_frame.hands:
+            if fingertip_rings:
+                radius = max(5, round(min(h, w) * .011))
+                for index in FINGER_TIPS.values():
+                    x, y = hand.landmarks[index, :2]
+                    if not (0 <= x < 1 and 0 <= y < 1):
+                        continue
+                    center = (round(float(x) * w), round(float(y) * h))
+                    cv2.circle(frame, center, radius, (20, 20, 20), 4, cv2.LINE_AA)
+                    cv2.circle(frame, center, radius, (255, 225, 120), 2, cv2.LINE_AA)
+                continue
             pts = np.column_stack([hand.landmarks[:, 0] * w, hand.landmarks[:, 1] * h]).astype(int)
             for a, b in HAND_EDGES:
                 cv2.line(frame, tuple(pts[a]), tuple(pts[b]), (0, 160, 255), 1, cv2.LINE_AA)

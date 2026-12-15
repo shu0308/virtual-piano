@@ -35,7 +35,8 @@ class Recorder:
 def trial(config, fps, *, rest=7, phase=0.0, costs=None):
     """One index-finger press, using 1 px/mm and a stationary palm."""
     sink = Recorder()
-    session = PianoSession(config, sink, NoteTrack(), Calibration(np.eye(3)))
+    session = PianoSession(config, sink, NoteTrack(), Calibration(np.eye(3)),
+                           precision=config.get("precision_mode", True))
     smoother = VisionSmoother.from_config(config["vision"])
     # The finger travels 12 mm over 60 ms, holds for 120 ms, then lifts in 60 ms.
     start = (rest - 1 + phase) / fps
@@ -60,7 +61,7 @@ def trial(config, fps, *, rest=7, phase=0.0, costs=None):
 def main():
     config = json.loads(Path("config/dev.json").read_text(encoding="utf-8"))
     trial(config, 30)
-    for fps in (15, 30, 60):
+    for fps in (8, 9, 10, 15, 30, 60):
         costs = []
         delays = [trial(config, fps, phase=i / 20, costs=costs) for i in range(20)]
         valid = [d for d in delays if d is not None]

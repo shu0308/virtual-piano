@@ -234,7 +234,7 @@ class GameView:
 
     def enter(self, page):
         if self.camera is not None:
-            self.camera.set_playing(page in PLAY_PAGES)
+            self.camera.set_playing(page in PLAY_PAGES, single_note=page in ("teaching", "practice"))
         self.flashes.clear()
         self.ticking = self.dragging = False
         if self.sound is not None:
@@ -342,6 +342,8 @@ class GameView:
                 put_text(stage, "开启纸键后，这里实时显示琴键纸画面",
                          left + 18, top + 30, .58, MUTED)
         text = snapshot.message if snapshot else self.camera_error or "A3琴键纸四角入镜"
+        if snapshot and snapshot.confirmation:
+            put_text(stage, snapshot.confirmation, 959, 395, .46, WHITE)
         if self.camera and self.camera.stop_event.is_set():
             text = "正在关闭摄像头"
         for index, line in enumerate(wrap(text, width=11)[:12]):
@@ -667,6 +669,7 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
                   f"error={view.sound.error}", flush=True)
         view.camera = CameraPlay(dict(config, camera=camera_config), model,
                                  on_note=view.play_camera_note)
+        view.camera.single_note = view.page in ("teaching", "practice")
         view.camera.thread.start()
 
     def poll_camera():

@@ -314,6 +314,15 @@ class MicAssist:
         self.last_note_at = t
 
     # ------------------------------------------------------------------
+    def supporting_onsets(self) -> list[float]:
+        """Drain raw onsets as timing evidence only. Never select or play a key."""
+        if not self.capture.enabled:
+            return []
+        now = self.now()
+        return [at for at in self.capture.poll()
+                if 0 <= now - at <= .30 and at - self.last_note_at >= self.gate_s
+                and at - self.last_vision_at >= self.vision_gap_s]
+
     def poll(self, pending) -> list[tuple[int, float]]:
         """返回本帧由麦克风补出的 ``(key_id, 事件时刻)`` 列表。
 

@@ -37,14 +37,21 @@ def test_live_uses_same_detector_defaults_as_simulator(config):
 
 
 @pytest.mark.parametrize("fps", [15, 30, 60])
-def test_first_press_short_hover_and_normal_timing(config, fps):
+@pytest.mark.parametrize("multi_frame", [False, True])
+def test_first_press_short_hover_and_normal_timing(config, fps, multi_frame):
+    config["multi_frame_confirmation"] = multi_frame
     # A single valid rest frame followed by a definite stroke is enough.
     for rest in range(1, 6):
         assert trial(config, fps, rest=rest) is not None
     delays = [trial(config, fps, phase=i/20) for i in range(20)]
     assert all(d is not None and d >= 0 for d in delays)
-    assert np.median(delays) < {15: 120, 30: 65, 60: 45}[fps]
-    assert max(delays) < {15: 145, 30: 85, 60: 60}[fps]
+    if multi_frame:
+        # New mode collects 100 ms of motion after a sufficiently strong candidate.
+        assert min(delays) >= 95
+        assert max(delays) <= 160 + 1000 / fps
+    else:
+        assert np.median(delays) < {15: 120, 30: 65, 60: 45}[fps]
+        assert max(delays) < {15: 145, 30: 85, 60: 60}[fps]
 
 
 def sample(ts, depth_mm, *, key=5, palm_mm=0, interpolated=False, visibility=1.0):

@@ -1,4 +1,6 @@
 {
+  "precision_mode": true,
+  "multi_frame_confirmation": true,
   "paper_contact_ai": true,
   "key_names": [
     "C4",

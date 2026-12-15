@@ -30,6 +30,7 @@ class Landmark:
     # 只看“指尖自身的绝对高度”会把行程算少；两者取较大值才能既接住
     # “手腕整体落下”的和弦，也接住“手指弯曲下压”的单音。
     relative_y: float | None = None
+    desk_x: float = 0.0  # 标定后纸面横坐标，毫米
 
     @property
     def is_trustworthy(self) -> bool:

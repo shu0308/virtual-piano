@@ -34,6 +34,7 @@ from dataclasses import dataclass, field  # 数据类，描述按压过程与跟
 from enum import Enum  # 跟踪器状态用枚举
 
 from .config import DETECTOR_CONFIG, NUM_KEYS, DetectorConfig  # 检测参数与键数
+from .hand_landing import HandLanding
 from .keyboard import DEFAULT_LAYOUT, KeyboardLayout  # 25 键布局
 from .detector_types import (  # 公共数据类型
     FINGERS,  # 五指名称顺序
@@ -72,6 +73,8 @@ class _Press:  # 一次进行中的按压过程
     # 一旦被判定为相邻手指的被动跟随，本次按压直到抬起都不再输出，
     # 防止按住超过联动窗口后又在 hold_commit 分支里补响。
     passive: bool = False
+    # 同一手邻指在本次起音瞬间的主动位移门槛；等到峰值再判，避免误删慢起的和弦。
+    neighbor_floor: float = 0.0
 
 
 @dataclass(slots=True)
@@ -117,12 +120,16 @@ class _Tracker:  # 指尖跟踪状态
     # 单帧向上跳变（多指时非常常见）不会把基线带高，从而避免随后的真实下压被吃掉。
     recent_y: deque = field(default_factory=lambda: deque(maxlen=3))
     recent_rel: deque = field(default_factory=lambda: deque(maxlen=3))
+    motion_at: float = -1e9
+    motion_mm: float = 0.0
+    assist_depth: float = 0.0
 
 
 class TapDetector:  # 敲击检测器：逐帧输入，事件输出
     """把连续手部帧转换成敲击事件序列。"""
 
-    def __init__(self, config: DetectorConfig = DETECTOR_CONFIG, layout: KeyboardLayout = DEFAULT_LAYOUT, *, calibrated: bool = False, verbose: bool = False) -> None:  # 构造时注入参数
+    def __init__(self, config: DetectorConfig = DETECTOR_CONFIG, layout: KeyboardLayout = DEFAULT_LAYOUT, *, calibrated: bool = False, verbose: bool = False, precision: bool = False) -> None:  # 构造时注入参数
+        self._precision = precision and calibrated
         self._config = config  # 保存检测参数
         self._layout = layout
         self._calibrated = calibrated  # 保存键盘布局
@@ -141,6 +148,8 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         self._trackers: dict[tuple[str, str], _Tracker] = {}  # 每个 (手, 手指) 一个跟踪器
         self._last_tap_time: dict[int, float] = {}  # 每个琴键最近一次敲击的按下时刻，用于去抖
         # 最近的按压记录（含被判定为被动跟随而没发声的），用于相邻手指联动分析。
+        self._landings: dict[str, HandLanding] = {}
+        self._landing_sides: set[str] = set()
         self._recent_taps: deque[_TapRecord] = deque(maxlen=32)
 
     # ------------------------------------------------------------------
@@ -151,6 +160,14 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         """处理一帧手部数据，返回本帧产生的新敲击事件（可能为空）。"""
         # 手在该帧消失：如果按压已经积累够证据，仍然结算发声（见 settle_on_loss），
         # 而不是把整次按压直接扔掉——快速敲击的回弹帧最容易丢。
+        self._landing_sides.clear()
+        if self._precision:
+            # A missing hand must not turn a pending movement into an audible release.
+            present = set() if frame.interpolated else {h.side for h in frame.hands}
+            for key in list(self._trackers):
+                if key[0] not in present:
+                    del self._trackers[key]
+                    self._landings.pop(key[0], None)
         events: list[TapEvent] = self._expire_missing(frame.timestamp)
         if frame.interpolated and self._config.reject_interpolated:  # 整帧都是 A 补出来的
             self._invalidate_history()  # 断开跨帧证据链，避免下一次有效帧误判为新下压
@@ -158,15 +175,50 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         for hand in frame.hands:  # 遍历本帧检测到的每一只手
             # 只遍历启用集合里的手指；每根手指各自维护独立的基线/深度状态，
             # 因此食指按下后换中指，也能从各自的状态机里正确产生事件。
+            if not self._rebase_landing(hand, frame.timestamp):
+                self._observe_finger_motion(hand, frame.timestamp)
             for finger in self._active_fingers:
                 tip = hand.landmarks[TIP_INDEX[finger]]  # 取出该手指的指尖关键点
                 tracker = self._get_tracker(hand.side, finger)  # 取出或创建跟踪器
                 event = self._update_tracker(tracker, frame.timestamp, tip, contact)  # 更新状态机
                 if event is not None:  # 本次更新产生了一次敲击
+                    if self._calibrated and not self._precision:
+                        self._landings[hand.side].played = True
                     events.append(event)  # 收集事件
         events = self._suppress_palm_press(events)  # 抑制手掌整体下压造成的连击
         events.sort(key=lambda item: item.t_down)  # 按按下时刻排序，方便下游按时间处理
         return events  # 返回本帧事件
+
+    def is_landing(self, side: str) -> bool:
+        """Whether mic assistance should ignore this hand's settling noise."""
+        return str(side).lower() in self._landing_sides
+
+    def _rebase_landing(self, hand, now: float) -> bool:
+        if not self._calibrated:
+            return False
+        guard = self._landings.setdefault(hand.side, HandLanding())
+        tips = {name: tip for name, index in TIP_INDEX.items()
+                if self._is_valid(tip := hand.landmarks[index])}
+        rebase = guard.observe(now, tips, self._config)
+        if self._precision:
+            # During a lateral sweep, several fingertips translate together.
+            shifts = []
+            for name, tip in tips.items():
+                tr = self._trackers.get((hand.side, name))
+                if tr is not None and tr.prev_t is not None:
+                    shifts.append((tip.x - tr.prev_x) / self._layout.key_width)
+            if any(sum(sign * dx > .23 for dx in shifts) >= 3 for sign in (-1, 1)):
+                rebase = True
+                guard.landing = True
+                guard.quiet_since = now
+        if guard.landing:
+            self._landing_sides.add(hand.side)
+        if rebase:
+            # Drop partial presses before hold/loss can turn them into a note.
+            # The normal update below immediately seeds the new resting pose.
+            for finger in self._active_fingers:
+                self._trackers.pop((hand.side, finger), None)
+        return rebase
 
     def _suppress_palm_press(self, events: list[TapEvent]) -> list[TapEvent]:
         """同一只手多个指尖几乎同时越阈 → 更像手掌整体下压，只保留最可信的一个。
@@ -217,6 +269,8 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         """清空所有跟踪状态与去抖记录。"""
         self._trackers.clear()  # 清空跟踪器
         self._last_tap_time.clear()  # 清空去抖记录
+        self._landings.clear()
+        self._landing_sides.clear()
         self._recent_taps.clear()  # 清空跨手指联动历史
 
     def _invalidate_history(self) -> None:  # 让所有跟踪器忘记上一帧的证据
@@ -275,6 +329,10 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
     def _update_tracker(self, tracker: _Tracker, now: float, tip: Landmark, contact=None) -> TapEvent | None:  # 单指尖单帧更新
         """更新一个指尖的状态机，必要时返回敲击事件。"""
         cfg = self._config  # 缩短参数访问路径
+        if self._precision and (not self._is_valid(tip) or tip.key_id is None):
+            # Never finish a pending tap by crossing the paper boundary.
+            self._trackers.pop((tracker.hand, tracker.finger), None)
+            return None
         tracker.last_seen = now  # 记录本帧“看到了”这个指尖
         # 手断流太久：旧基线/旧速度/未闭合的按压都不可信。
         # 不重建的话，手重新出现时仍拿“消失前的高度”比较，会凭空多出一次下压。
@@ -335,12 +393,76 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         tracker.smooth_v = velocity  # 保存平滑速度
         return event  # 返回事件
 
+    def _observe_finger_motion(self, hand, now: float) -> None:
+        """先观察整手，再按指结算。抬起的手指没有 TapEvent，也可能带动邻指。"""
+        for finger in self._active_fingers:
+            tracker = self._get_tracker(hand.side, finger)
+            tip = hand.landmarks[TIP_INDEX[finger]]
+            tracker.assist_depth = 0.0
+            if (not self._calibrated or not self._is_valid(tip)
+                    or tracker.prev_t is None or not 0 < now - tracker.prev_t <= .1
+                    or tracker.rest_rel is None or tip.relative_y is None
+                    or not tracker.recent_rel or tip.key_id is None):
+                tracker.motion_mm = 0.0
+                continue
+            scale = tip.depth_scale_mm or 400.0
+            if not 50 <= scale <= 5000:
+                scale = 400.0
+            relative = (tip.relative_y - tracker.rest_rel) * scale
+            step = (tip.relative_y - tracker.recent_rel[-1]) * scale
+            # 连续弹奏时基线会跟着抬高。回弹到基线也能带动邻指，不能只看距基线的值。
+            # 向上只作为邻指抑制证据，永远不把抬指本身当作一个新音。
+            lift = (max(tracker.recent_rel) - tip.relative_y) * scale
+            motion = lift if step < 0 else relative
+            if motion >= self._enter_threshold(finger) and abs(step) >= .5:
+                tracker.motion_at = now
+                tracker.motion_mm = motion
+            # 高亮允许静止、抬起和滑动，麦克风补音只允许连续同键的真实下行。
+            moving_down = tracker.recent_y and (tip.y - tracker.recent_y[-1]) * scale >= .5
+            if ((not self._precision or moving_down)
+                    and tip.key_id == tracker.prev_key and not tracker.needs_release
+                    and now >= tracker.cooldown_until and step >= .5
+                    and abs(tip.x - tracker.prev_x) <= self._layout.key_width * .35):
+                tracker.assist_depth = max(0.0, relative)
+
+    def _neighbor_floor(self, tracker: _Tracker, now: float) -> float:
+        cfg = self._config
+        if not self._calibrated or not cfg.coupling_suppress or cfg.coupling_window_s <= 0:
+            return 0.0
+        i = FINGERS.index(tracker.finger)
+        strongest = 0.0
+        for j in (i - 1, i + 1):
+            if not 0 <= j < len(FINGERS):
+                continue
+            other = self._trackers.get((tracker.hand, FINGERS[j]))
+            if other is not None and 0 <= now - other.motion_at <= cfg.coupling_window_s:
+                strongest = max(strongest, other.motion_mm)
+        # 即使邻指动作特别大，明确独立下压的音仍可通过。
+        if self._precision:
+            return min(1.7 * self._enter_threshold(tracker.finger),
+                       strongest * max(.62, cfg.coupling_relative_ratio))
+        return min(1.25 * self._enter_threshold(tracker.finger),
+                   strongest * cfg.coupling_relative_ratio)
+
+    def can_assist(self, side: str, finger: str, key: int) -> bool:
+        """麦克风只确认当前有主动下压证据的同一指、同一键。"""
+        tracker = self._trackers.get((side.lower(), finger))
+        return bool(tracker and tracker.prev_t is not None and tracker.prev_key == key
+                    and not tracker.needs_release and tracker.assist_depth >= max(
+                        .8 * self._enter_threshold(finger) if self._precision else 0.,
+                        .5 * self._enter_threshold(finger), self._neighbor_floor(tracker, tracker.prev_t)))
+
     def _handle_idle(self, tracker: _Tracker, now: float, tip: Landmark, depth: float, relative_depth: float | None, velocity: float, valid: bool, scale: float, contact=None) -> TapEvent | None:  # 空闲态逻辑
         """空闲态：更新基线，并在满足条件时进入按压态。"""
         cfg = self._config  # 参数别名
         # 每根手指的进入阈值：无名指/小指/拇指的行程天然更小，单独缩放，
         # 避免它们在 3.0mm 的统一门槛下被稳定漏掉。
         enter = self._enter_threshold(tracker.finger)
+        if self._precision and tracker.prev_t is not None:
+            if (tracker.prev_key != tip.key_id or now - tracker.prev_t > .1
+                    or abs(tip.x - tracker.prev_x) > self._layout.key_width * .35):
+                tracker.assist_depth = 0.
+                return None
         if tracker.rest_y is None:  # 理论防御：基线还没建立
             return None  # 本帧无法判断
         # 只有接近阈值的独立下压才询问 CNN。正常下压直接走原判定，
@@ -355,8 +477,11 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
                 and relative_depth is not None and relative_depth >= light * .8
                 # 滤波可能使轻敲在速度峰值后一帧才越阈，按手指行程调整速度门槛。
                 and max(velocity, tracker.smooth_v) >= cfg.min_down_velocity * .75 * enter / max(1e-6, cfg.press_depth_enter)
-                and contact(tracker.finger, tip)):
-            enter = light
+                ):
+            if contact(tracker.finger, tip):
+                enter = light
+            elif self._precision:
+                tracker.assist_depth = 0.
         # 预热：刚看到指尖时，用户可能已经把手指按在纸上。
         # 如果直接把第一帧当“静止高度”，之后永远压不到阈值（基线太低）。
         # 先观察几帧，取最高点（y 最小）作为悬停基线，再开始判定。
@@ -400,6 +525,9 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         # 相对掌心基线同理：只跟“确实抬起来了”的窗口最高点。
         if tracker.rest_rel is not None and tip.relative_y is not None:
             rel_ref = min(tracker.recent_rel) if tracker.recent_rel else tip.relative_y
+            if self._precision and len(tracker.recent_rel) == 3:
+                # A single up-jump followed by recovery is not a downstroke.
+                rel_ref = sorted(tracker.recent_rel)[1]
             rel_lift = (tracker.rest_rel - rel_ref) * scale
             if rel_lift > cfg.baseline_lift_mm:
                 tracker.rest_rel += cfg.baseline_fast_alpha * (rel_ref - tracker.rest_rel)
@@ -418,6 +546,12 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         # 只保留一个很低的下限（参考速度的 15%，默认约 3.6mm/s），
         # 用来排除“深度只是抖动、指尖几乎没在往下走”的纯横向平移。
         velocity_floor = cfg.min_down_velocity * cfg.velocity_floor_ratio
+        if self._precision and enter != light:
+            # An upstroke of the palm can increase relative depth without a real tap.
+            travel = (tip.y - tracker.recent_y[-2]) * scale if len(tracker.recent_y) >= 2 else 0.
+            if travel < .35 or velocity < .55 * cfg.min_down_velocity:
+                tracker.assist_depth = 0.
+                return None
         if velocity < velocity_floor:
             self._log(f"越阈但纵向速度 {velocity:.1f}mm/s < 下限 "
                       f"{velocity_floor:.1f}mm/s（疑似纯平移）")
@@ -442,6 +576,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             keys=[] if key is None else [key],  # 第一个键号样本
             key_votes={} if key is None else {key: weight},  # 深度加权票数
             vis_sum=tip.visibility,  # 可见度累加
+            neighbor_floor=self._neighbor_floor(tracker, now),
             rel_depth_peak=relative_depth,  # 相对掌心的主动下压量
         )
         tracker.missing = 0  # 重置丢失计数
@@ -492,6 +627,10 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
                 # 不够才真正丢弃。
                 return self._abort(tracker, now, settle=True)  # 放弃该次按压（可能结算一次）
             return None  # 无效帧不参与几何判定
+        if self._precision and tip.key_id != press.key_start:
+            self._abort(tracker, now)
+            tracker.assist_depth = 0.
+            return None
         if abs(tip.x - press.x_start) > self._layout.key_width * cfg.slide_x_ratio:  # 横向漂移过大
             drift = abs(tip.x - press.x_start) / max(1e-6, self._layout.key_width)
             self._log(f"放弃 {tracker.hand}/{tracker.finger}：横向漂移 "
@@ -499,6 +638,12 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
             self._abort(tracker, now)  # 判定为滑音，丢弃
             return None  # 不产生事件
         key = tip.key_id if self._calibrated else self._layout.key_at(tip.x)  # 当前键号
+        if (self._precision and press.frames == 1 and depth <= exit_
+                and tracker.prev_t is not None and now - tracker.prev_t < .045):
+            # A single down-jump that disappears in one normal video frame.
+            tracker.state = _State.IDLE
+            tracker.press = None
+            return None
         press.frames += 1  # 帧数加一（有效帧都算，即使这一帧没落在键上）
         press.vis_sum += tip.visibility  # 累加可见度
         press.depth_peak = max(press.depth_peak, depth)  # 更新最大深度
@@ -610,6 +755,11 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         )
         leader = self._passive_leader(record)
         record.leader = leader
+        if (leader is None and press.neighbor_floor > 0 and press.rel_depth_peak is not None
+                and press.rel_depth_peak < press.neighbor_floor):
+            # 邻指可能仍在抬起或尚未结算，不能只和已经发声的指尖比较。
+            # 不写入发声历史，也不占该键冷却；同一次按压若继续独立下压仍可通过。
+            return None
         self._recent_taps.append(record)
         if leader is not None:
             press.passive = True
@@ -641,7 +791,7 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         同键冷却、可信度），所以不会因为放宽放弃策略而放大误响。
         """
         event = None
-        if (settle and self._config.settle_on_loss and tracker.state is _State.PRESSING
+        if (settle and not self._precision and self._config.settle_on_loss and tracker.state is _State.PRESSING
                 and tracker.press is not None and tracker.press.frames >= 2):
             event = self._finish_press(tracker, now, now)  # 以当前时刻作为抬起时刻结算
         tracker.state = _State.IDLE  # 回到空闲
@@ -748,6 +898,9 @@ class TapDetector:  # 敲击检测器：逐帧输入，事件输出
         if tracker.rest_rel is None:  # 相对基线还没建立（例如首帧没有掌心参考）
             tracker.rest_rel = float(tip.relative_y)
         depth_rel = (float(tip.relative_y) - tracker.rest_rel) * scale
+        if self._precision:
+            # Pure wrist translation is not evidence of individual key presses.
+            return depth_rel
         return max(depth_abs, depth_rel)
 
     def _is_valid(self, tip: Landmark) -> bool:  # 判断指尖样本是否可信

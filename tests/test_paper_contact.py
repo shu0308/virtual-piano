@@ -19,9 +19,10 @@ def stroke(assist, finger, depth, intensity=40, *, palm=False, image=True, fps=N
     config = json.loads(Path("config/dev.json").read_text(encoding="utf8"))
     smoother = VisionSmoother.from_config(config["vision"]) if fps else None
     sink = Recorder()
-    session = PianoSession(config, sink, NoteTrack(), Calibration(np.eye(3)), contact_model=assist)
+    session = PianoSession(config, sink, NoteTrack(), Calibration(np.eye(3)), contact_model=assist, precision=True)
     # Synthetic contrast patch tests pixel alignment and classifier wiring only.
-    for i, dy in enumerate([0, 0, depth, depth, depth, depth, depth, 0, 0]):
+    # Preserve the five-frame stroke and observe the remaining confirmation window.
+    for i, dy in enumerate([0, 0] + [depth] * 5 + [0] * (2 + (fps or 30) // 10)):
         sink.ts = i / (fps or 30)
         points = np.tile([45.5/420, (180 + (dy if palm else 0))/297, 0.], (21, 1))
         points[list(FINGER_TIPS.values()), 0] = 0.0  # only the tested fingertip is on a key
