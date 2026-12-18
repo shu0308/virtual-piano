@@ -566,6 +566,9 @@ def run_game(renderer, initial_page="home", fullscreen=False, *, config):
             set_dpi_context(c_void_p(-4))
     root = tk.Tk()
     root.title("虚拟钢琴")
+    icon = Path(__file__).resolve().parents[2] / "piano.ico"
+    if sys.platform == "win32" and icon.is_file():
+        root.iconbitmap(default=str(icon))
     initial = Viewport.fit(min(STAGE_WIDTH, root.winfo_screenwidth() - 80),
                            min(STAGE_HEIGHT, root.winfo_screenheight() - 100))
     root.geometry(f"{initial.width}x{initial.height}")
